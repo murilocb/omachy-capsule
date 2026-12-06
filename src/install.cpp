@@ -654,16 +654,38 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
 
       for (const auto& leg : legacy_entries) {
         std::string key_slug = slugify(leg.section_key);
-        const AppRecord* matched = nullptr;
-        for (const auto& a : all_apps) {
+        std::string name_slug = leg.name ? slugify(*leg.name) : "";
+        std::string repo_tail = leg.repo && leg.repo->find('/') != std::string::npos
+                                    ? slugify(leg.repo->substr(leg.repo->find('/') + 1))
+                                    : "";
+        AppRecord* matched = nullptr;
+        for (auto& a : all_apps) {
           std::string stem_slug = slugify(fs::path(a.file_path).stem().string());
-          if (a.id == leg.section_key || a.id == key_slug ||
-              slugify(a.name) == key_slug || stem_slug == key_slug) {
+          if ((leg.appimage_path && a.file_path == *leg.appimage_path) ||
+              a.id == leg.section_key || a.id == key_slug ||
+              slugify(a.name) == key_slug || stem_slug == key_slug ||
+              (!name_slug.empty() && (slugify(a.name) == name_slug || a.id == name_slug)) ||
+              (!repo_tail.empty() && (a.id == repo_tail || stem_slug == repo_tail)) ||
+              (leg.glob && glob_match_ci(*leg.glob, fs::path(a.file_path).filename().string()))) {
             matched = &a;
             break;
           }
         }
         if (!matched) continue;
+
+        // Preserve version from legacy desktop entry if AppImage did not embed one
+        if (!matched->version && leg.desktop_file_path && fs::is_regular_file(*leg.desktop_file_path, ec)) {
+          std::ifstream din(*leg.desktop_file_path);
+          if (din) {
+            std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+            if (auto df = DesktopFile::parse(dtxt); df) {
+              if (auto v = df->get("X-AppImage-Version"); v && !trim_ascii(*v).empty()) {
+                matched->version = std::string(*v);
+                (void)db.upsert_app(*matched);
+              }
+            }
+          }
+        }
 
         if (leg.source_kind) {
           auto cur = db.get_update_source(matched->id);

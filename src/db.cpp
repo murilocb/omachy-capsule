@@ -749,8 +749,25 @@ std::expected<AppView, std::string> Database::build_app_view(AppRecord app,
 }
 
 std::vector<LegacyAppEntry> parse_legacy_glasschan_ini(std::string_view content) {
-  std::vector<LegacyAppEntry> entries;
-  std::optional<LegacyAppEntry> current;
+  // Maintain insertion order while merging paired [app.<hash>] and [app.<hash>.update_manager] sections.
+  std::vector<std::string> order;
+  std::map<std::string, LegacyAppEntry> by_key;
+  LegacyAppEntry* current = nullptr;
+
+  auto strip_field_codes = [](std::string_view raw_args) -> std::string {
+    std::string out;
+    size_t i = 0;
+    while (i < raw_args.size()) {
+      while (i < raw_args.size() && std::isspace(static_cast<unsigned char>(raw_args[i]))) ++i;
+      size_t st = i;
+      while (i < raw_args.size() && !std::isspace(static_cast<unsigned char>(raw_args[i]))) ++i;
+      std::string_view tok = raw_args.substr(st, i - st);
+      if (tok.empty() || tok == "%u" || tok == "%U" || tok == "%f" || tok == "%F") continue;
+      if (!out.empty()) out.push_back(' ');
+      out.append(tok);
+    }
+    return out;
+  };
 
   size_t pos = 0;
   while (pos <= content.size()) {
@@ -760,13 +777,17 @@ std::vector<LegacyAppEntry> parse_legacy_glasschan_ini(std::string_view content)
 
     if (!line.empty() && line.front() != '#' && line.front() != ';') {
       if (line.front() == '[' && line.back() == ']' && line.size() > 2) {
-        if (current) entries.push_back(std::move(*current));
-        current.reset();
+        current = nullptr;
         std::string sec = trim_ascii(std::string_view(line).substr(1, line.size() - 2));
         if (sec != "settings" && sec != "general") {
           if (sec.starts_with("app.")) sec.erase(0, 4);
           else if (sec.starts_with("app:")) sec.erase(0, 4);
-          current = LegacyAppEntry{.section_key = std::move(sec)};
+          if (sec.ends_with(".update_manager")) {
+            sec.resize(sec.size() - std::string_view(".update_manager").size());
+          }
+          auto [it, inserted] = by_key.try_emplace(sec, LegacyAppEntry{.section_key = sec});
+          if (inserted) order.push_back(sec);
+          current = &it->second;
         }
       } else if (current) {
         size_t eq = line.find('=');
@@ -774,7 +795,23 @@ std::vector<LegacyAppEntry> parse_legacy_glasschan_ini(std::string_view content)
           std::string k = to_lower_ascii(trim_ascii(std::string_view(line).substr(0, eq)));
           std::string v = trim_ascii(std::string_view(line).substr(eq + 1));
           if (!v.empty()) {
-            if (k == "update_source" || k == "source" || k == "provider") {
+            if (k == "name") {
+              current->name = v;
+            } else if (k == "appimage_path" || k == "file_path") {
+              current->appimage_path = v;
+            } else if (k == "desktop_file_path") {
+              current->desktop_file_path = v;
+            } else if (k == "icon_path") {
+              current->icon_path = v;
+            } else if (k == "manager") {
+              std::string low = to_lower_ascii(v);
+              if (low.find("github") != std::string::npos) current->source_kind = "github";
+              else if (low.find("gitlab") != std::string::npos) current->source_kind = "gitlab";
+              else if (low.find("codeberg") != std::string::npos) current->source_kind = "codeberg";
+              else if (low.find("forgejo") != std::string::npos) current->source_kind = "forgejo";
+              else if (low.find("zsync") != std::string::npos) current->source_kind = "zsync";
+              else if (low.find("static") != std::string::npos) current->source_kind = "static";
+            } else if (k == "update_source" || k == "source" || k == "provider") {
               std::string low = to_lower_ascii(v);
               if (low.starts_with("github:")) {
                 current->source_kind = "github";
@@ -806,14 +843,16 @@ std::vector<LegacyAppEntry> parse_legacy_glasschan_ini(std::string_view content)
               } else {
                 current->url = v;
               }
-            } else if (k == "glob" || k == "asset_glob" || k == "update_glob" || k == "filename_glob") {
+            } else if (k == "glob" || k == "asset_glob" || k == "update_glob" ||
+                       k == "filename_glob" || k == "repo_filename") {
               current->glob = v;
             } else if (k == "allow_prereleases" || k == "prereleases" || k == "prerelease") {
               current->allow_prereleases = parse_bool_str(v, false);
             } else if (k == "allow_unverified") {
               current->allow_unverified = parse_bool_str(v, false);
-            } else if (k == "args" || k == "launch_args") {
-              current->args = v;
+            } else if (k == "args" || k == "launch_args" || k == "default_exec_arguments") {
+              std::string clean = strip_field_codes(v);
+              if (!clean.empty()) current->args = clean;
             } else if (k == "hidpi" || k == "hidpi_scale") {
               current->hidpi = v;
             } else if (k == "env") {
@@ -835,7 +874,10 @@ std::vector<LegacyAppEntry> parse_legacy_glasschan_ini(std::string_view content)
     if (nl == std::string_view::npos) break;
     pos = nl + 1;
   }
-  if (current) entries.push_back(std::move(*current));
+
+  std::vector<LegacyAppEntry> entries;
+  entries.reserve(order.size());
+  for (const auto& k : order) entries.push_back(std::move(by_key[k]));
   return entries;
 }
 

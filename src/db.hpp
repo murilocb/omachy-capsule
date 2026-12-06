@@ -109,6 +109,10 @@ struct AppView {
 
 struct LegacyAppEntry {
   std::string section_key;
+  std::optional<std::string> name;
+  std::optional<std::string> appimage_path;
+  std::optional<std::string> desktop_file_path;
+  std::optional<std::string> icon_path;
   std::optional<std::string> source_kind;
   std::optional<std::string> repo;
   std::optional<std::string> url;
