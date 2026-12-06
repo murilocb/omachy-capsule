@@ -1,0 +1,281 @@
+#include "desktop.hpp"
+#include "paths.hpp"
+
+#include <algorithm>
+#include <cctype>
+
+namespace capsule {
+
+namespace {
+
+std::optional<std::string_view> extract_field_code(std::string_view exec) {
+  size_t i = 0;
+  while (i < exec.size()) {
+    while (i < exec.size() && std::isspace(static_cast<unsigned char>(exec[i]))) ++i;
+    size_t start = i;
+    while (i < exec.size() && !std::isspace(static_cast<unsigned char>(exec[i]))) ++i;
+    std::string_view tok = exec.substr(start, i - start);
+    if (tok == "%U" || tok == "%u" || tok == "%F" || tok == "%f") return tok;
+  }
+  return std::nullopt;
+}
+
+std::vector<std::string> split_exec_tokens(std::string_view exec) {
+  std::vector<std::string> tokens;
+  std::string cur;
+  bool in_quotes = false;
+  bool escaped = false;
+  for (char ch : exec) {
+    if (escaped) {
+      cur.push_back(ch);
+      escaped = false;
+      continue;
+    }
+    if (ch == '\\') {
+      escaped = true;
+    } else if (ch == '"') {
+      in_quotes = !in_quotes;
+    } else if (std::isspace(static_cast<unsigned char>(ch)) && !in_quotes) {
+      if (!cur.empty()) {
+        tokens.push_back(std::move(cur));
+        cur.clear();
+      }
+    } else {
+      cur.push_back(ch);
+    }
+  }
+  if (!cur.empty()) tokens.push_back(std::move(cur));
+  return tokens;
+}
+
+std::string extract_action_args(std::string_view exec) {
+  auto parts = split_exec_tokens(exec);
+  if (parts.size() <= 1) return {};
+  std::string out;
+  for (size_t i = 1; i < parts.size(); ++i) {
+    if (i > 1) out.push_back(' ');
+    out += parts[i];
+  }
+  return out;
+}
+
+} // namespace
+
+std::string sanitize_desktop_key(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char raw_c : s) {
+    unsigned char c = static_cast<unsigned char>(raw_c);
+    if (std::isalnum(c) || c == '-' || c == '_' || c == '[' || c == ']' || c == '@' || c == '.') {
+      out.push_back(static_cast<char>(c));
+    }
+  }
+  return out;
+}
+
+std::string sanitize_desktop_value(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (c != '\r' && c != '\n' && c != '\0') out.push_back(c);
+  }
+  return out;
+}
+
+std::string quote_exec_arg(std::string_view arg) {
+  bool needs_quote = arg.empty();
+  if (!needs_quote) {
+    for (char c : arg) {
+      switch (c) {
+        case ' ': case '\t': case '\n': case '"': case '\'': case '\\':
+        case '>': case '<': case '~': case '|': case '&': case ';':
+        case '$': case '*': case '?': case '#': case '(': case ')': case '`':
+          needs_quote = true;
+          break;
+        default: break;
+      }
+      if (needs_quote) break;
+    }
+  }
+  if (!needs_quote) return std::string(arg);
+
+  std::string out;
+  out.reserve(arg.size() + 4);
+  out.push_back('"');
+  for (char c : arg) {
+    if (c == '"' || c == '`' || c == '$' || c == '\\') {
+      out.push_back('\\');
+      out.push_back(c);
+    } else if (c == '%') {
+      out += "%%";
+    } else {
+      out.push_back(c);
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+std::expected<DesktopFile, std::string> DesktopFile::parse(std::string_view content) {
+  DesktopFile df;
+  std::optional<DesktopGroup> current;
+
+  size_t pos = 0;
+  while (pos <= content.size()) {
+    size_t nl = content.find('\n', pos);
+    std::string_view raw = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+    if (!raw.empty() && raw.back() == '\r') raw.remove_suffix(1);
+
+    std::string trimmed = trim_ascii(raw);
+    if (trimmed.empty()) {
+      if (current) current->entries.push_back({DesktopLine::Kind::Blank, {}, {}});
+    } else if (trimmed.front() == '#') {
+      if (current) current->entries.push_back({DesktopLine::Kind::Comment, {}, sanitize_desktop_value(raw)});
+    } else if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() > 2) {
+      if (current) df.groups.push_back(std::move(*current));
+      current = DesktopGroup{trimmed.substr(1, trimmed.size() - 2), {}};
+    } else if (size_t eq = raw.find('='); eq != std::string_view::npos && current) {
+      std::string k = sanitize_desktop_key(trim_ascii(raw.substr(0, eq)));
+      std::string v = sanitize_desktop_value(trim_ascii(raw.substr(eq + 1)));
+      if (!k.empty()) {
+        current->entries.push_back({DesktopLine::Kind::KeyValue, std::move(k), std::move(v)});
+      }
+    }
+
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+  }
+  if (current) df.groups.push_back(std::move(*current));
+
+  bool has_entry = std::any_of(df.groups.begin(), df.groups.end(),
+                               [](const DesktopGroup& g) { return g.name == "Desktop Entry"; });
+  if (!has_entry) return std::unexpected("missing [Desktop Entry] group");
+  return df;
+}
+
+DesktopFile DesktopFile::synthetic(std::string_view name, std::string_view app_id,
+                                   std::optional<std::string_view> wm_class) {
+  DesktopFile df;
+  DesktopGroup g{"Desktop Entry", {}};
+  g.entries.push_back({DesktopLine::Kind::KeyValue, "Type", "Application"});
+  g.entries.push_back({DesktopLine::Kind::KeyValue, "Name", sanitize_desktop_value(name)});
+  g.entries.push_back({DesktopLine::Kind::KeyValue, "Terminal", "false"});
+  g.entries.push_back({DesktopLine::Kind::KeyValue, "Categories", "Utility;"});
+  if (wm_class && !trim_ascii(*wm_class).empty()) {
+    g.entries.push_back({DesktopLine::Kind::KeyValue, "StartupWMClass", sanitize_desktop_value(*wm_class)});
+  }
+  g.entries.push_back({DesktopLine::Kind::KeyValue, "X-Capsule-AppId", sanitize_desktop_value(app_id)});
+  df.groups.push_back(std::move(g));
+  return df;
+}
+
+std::optional<std::string_view> DesktopFile::get(std::string_view key) const {
+  for (const auto& g : groups) {
+    if (g.name != "Desktop Entry") continue;
+    for (const auto& line : g.entries) {
+      if (line.kind == DesktopLine::Kind::KeyValue && line.key == key) return line.value;
+    }
+  }
+  return std::nullopt;
+}
+
+void DesktopFile::set(std::string_view key, std::string_view value) {
+  std::string kc = sanitize_desktop_key(key);
+  std::string vc = sanitize_desktop_value(value);
+  DesktopGroup* target = nullptr;
+  for (auto& g : groups) {
+    if (g.name == "Desktop Entry") {
+      target = &g;
+      break;
+    }
+  }
+  if (!target) {
+    groups.push_back(DesktopGroup{"Desktop Entry", {}});
+    target = &groups.back();
+  }
+  for (auto& line : target->entries) {
+    if (line.kind == DesktopLine::Kind::KeyValue && line.key == kc) {
+      line.value = std::move(vc);
+      return;
+    }
+  }
+  target->entries.push_back({DesktopLine::Kind::KeyValue, std::move(kc), std::move(vc)});
+}
+
+void DesktopFile::remove_key(std::string_view key) {
+  for (auto& g : groups) {
+    if (g.name != "Desktop Entry") continue;
+    std::erase_if(g.entries, [key](const DesktopLine& l) {
+      return l.kind == DesktopLine::Kind::KeyValue && l.key == key;
+    });
+  }
+}
+
+void DesktopFile::rewrite_for_capsule(const fs::path& capsule_bin,
+                                      std::string_view app_id,
+                                      const fs::path& appimage_path,
+                                      const std::optional<fs::path>& icon_path,
+                                      std::optional<std::string_view> display_name) {
+  std::string orig_exec(get("Exec").value_or(""));
+  auto field_code = extract_field_code(orig_exec);
+
+  std::string bin_q = quote_exec_arg(capsule_bin.string());
+  std::string id_q = quote_exec_arg(app_id);
+
+  std::string main_exec = field_code
+                              ? (bin_q + " launch " + id_q + " -- " + std::string(*field_code))
+                              : (bin_q + " launch " + id_q);
+
+  set("Type", "Application");
+  if (display_name && !display_name->empty()) set("Name", *display_name);
+  set("Exec", main_exec);
+  set("TryExec", appimage_path.string());
+
+  if (icon_path) set("Icon", icon_path->string());
+  else if (!get("Icon")) set("Icon", "application-x-executable");
+
+  remove_key("Path");
+  set("X-Capsule-Managed", "true");
+  set("X-Capsule-AppId", app_id);
+  set("X-Capsule-File", appimage_path.string());
+
+  for (auto& g : groups) {
+    if (!g.name.starts_with("Desktop Action ")) continue;
+    for (auto& line : g.entries) {
+      if (line.kind == DesktopLine::Kind::KeyValue && line.key == "Exec") {
+        std::string extra = extract_action_args(line.value);
+        line.value = extra.empty()
+                         ? (bin_q + " launch --new-instance " + id_q)
+                         : (bin_q + " launch --new-instance " + id_q + " -- " + extra);
+      }
+    }
+  }
+}
+
+std::string DesktopFile::render() const {
+  std::string out;
+  for (size_t i = 0; i < groups.size(); ++i) {
+    if (i > 0) out.push_back('\n');
+    out.push_back('[');
+    out += sanitize_desktop_value(groups[i].name);
+    out += "]\n";
+    for (const auto& line : groups[i].entries) {
+      switch (line.kind) {
+        case DesktopLine::Kind::Blank: out.push_back('\n'); break;
+        case DesktopLine::Kind::Comment:
+          out += sanitize_desktop_value(line.value);
+          out.push_back('\n');
+          break;
+        case DesktopLine::Kind::KeyValue:
+          out += line.key;
+          out.push_back('=');
+          out += line.value;
+          out.push_back('\n');
+          break;
+      }
+    }
+  }
+  return out;
+}
+
+} // namespace capsule

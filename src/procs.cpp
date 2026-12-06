@@ -1,0 +1,192 @@
+#include "procs.hpp"
+#include "paths.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <csignal>
+#include <fstream>
+#include <sstream>
+#include <thread>
+#include <unistd.h>
+
+namespace capsule {
+
+namespace {
+
+struct FuseMount {
+  std::string source_name;
+  fs::path mount_point;
+};
+
+std::string unescape_mount_spaces(std::string s) {
+  size_t pos = 0;
+  while ((pos = s.find("\\040", pos)) != std::string::npos) {
+    s.replace(pos, 4, " ");
+    ++pos;
+  }
+  return s;
+}
+
+std::vector<FuseMount> read_fuse_mounts() {
+  std::vector<FuseMount> mounts;
+  std::ifstream in("/proc/mounts");
+  if (!in) return mounts;
+  std::string line;
+  while (std::getline(in, line)) {
+    std::istringstream iss(line);
+    std::string source, target, fstype;
+    if (!(iss >> source >> target >> fstype)) continue;
+    if (!fstype.starts_with("fuse")) continue;
+    source = unescape_mount_spaces(std::move(source));
+    target = unescape_mount_spaces(std::move(target));
+    std::string base = fs::path(source).filename().string();
+    if (target.find("/.mount_") != std::string::npos ||
+        to_lower_ascii(base).ends_with(".appimage") ||
+        fstype.find("dwarfs") != std::string::npos ||
+        fstype.find("squashfuse") != std::string::npos ||
+        fstype.find("appimage") != std::string::npos) {
+      mounts.push_back(FuseMount{std::move(base), fs::path(target)});
+    }
+  }
+  return mounts;
+}
+
+bool path_starts_with(const fs::path& p, const fs::path& prefix) {
+  auto pi = p.begin();
+  for (auto qi = prefix.begin(); qi != prefix.end(); ++qi, ++pi) {
+    if (pi == p.end() || *pi != *qi) return false;
+  }
+  return true;
+}
+
+std::optional<std::string> match_pid_to_app(
+    const fs::path& proc_dir,
+    const std::map<fs::path, std::string>& by_canonical,
+    const std::vector<std::pair<fs::path, std::string>>& mount_to_app) {
+  std::error_code ec;
+  fs::path exe = fs::read_symlink(proc_dir / "exe", ec);
+  if (!ec) {
+    std::string exe_str = exe.string();
+    constexpr std::string_view kDel = " (deleted)";
+    if (exe_str.ends_with(kDel)) exe_str.resize(exe_str.size() - kDel.size());
+    fs::path clean_exe(exe_str);
+
+    if (auto it = by_canonical.find(clean_exe); it != by_canonical.end()) {
+      return it->second;
+    }
+    for (const auto& [mp, id] : mount_to_app) {
+      if (path_starts_with(clean_exe, mp)) return id;
+    }
+  }
+
+  std::ifstream env_in(proc_dir / "environ", std::ios::binary);
+  if (env_in) {
+    std::string buf((std::istreambuf_iterator<char>(env_in)), std::istreambuf_iterator<char>());
+    size_t pos = 0;
+    while (pos < buf.size()) {
+      size_t end = buf.find('\0', pos);
+      std::string_view entry = (end == std::string::npos) ? std::string_view(buf).substr(pos)
+                                                          : std::string_view(buf).substr(pos, end - pos);
+      if (entry.starts_with("APPIMAGE=")) {
+        fs::path ap(std::string(entry.substr(9)));
+        if (auto it = by_canonical.find(ap); it != by_canonical.end()) return it->second;
+        fs::path canon = fs::canonical(ap, ec);
+        if (!ec) {
+          if (auto it = by_canonical.find(canon); it != by_canonical.end()) return it->second;
+        }
+      }
+      if (end == std::string::npos) break;
+      pos = end + 1;
+    }
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+std::map<std::string, std::vector<uint32_t>>
+find_running_for_apps(const std::vector<AppRecord>& apps) {
+  std::map<std::string, std::vector<uint32_t>> result;
+  if (apps.empty()) return result;
+
+  std::map<fs::path, std::string> by_canonical;
+  std::map<std::string, std::string> by_basename;
+  std::error_code ec;
+
+  for (const auto& app : apps) {
+    fs::path p(app.file_path);
+    fs::path canon = fs::canonical(p, ec);
+    if (ec) canon = p;
+    by_canonical[canon] = app.id;
+    std::string base = canon.filename().string();
+    if (!base.empty()) by_basename[base] = app.id;
+  }
+
+  std::vector<std::pair<fs::path, std::string>> mount_to_app;
+  for (const auto& m : read_fuse_mounts()) {
+    if (auto it = by_basename.find(m.source_name); it != by_basename.end()) {
+      mount_to_app.emplace_back(m.mount_point, it->second);
+    }
+  }
+
+  uint32_t my_pid = static_cast<uint32_t>(::getpid());
+  for (const auto& entry : fs::directory_iterator("/proc", ec)) {
+    std::string name = entry.path().filename().string();
+    uint32_t pid = 0;
+    auto r = std::from_chars(name.data(), name.data() + name.size(), pid);
+    if (r.ec != std::errc{} || r.ptr != name.data() + name.size() || pid == my_pid) continue;
+    if (auto app_id = match_pid_to_app(entry.path(), by_canonical, mount_to_app); app_id) {
+      result[*app_id].push_back(pid);
+    }
+  }
+
+  for (auto& [_, pids] : result) {
+    std::sort(pids.begin(), pids.end());
+    pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
+  }
+  return result;
+}
+
+std::vector<uint32_t> find_running_pids(const fs::path& appimage_path) {
+  AppRecord dummy;
+  dummy.id = "target";
+  dummy.file_path = appimage_path.string();
+  auto map = find_running_for_apps({dummy});
+  auto it = map.find("target");
+  return it == map.end() ? std::vector<uint32_t>{} : it->second;
+}
+
+bool quit_app(const fs::path& appimage_path, std::chrono::milliseconds grace) {
+  auto initial = find_running_pids(appimage_path);
+  if (initial.empty()) return false;
+
+  for (uint32_t pid : initial) {
+    auto verify = find_running_pids(appimage_path);
+    if (std::find(verify.begin(), verify.end(), pid) != verify.end()) {
+      ::kill(static_cast<pid_t>(pid), SIGTERM);
+    }
+  }
+
+  auto deadline = std::chrono::steady_clock::now() + grace;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (find_running_pids(appimage_path).empty()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  }
+
+  auto survivors = find_running_pids(appimage_path);
+  for (uint32_t pid : survivors) {
+    auto verify = find_running_pids(appimage_path);
+    if (std::find(verify.begin(), verify.end(), pid) != verify.end()) {
+      ::kill(static_cast<pid_t>(pid), SIGKILL);
+    }
+  }
+
+  auto kill_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < kill_deadline) {
+    if (find_running_pids(appimage_path).empty()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return true;
+}
+
+} // namespace capsule

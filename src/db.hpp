@@ -1,0 +1,165 @@
+#pragma once
+
+#include "json.hpp"
+#include "paths.hpp"
+
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <sqlite3.h>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace capsule {
+
+namespace fs = std::filesystem;
+
+struct AppRecord {
+  std::string id;
+  std::string name;
+  std::string file_path;
+  std::string desktop_path;
+  std::optional<std::string> icon_path;
+  std::optional<std::string> version;
+  std::string format;
+  std::string arch = "unknown";
+  std::optional<std::string> wm_class;
+  std::optional<std::string> comment;
+  std::optional<std::string> categories;
+  std::optional<std::string> symlink_path;
+  std::optional<std::string> sha256;
+  uint64_t size_bytes = 0;
+  std::optional<std::string> backup_path;
+  std::optional<std::string> backup_version;
+  std::optional<std::string> backup_sha256;
+  bool hidden = false;
+  std::string created_at;
+  std::string updated_at;
+
+  Json to_json() const;
+};
+
+struct UpdateSource {
+  std::string app_id;
+  std::string kind = "github";
+  std::optional<std::string> repo;
+  std::optional<std::string> url;
+  std::optional<std::string> filename_glob;
+  std::optional<std::string> tag_prefix;
+  bool allow_prereleases = false;
+  bool allow_unverified = false;
+  std::optional<std::string> etag;
+  std::optional<std::string> last_checked_at;
+  std::optional<std::string> last_error;
+  std::optional<std::string> available_version;
+  std::optional<std::string> available_url;
+  std::optional<uint64_t> available_size;
+  std::optional<std::string> available_digest;
+  std::optional<std::string> verification;
+  std::optional<std::string> notified_version;
+
+  Json to_json() const;
+};
+
+struct LaunchProfile {
+  std::string app_id;
+  std::string args;
+  std::map<std::string, std::string> env;
+  std::string hidpi_scale = "auto";
+  std::string wayland_hint = "auto";
+  bool gamemode = false;
+  bool mangohud = false;
+  bool sandbox = false;
+  bool extract_and_run = false;
+  bool manage_symlink = true;
+
+  Json to_json() const;
+};
+
+struct Settings {
+  std::string appimages_dir;
+  bool auto_check_enabled = true;
+  uint32_t check_interval_minutes = 360;
+  bool move_on_integrate = true;
+  bool keep_backup = true;
+  bool create_symlinks = true;
+  bool watch_folder = true;
+  bool notify_updates = true;
+
+  static Settings defaults(const Paths& paths);
+  fs::path resolved_appimages_dir(const Paths& paths) const;
+  Json to_json() const;
+};
+
+struct AppView {
+  AppRecord app;
+  std::optional<UpdateSource> update_source;
+  LaunchProfile launch_profile;
+  bool running = false;
+  std::vector<uint32_t> pids;
+  bool update_available = false;
+  bool can_rollback = false;
+  bool file_exists = false;
+
+  Json to_json() const;
+};
+
+struct LegacyAppEntry {
+  std::string section_key;
+  std::optional<std::string> source_kind;
+  std::optional<std::string> repo;
+  std::optional<std::string> url;
+  std::optional<std::string> glob;
+  bool allow_prereleases = false;
+  bool allow_unverified = false;
+  std::optional<std::string> args;
+  std::map<std::string, std::string> env;
+  std::optional<std::string> hidpi;
+};
+
+std::vector<LegacyAppEntry> parse_legacy_glasschan_ini(std::string_view content);
+
+class Database {
+public:
+  Database() = default;
+  ~Database();
+  Database(const Database&) = delete;
+  Database& operator=(const Database&) = delete;
+  Database(Database&& other) noexcept;
+  Database& operator=(Database&& other) noexcept;
+
+  static std::expected<Database, std::string> open(const fs::path& path);
+
+  std::expected<void, std::string> upsert_app(const AppRecord& app);
+  std::expected<std::optional<AppRecord>, std::string> get_app(std::string_view id) const;
+  std::expected<std::optional<AppRecord>, std::string> find_app_by_target(std::string_view target) const;
+  std::expected<std::optional<AppRecord>, std::string> find_app_by_file_path(std::string_view path) const;
+  std::expected<std::vector<AppRecord>, std::string> list_apps(bool include_hidden) const;
+  std::expected<bool, std::string> delete_app(std::string_view id);
+
+  std::expected<void, std::string> upsert_update_source(const UpdateSource& src);
+  std::expected<std::optional<UpdateSource>, std::string> get_update_source(std::string_view app_id) const;
+  std::expected<bool, std::string> delete_update_source(std::string_view app_id);
+  std::expected<void, std::string> mark_notified(std::string_view app_id, std::string_view version);
+  std::expected<void, std::string> clear_available_update(std::string_view app_id);
+
+  std::expected<void, std::string> upsert_launch_profile(const LaunchProfile& prof);
+  std::expected<LaunchProfile, std::string> get_launch_profile(std::string_view app_id) const;
+
+  std::expected<Settings, std::string> get_settings(const Paths& paths) const;
+  std::expected<void, std::string> set_setting(std::string_view key, std::string_view value);
+  std::expected<void, std::string> save_settings(const Settings& s);
+
+  std::expected<AppView, std::string> build_app_view(AppRecord app,
+                                                     std::vector<uint32_t> running_pids) const;
+
+private:
+  std::expected<void, std::string> exec_sql(const char* sql) const;
+  std::expected<void, std::string> migrate();
+  sqlite3* conn_ = nullptr;
+};
+
+} // namespace capsule

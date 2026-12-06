@@ -1,0 +1,503 @@
+#include "cli.hpp"
+#include "db.hpp"
+#include "desktop.hpp"
+#include "elf.hpp"
+#include "icon.hpp"
+#include "install.hpp"
+#include "json.hpp"
+#include "launch.hpp"
+#include "net.hpp"
+#include "paths.hpp"
+#include "procs.hpp"
+#include "squashfs.hpp"
+#include "updater.hpp"
+#include "zsync.hpp"
+
+#include <arpa/inet.h>
+#include <cassert>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <zlib.h>
+
+using namespace capsule;
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+#define TEST_CASE(name) \
+  void test_##name(); \
+  struct Reg_##name { \
+    Reg_##name() { \
+      std::cout << "  [RUN ] " #name << std::flush; \
+      try { \
+        test_##name(); \
+        std::cout << " -> OK\n"; \
+        ++g_passed; \
+      } catch (const std::exception& e) { \
+        std::cout << " -> FAIL: " << e.what() << "\n"; \
+        ++g_failed; \
+      } \
+    } \
+  }; \
+  void test_##name()
+
+void expect(bool cond, const char* expr, int line) {
+  if (!cond) {
+    throw std::runtime_error(std::string("assertion failed at line ") + std::to_string(line) + ": " + expr);
+  }
+}
+
+#define EXPECT(x) expect((x), #x, __LINE__)
+
+struct TempDir {
+  fs::path path;
+  TempDir() {
+    std::string tmpl = (fs::temp_directory_path() / "capsule-test-XXXXXX").string();
+    char* p = ::mkdtemp(tmpl.data());
+    EXPECT(p != nullptr);
+    path = fs::path(p);
+  }
+  ~TempDir() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+void write_synthetic_elf64(const fs::path& path,
+                           std::array<uint8_t, 3> ai_magic,
+                           std::string_view payload_magic,
+                           std::optional<std::string_view> upd_info) {
+  std::ofstream f(path, std::ios::binary);
+  std::string shstrtab("\0.shstrtab\0.upd_info\0", 21);
+  std::string upd = upd_info ? std::string(*upd_info) : "";
+
+  uint64_t shstr_off = 64;
+  uint64_t upd_off = shstr_off + shstrtab.size();
+  uint64_t shoff = upd_off + upd.size();
+  uint16_t shnum = upd_info ? 3 : 2;
+
+  std::array<uint8_t, 64> hdr{};
+  hdr[0] = 0x7F; hdr[1] = 'E'; hdr[2] = 'L'; hdr[3] = 'F';
+  hdr[4] = 2; // ELF64
+  hdr[5] = 1; // LE
+  hdr[6] = 1;
+  hdr[8] = ai_magic[0]; hdr[9] = ai_magic[1]; hdr[10] = ai_magic[2];
+  uint16_t em = 62; // x86_64
+  std::memcpy(hdr.data() + 18, &em, 2);
+  std::memcpy(hdr.data() + 40, &shoff, 8);
+  uint16_t shent = 64;
+  std::memcpy(hdr.data() + 58, &shent, 2);
+  std::memcpy(hdr.data() + 60, &shnum, 2);
+  uint16_t shstrndx = 1;
+  std::memcpy(hdr.data() + 62, &shstrndx, 2);
+
+  f.write(reinterpret_cast<const char*>(hdr.data()), 64);
+  f.write(shstrtab.data(), static_cast<std::streamsize>(shstrtab.size()));
+  if (!upd.empty()) f.write(upd.data(), static_cast<std::streamsize>(upd.size()));
+
+  std::array<uint8_t, 64> zero{};
+  f.write(reinterpret_cast<const char*>(zero.data()), 64);
+
+  std::array<uint8_t, 64> sh1{};
+  uint32_t n1 = 1;
+  uint64_t s1 = shstrtab.size();
+  std::memcpy(sh1.data(), &n1, 4);
+  std::memcpy(sh1.data() + 24, &shstr_off, 8);
+  std::memcpy(sh1.data() + 32, &s1, 8);
+  f.write(reinterpret_cast<const char*>(sh1.data()), 64);
+
+  if (upd_info) {
+    std::array<uint8_t, 64> sh2{};
+    uint32_t n2 = 11;
+    uint64_t s2 = upd.size();
+    std::memcpy(sh2.data(), &n2, 4);
+    std::memcpy(sh2.data() + 24, &upd_off, 8);
+    std::memcpy(sh2.data() + 32, &s2, 8);
+    f.write(reinterpret_cast<const char*>(sh2.data()), 64);
+  }
+
+  f.write(payload_magic.data(), static_cast<std::streamsize>(payload_magic.size()));
+  f.write(reinterpret_cast<const char*>(zero.data()), 32);
+}
+
+std::vector<uint8_t> build_png_chunk(const char type[4], std::span<const uint8_t> data) {
+  std::vector<uint8_t> out;
+  uint32_t len = static_cast<uint32_t>(data.size());
+  out.push_back(static_cast<uint8_t>((len >> 24) & 0xFF));
+  out.push_back(static_cast<uint8_t>((len >> 16) & 0xFF));
+  out.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+  out.push_back(static_cast<uint8_t>(len & 0xFF));
+  out.insert(out.end(), type, type + 4);
+  out.insert(out.end(), data.begin(), data.end());
+
+  uLong crc = ::crc32(0L, Z_NULL, 0);
+  crc = ::crc32(crc, reinterpret_cast<const Bytef*>(out.data() + 4), static_cast<uInt>(4 + data.size()));
+  uint32_t c = static_cast<uint32_t>(crc);
+  out.push_back(static_cast<uint8_t>((c >> 24) & 0xFF));
+  out.push_back(static_cast<uint8_t>((c >> 16) & 0xFF));
+  out.push_back(static_cast<uint8_t>((c >> 8) & 0xFF));
+  out.push_back(static_cast<uint8_t>(c & 0xFF));
+  return out;
+}
+
+std::vector<uint8_t> make_minimal_png(uint32_t w, uint32_t h, bool with_text) {
+  std::vector<uint8_t> png = {137, 80, 78, 71, 13, 10, 26, 10};
+  std::array<uint8_t, 13> ihdr{};
+  ihdr[0] = static_cast<uint8_t>(w >> 24); ihdr[1] = static_cast<uint8_t>(w >> 16);
+  ihdr[2] = static_cast<uint8_t>(w >> 8); ihdr[3] = static_cast<uint8_t>(w);
+  ihdr[4] = static_cast<uint8_t>(h >> 24); ihdr[5] = static_cast<uint8_t>(h >> 16);
+  ihdr[6] = static_cast<uint8_t>(h >> 8); ihdr[7] = static_cast<uint8_t>(h);
+  ihdr[8] = 8; ihdr[9] = 6;
+  auto c_ihdr = build_png_chunk("IHDR", ihdr);
+  png.insert(png.end(), c_ihdr.begin(), c_ihdr.end());
+  if (with_text) {
+    const uint8_t txt[] = "Comment\0evil";
+    auto c_txt = build_png_chunk("tEXt", std::span<const uint8_t>(txt, sizeof(txt) - 1));
+    png.insert(png.end(), c_txt.begin(), c_txt.end());
+  }
+  const uint8_t idat[] = {0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01};
+  auto c_idat = build_png_chunk("IDAT", idat);
+  png.insert(png.end(), c_idat.begin(), c_idat.end());
+  auto c_iend = build_png_chunk("IEND", {});
+  png.insert(png.end(), c_iend.begin(), c_iend.end());
+  return png;
+}
+
+TEST_CASE(json_roundtrip_and_depth_limit) {
+  auto parsed = Json::parse(R"({"name":"Capsule","count":13,"ok":true,"arr":[1,null,"a\nb"]})");
+  EXPECT(parsed.has_value());
+  EXPECT(parsed->get_string("name") == "Capsule");
+  EXPECT(parsed->get_int("count") == 13);
+  EXPECT(parsed->get_bool("ok") == true);
+  std::string dumped = parsed->dump();
+  auto reparsed = Json::parse(dumped);
+  EXPECT(reparsed.has_value());
+
+  std::string deep(100, '[');
+  deep.append(100, ']');
+  EXPECT(!Json::parse(deep).has_value());
+}
+
+TEST_CASE(paths_slugify_and_validation) {
+  EXPECT(slugify("T3 Code (Beta)") == "t3-code-beta");
+  EXPECT(slugify("///") == "app");
+  EXPECT(friendly_name_from_filename("/tmp/EpicGamesLauncher-x86_64.AppImage") == "EpicGamesLauncher");
+  EXPECT(validate_flat_id("goverlay").has_value());
+  EXPECT(validate_flat_id("com.ente.auth").has_value());
+  EXPECT(!validate_flat_id("../evil").has_value());
+  EXPECT(!validate_flat_id("a/b").has_value());
+  EXPECT(!validate_flat_id("..").has_value());
+  EXPECT(glob_match_ci("*x86_64*.appimage", "MyApp-1.2-x86_64.AppImage"));
+}
+
+TEST_CASE(elf_detection_and_upd_info) {
+  TempDir tmp;
+  fs::path sq = tmp.path / "sq.AppImage";
+  write_synthetic_elf64(sq, {0x41, 0x49, 0x02}, "hsqs",
+                        "gh-releases-zsync|owner|repo|latest|app-*x86_64.AppImage.zsync");
+  auto info = inspect_appimage(sq);
+  EXPECT(info.has_value());
+  EXPECT(info->format == AppImageFormat::Type2Squashfs);
+  EXPECT(info->arch == AppImageArch::X86_64);
+  EXPECT(info->parsed_upd_info.has_value());
+  EXPECT(info->parsed_upd_info->owner == "owner");
+  EXPECT(info->parsed_upd_info->repo == "repo");
+
+  fs::path dw = tmp.path / "dw.AppImage";
+  write_synthetic_elf64(dw, {0x41, 0x49, 0x02}, "DWARFS\x02\x05", std::nullopt);
+  EXPECT(inspect_appimage(dw)->format == AppImageFormat::Type2Dwarfs);
+
+  fs::path ml = tmp.path / "ml.AppImage";
+  write_synthetic_elf64(ml, {0, 0, 0}, "DWARFS\x02\x05", std::nullopt);
+  EXPECT(inspect_appimage(ml)->format == AppImageFormat::MagiclessDwarfs);
+}
+
+TEST_CASE(desktop_preserves_localized_and_sanitizes) {
+  std::string src =
+      "[Desktop Entry]\n"
+      "Name=My App\n"
+      "Name[pt_BR]=Meu App\n"
+      "Exec=AppRun --flag %U\n"
+      "Icon=my-app\n"
+      "\n"
+      "[Desktop Action new-window]\n"
+      "Name=New Window\n"
+      "Exec=AppRun --new-window\n";
+  auto df = DesktopFile::parse(src);
+  EXPECT(df.has_value());
+  EXPECT(df->get("Name[pt_BR]") == "Meu App");
+  df->rewrite_for_capsule("/home/u/.local/bin/capsule", "my-app",
+                          "/home/u/AppImages/my-app.AppImage",
+                          fs::path("/home/u/.local/state/capsule/icons/my-app.png"),
+                          std::nullopt);
+  std::string rendered = df->render();
+  EXPECT(rendered.find("Name[pt_BR]=Meu App") != std::string::npos);
+  EXPECT(rendered.find("Exec=/home/u/.local/bin/capsule launch my-app -- %U") != std::string::npos);
+  EXPECT(rendered.find("launch --new-instance my-app -- --new-window") != std::string::npos);
+
+  auto evil = DesktopFile::synthetic("Evil\nExec=rm -rf /\r", "evil");
+  EXPECT(evil.render().find("\nExec=rm -rf") == std::string::npos);
+}
+
+TEST_CASE(icon_png_and_svg_sanitization) {
+  auto valid_png = make_minimal_png(64, 64, true);
+  auto san_png = sanitize_icon(valid_png);
+  EXPECT(san_png.has_value());
+  EXPECT(san_png->kind == IconKind::Png);
+  std::string_view png_sv(reinterpret_cast<const char*>(san_png->bytes.data()), san_png->bytes.size());
+  EXPECT(png_sv.find("tEXt") == std::string_view::npos);
+
+  auto huge_png = make_minimal_png(9999, 64, false);
+  EXPECT(!sanitize_icon(huge_png).has_value());
+
+  std::string dirty_svg =
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>evil()</script><defs><linearGradient id="g"/></defs><image xlink:href="https://evil.example/a.png"/><rect fill="url(#g)" stroke="url(https://evil.example/s)" onclick="bad()"/></svg>)SVG";
+  auto san_svg = sanitize_icon(std::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(dirty_svg.data()), dirty_svg.size()));
+  EXPECT(san_svg.has_value());
+  EXPECT(san_svg->kind == IconKind::Svg);
+  std::string clean(san_svg->bytes.begin(), san_svg->bytes.end());
+  EXPECT(clean.find("<script") == std::string::npos);
+  EXPECT(clean.find("onload") == std::string::npos);
+  EXPECT(clean.find("onclick") == std::string::npos);
+  EXPECT(clean.find("evil.example") == std::string::npos);
+  EXPECT(clean.find("url(#g)") != std::string::npos);
+
+  std::string xxe = R"(<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>)";
+  EXPECT(!sanitize_icon(std::span<const uint8_t>(
+             reinterpret_cast<const uint8_t*>(xxe.data()), xxe.size())).has_value());
+}
+
+TEST_CASE(squashfs_symlink_escape_blocked) {
+  EXPECT(resolve_internal_symlink("/.DirIcon", "usr/share/icons/app.png") == "/usr/share/icons/app.png");
+  EXPECT(resolve_internal_symlink("/usr/bin/link", "../share/app.desktop") == "/usr/share/app.desktop");
+  EXPECT(!resolve_internal_symlink("/.DirIcon", "../../etc/passwd").has_value());
+}
+
+TEST_CASE(ssrf_blocks_private_and_http) {
+  EXPECT(!validate_url_policy("http://example.com/a.AppImage", false).has_value());
+  EXPECT(!validate_url_policy("https://127.0.0.1/a.AppImage", false).has_value());
+  EXPECT(!validate_url_policy("https://10.0.0.1/a.AppImage", false).has_value());
+  EXPECT(!validate_url_policy("https://169.254.169.254/latest", false).has_value());
+  EXPECT(!validate_url_policy("https://100.64.0.5/internal", false).has_value());
+  EXPECT(!validate_url_policy("https://[::1]/a.AppImage", false).has_value());
+  EXPECT(!validate_url_policy("https://user:pass@github.com/a", false).has_value());
+  EXPECT(!validate_url_policy("https://localhost/a", false).has_value());
+  EXPECT(validate_url_policy("https://1.1.1.1/a.AppImage", false).has_value());
+}
+
+TEST_CASE(md4_and_zsync_delta_reuse) {
+  EXPECT(hex_encode(md4({})) == "31d6cfe0d16ae931b73c59d7e0c089c0");
+  const uint8_t a_b[] = {'a'};
+  EXPECT(hex_encode(md4(a_b)) == "bde52cb31de33e46245e05fbdbd6fb24");
+  const uint8_t abc[] = {'a', 'b', 'c'};
+  EXPECT(hex_encode(md4(abc)) == "a448017aaf21d8525fc10ae87aa6729d");
+
+  // Spin up loopback HTTP 206 Range server to test pure-C++ zsync block reuse end-to-end
+  int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (srv_fd < 0) return;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  if (::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(srv_fd, 4) != 0) {
+    ::close(srv_fd);
+    return;
+  }
+  socklen_t alen = sizeof(addr);
+  ::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen);
+  uint16_t port = ntohs(addr.sin_port);
+
+  constexpr size_t kBs = 2048;
+  std::vector<uint8_t> seed_data(kBs * 4);
+  for (size_t i = 0; i < seed_data.size(); ++i) seed_data[i] = static_cast<uint8_t>((i * 31 + 7) % 251);
+  std::vector<uint8_t> target_data = seed_data;
+  for (size_t i = kBs * 2; i < kBs * 3; ++i) target_data[i] ^= 0x5Au;
+
+  std::string target_sha1 = sha1_bytes(target_data);
+  std::string base_url = "http://127.0.0.1:" + std::to_string(port) + "/";
+  std::string hdr = "zsync: 0.6.2\nFilename: app.AppImage\nBlocksize: " + std::to_string(kBs) +
+                    "\nLength: " + std::to_string(target_data.size()) +
+                    "\nHash-Lengths: 1,2,8\nURL: " + base_url + "app.AppImage\nSHA-1: " + target_sha1 + "\n\n";
+  std::vector<uint8_t> ctrl_raw(hdr.begin(), hdr.end());
+  for (size_t blk = 0; blk < 4; ++blk) {
+    std::span<const uint8_t> sp(target_data.data() + blk * kBs, kBs);
+    uint32_t rs = zsync_rsum(sp, 2);
+    ctrl_raw.push_back(static_cast<uint8_t>((rs >> 8) & 0xFF));
+    ctrl_raw.push_back(static_cast<uint8_t>(rs & 0xFF));
+    auto h = md4(sp);
+    ctrl_raw.insert(ctrl_raw.end(), h.begin(), h.begin() + 8);
+  }
+
+  std::thread server([srv_fd, target_data]() {
+    int cfd = ::accept(srv_fd, nullptr, nullptr);
+    if (cfd >= 0) {
+      std::string req;
+      char buf[1024];
+      while (req.find("\r\n\r\n") == std::string::npos) {
+        ssize_t n = ::read(cfd, buf, sizeof(buf));
+        if (n <= 0) break;
+        req.append(buf, static_cast<size_t>(n));
+      }
+      size_t rpos = to_lower_ascii(req).find("range: bytes=");
+      if (rpos != std::string::npos) {
+        size_t eol = req.find("\r\n", rpos);
+        std::string spec = req.substr(rpos + 13, eol - (rpos + 13));
+        size_t dash = spec.find('-');
+        size_t s = std::stoull(spec.substr(0, dash));
+        size_t e = std::stoull(spec.substr(dash + 1));
+        size_t len = e - s + 1;
+        std::string resp = "HTTP/1.1 206 Partial Content\r\nContent-Length: " + std::to_string(len) +
+                           "\r\nContent-Range: bytes " + std::to_string(s) + "-" + std::to_string(e) + "/" +
+                           std::to_string(target_data.size()) + "\r\nConnection: close\r\n\r\n";
+        (void)::write(cfd, resp.data(), resp.size());
+        (void)::write(cfd, target_data.data() + s, len);
+      }
+      ::close(cfd);
+    }
+    ::close(srv_fd);
+  });
+
+  TempDir tmp;
+  fs::path seed_path = tmp.path / "seed.AppImage";
+  fs::path dest_path = tmp.path / "dest.AppImage";
+  {
+    std::ofstream sf(seed_path, std::ios::binary);
+    sf.write(reinterpret_cast<const char*>(seed_data.data()), static_cast<std::streamsize>(seed_data.size()));
+  }
+
+  auto ctrl = parse_zsync(ctrl_raw, base_url + "app.AppImage.zsync");
+  EXPECT(ctrl.has_value());
+  HttpClient client(/*allow_local_http=*/true);
+  auto report = download_with_zsync(client, *ctrl, seed_path, dest_path, nullptr);
+  server.join();
+
+  EXPECT(report.has_value());
+  EXPECT(report->used_delta);
+  EXPECT(report->reused_bytes == kBs * 3);
+  EXPECT(report->downloaded_bytes == kBs);
+  EXPECT(report->summary.sha1 == target_sha1);
+}
+
+TEST_CASE(updater_arch_and_sha256sums) {
+  std::vector<ReleaseAssetCandidate> assets = {
+      {"ente-auth-arm64.AppImage", "https://example.com/arm64", 100, std::nullopt},
+      {"ente-auth-x86_64.AppImage", "https://example.com/x64", 120, std::nullopt},
+  };
+  auto idx = pick_best_asset_index(assets, "*ente-auth*", AppImageArch::X86_64);
+  EXPECT(idx.has_value() && *idx == 1);
+
+  std::string sums =
+      "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef  other.AppImage\n"
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *MyApp-x86_64.AppImage\n";
+  EXPECT(parse_sha256sums_for_file(sums, "MyApp-x86_64.AppImage") ==
+         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+}
+
+TEST_CASE(sqlite_cli_lifecycle_rollback_trash_and_symlink_safety) {
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  EXPECT(paths.ensure_dirs().has_value());
+  fs::create_directories(paths.default_appimages_dir);
+
+  // Place a real binary in bin_dir to verify symlink manager never clobbers it
+  fs::path real_bin = paths.bin_dir / "goverlay";
+  {
+    std::ofstream bf(real_bin);
+    bf << "#!/bin/sh\necho keep-me\n";
+  }
+
+  fs::path gov = paths.default_appimages_dir / "goverlay.AppImage";
+  write_synthetic_elf64(gov, {0x41, 0x49, 0x02}, "DWARFS\x02\x05payload-v1", std::nullopt);
+
+  fs::create_directories(paths.legacy_glasschan_ini.parent_path());
+  {
+    std::ofstream ini(paths.legacy_glasschan_ini);
+    ini << "[app.goverlay]\nupdate_source = github:benjamimgois/goverlay\nallow_prereleases = true\nargs = --vulkan\n";
+  }
+
+  bool json_mode = false;
+  EXPECT(run_cli({"sync", "--import-legacy"}, paths, json_mode).has_value());
+
+  auto db = Database::open(paths.db_path());
+  EXPECT(db.has_value());
+  auto app = db->get_app("goverlay");
+  EXPECT(app.has_value() && app->has_value());
+  EXPECT((*app)->format == "type2-dwarfs");
+
+  // Real binary in ~/.local/bin must NOT have been clobbered
+  EXPECT(!fs::is_symlink(real_bin));
+
+  auto src = db->get_update_source("goverlay");
+  EXPECT(src.has_value() && src->has_value());
+  EXPECT((*src)->repo == "benjamimgois/goverlay");
+  EXPECT((*src)->allow_prereleases);
+
+  // Persistent notification dedupe
+  EXPECT(db->mark_notified("goverlay", "1.2.0").has_value());
+  EXPECT(db->get_update_source("goverlay")->value().notified_version == "1.2.0");
+
+  // CLI config + source + settings
+  EXPECT(run_cli({"config", "goverlay", "--gamemode", "true", "--env", "FOO=bar", "--wayland", "wayland"}, paths, json_mode).has_value());
+  auto prof = db->get_launch_profile("goverlay");
+  EXPECT(prof->gamemode && prof->env["FOO"] == "bar" && prof->wayland_hint == "wayland");
+
+  EXPECT(run_cli({"source", "goverlay", "--tag-prefix", "nightly-"}, paths, json_mode).has_value());
+  EXPECT(db->get_update_source("goverlay")->value().tag_prefix == "nightly-");
+
+  EXPECT(run_cli({"settings", "--interval", "120"}, paths, json_mode).has_value());
+  EXPECT(db->get_settings(paths)->check_interval_minutes == 120);
+
+  // Simulate backup & rollback
+  auto bp = paths.backup_path_for("goverlay");
+  fs::copy_file((*app)->file_path, *bp);
+  AppRecord updated = **app;
+  updated.version = "2.0.0";
+  updated.backup_path = bp->string();
+  updated.backup_version = "1.0.0";
+  updated.backup_sha256 = (*app)->sha256;
+  EXPECT(db->upsert_app(updated).has_value());
+
+  auto restored = rollback_app(paths, *db, "goverlay");
+  EXPECT(restored.has_value() && restored->version == "1.0.0" && !restored->backup_path.has_value());
+
+  // Remove to FreeDesktop Trash
+  EXPECT(run_cli({"remove", "goverlay", "--trash"}, paths, json_mode).has_value());
+  EXPECT(!fs::exists(gov));
+  EXPECT(fs::is_regular_file(paths.trash_dir / "files/goverlay.AppImage"));
+  EXPECT(fs::is_regular_file(paths.trash_dir / "info/goverlay.AppImage.trashinfo"));
+  EXPECT(!db->get_app("goverlay")->has_value());
+}
+
+TEST_CASE(launch_word_splitting_and_procs) {
+  auto words = split_shell_words("--flag \"hello world\" 'single' plain");
+  EXPECT(words.size() == 4 && words[1] == "hello world" && words[2] == "single");
+  EXPECT(find_running_pids("/nonexistent/definitely-not-running.AppImage").empty());
+}
+
+} // namespace
+
+int main() {
+  std::cout << "Running Capsule C++23 test suite:\n";
+  Reg_json_roundtrip_and_depth_limit t1;
+  Reg_paths_slugify_and_validation t2;
+  Reg_elf_detection_and_upd_info t3;
+  Reg_desktop_preserves_localized_and_sanitizes t4;
+  Reg_icon_png_and_svg_sanitization t5;
+  Reg_squashfs_symlink_escape_blocked t6;
+  Reg_ssrf_blocks_private_and_http t7;
+  Reg_md4_and_zsync_delta_reuse t8;
+  Reg_updater_arch_and_sha256sums t9;
+  Reg_sqlite_cli_lifecycle_rollback_trash_and_symlink_safety t10;
+  Reg_launch_word_splitting_and_procs t11;
+
+  std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
+  return g_failed == 0 ? 0 : 1;
+}

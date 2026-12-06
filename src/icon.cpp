@@ -1,0 +1,355 @@
+#include "icon.hpp"
+#include "paths.hpp"
+
+#include <array>
+#include <cctype>
+#include <cstring>
+#include <zlib.h>
+
+namespace capsule {
+
+namespace {
+
+constexpr std::array<uint8_t, 8> kPngSig = {137, 80, 78, 71, 13, 10, 26, 10};
+
+uint32_t read_be32(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+bool valid_png_depth_color(uint8_t depth, uint8_t color) {
+  switch (color) {
+    case 0: return depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16;
+    case 2: return depth == 8 || depth == 16;
+    case 3: return depth == 1 || depth == 2 || depth == 4 || depth == 8;
+    case 4: return depth == 8 || depth == 16;
+    case 6: return depth == 8 || depth == 16;
+    default: return false;
+  }
+}
+
+uint32_t png_crc32(const uint8_t* chunk_type_and_data, size_t len) {
+  uLong crc = ::crc32(0L, Z_NULL, 0);
+  crc = ::crc32(crc, chunk_type_and_data, static_cast<uInt>(len));
+  return static_cast<uint32_t>(crc);
+}
+
+std::string strip_element_block(std::string_view input, std::string_view tag) {
+  std::string open_pat = "<" + std::string(tag);
+  std::string close_pat = "</" + std::string(tag);
+  std::string out;
+  out.reserve(input.size());
+  size_t cursor = 0;
+
+  while (cursor < input.size()) {
+    std::string rest_low = to_lower_ascii(input.substr(cursor));
+    size_t rel = rest_low.find(open_pat);
+    if (rel == std::string::npos) {
+      out.append(input.substr(cursor));
+      break;
+    }
+    size_t abs_start = cursor + rel;
+    size_t after_tag = abs_start + open_pat.size();
+    bool boundary = after_tag < input.size() &&
+                    (input[after_tag] == ' ' || input[after_tag] == '>' ||
+                     input[after_tag] == '/' || input[after_tag] == '\t' ||
+                     input[after_tag] == '\n' || input[after_tag] == '\r');
+    if (!boundary) {
+      out.append(input.substr(cursor, after_tag - cursor));
+      cursor = after_tag;
+      continue;
+    }
+
+    out.append(input.substr(cursor, abs_start - cursor));
+    size_t gt_rel = input.substr(after_tag).find('>');
+    if (gt_rel == std::string_view::npos) break;
+    size_t open_end = after_tag + gt_rel + 1;
+    std::string open_inner = trim_ascii(input.substr(after_tag, gt_rel));
+    if (!open_inner.empty() && open_inner.back() == '/') {
+      cursor = open_end;
+      continue;
+    }
+
+    std::string after_low = to_lower_ascii(input.substr(open_end));
+    size_t close_rel = after_low.find(close_pat);
+    if (close_rel == std::string::npos) break;
+    size_t close_start = open_end + close_rel;
+    size_t close_gt = input.substr(close_start).find('>');
+    if (close_gt == std::string_view::npos) break;
+    cursor = close_start + close_gt + 1;
+  }
+  return out;
+}
+
+std::string strip_event_handlers(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  size_t i = 0;
+  bool in_tag = false;
+
+  while (i < input.size()) {
+    unsigned char b = static_cast<unsigned char>(input[i]);
+    if (!in_tag) {
+      if (b == '<') in_tag = true;
+      out.push_back(static_cast<char>(b));
+      ++i;
+      continue;
+    }
+    if (b == '>') {
+      in_tag = false;
+      out.push_back('>');
+      ++i;
+      continue;
+    }
+    if (std::isspace(b)) {
+      size_t ws_start = i;
+      while (i < input.size() && std::isspace(static_cast<unsigned char>(input[i]))) ++i;
+      if (i + 3 < input.size() && (input[i] == 'o' || input[i] == 'O') &&
+          (input[i + 1] == 'n' || input[i + 1] == 'N') &&
+          std::isalpha(static_cast<unsigned char>(input[i + 2]))) {
+        size_t attr_start = i;
+        while (i < input.size() && std::isalpha(static_cast<unsigned char>(input[i]))) ++i;
+        size_t eq_pos = i;
+        while (eq_pos < input.size() && std::isspace(static_cast<unsigned char>(input[eq_pos]))) {
+          ++eq_pos;
+        }
+        if (eq_pos < input.size() && input[eq_pos] == '=') {
+          size_t v = eq_pos + 1;
+          while (v < input.size() && std::isspace(static_cast<unsigned char>(input[v]))) ++v;
+          if (v < input.size() && (input[v] == '"' || input[v] == '\'')) {
+            char q = input[v++];
+            while (v < input.size() && input[v] != q) ++v;
+            if (v < input.size()) ++v;
+          } else {
+            while (v < input.size() && !std::isspace(static_cast<unsigned char>(input[v])) &&
+                   input[v] != '>' && input[v] != '/') {
+              ++v;
+            }
+          }
+          i = v;
+          continue;
+        }
+        out.append(input.substr(ws_start, attr_start - ws_start));
+        i = attr_start;
+        continue;
+      }
+      out.append(input.substr(ws_start, i - ws_start));
+      continue;
+    }
+    out.push_back(static_cast<char>(b));
+    ++i;
+  }
+  return out;
+}
+
+std::string strip_external_refs(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  size_t cursor = 0;
+
+  while (cursor < input.size()) {
+    std::string rest_low = to_lower_ascii(input.substr(cursor));
+    size_t next_href = rest_low.find("href=");
+    size_t next_url = rest_low.find("url(");
+
+    bool is_href = false;
+    size_t rel = std::string::npos;
+    if (next_href != std::string::npos && (next_url == std::string::npos || next_href < next_url)) {
+      rel = next_href;
+      is_href = true;
+    } else if (next_url != std::string::npos) {
+      rel = next_url;
+      is_href = false;
+    } else {
+      out.append(input.substr(cursor));
+      break;
+    }
+
+    size_t abs = cursor + rel;
+    if (is_href) {
+      size_t val_start = abs + 5;
+      if (val_start < input.size() && (input[val_start] == '"' || input[val_start] == '\'')) {
+        char q = input[val_start];
+        size_t inner_start = val_start + 1;
+        size_t end_rel = input.substr(inner_start).find(q);
+        if (end_rel != std::string_view::npos) {
+          std::string inner = trim_ascii(input.substr(inner_start, end_rel));
+          std::string inner_low = to_lower_ascii(inner);
+          bool safe = inner.starts_with("#") ||
+                      inner_low.starts_with("data:image/png;base64,") ||
+                      inner_low.starts_with("data:image/jpeg;base64,");
+          if (safe) {
+            out.append(input.substr(cursor, (inner_start + end_rel + 1) - cursor));
+          } else {
+            out.append(input.substr(cursor, val_start - cursor));
+            out.push_back(q);
+            out.push_back(q);
+          }
+          cursor = inner_start + end_rel + 1;
+          continue;
+        }
+      }
+      out.append(input.substr(cursor, (abs + 5) - cursor));
+      cursor = abs + 5;
+    } else {
+      size_t inner_start = abs + 4;
+      size_t end_rel = input.substr(inner_start).find(')');
+      if (end_rel != std::string_view::npos) {
+        std::string inner = trim_ascii(input.substr(inner_start, end_rel));
+        while (!inner.empty() && (inner.front() == '"' || inner.front() == '\'')) inner.erase(inner.begin());
+        while (!inner.empty() && (inner.back() == '"' || inner.back() == '\'')) inner.pop_back();
+        if (inner.starts_with("#")) {
+          out.append(input.substr(cursor, (inner_start + end_rel + 1) - cursor));
+        } else {
+          out.append(input.substr(cursor, abs - cursor));
+          out += "none";
+        }
+        cursor = inner_start + end_rel + 1;
+        continue;
+      }
+      out.append(input.substr(cursor, inner_start - cursor));
+      cursor = inner_start;
+    }
+  }
+  return out;
+}
+
+} // namespace
+
+std::string_view icon_kind_ext(IconKind k) {
+  return k == IconKind::Png ? "png" : "svg";
+}
+
+std::expected<std::vector<uint8_t>, std::string> sanitize_png(std::span<const uint8_t> raw) {
+  if (raw.size() > kMaxPngBytes) return std::unexpected("PNG exceeds size limit");
+  if (raw.size() < 33 || std::memcmp(raw.data(), kPngSig.data(), 8) != 0) {
+    return std::unexpected("invalid PNG signature");
+  }
+
+  std::vector<uint8_t> out;
+  out.reserve(raw.size());
+  out.insert(out.end(), kPngSig.begin(), kPngSig.end());
+
+  size_t pos = 8;
+  bool saw_ihdr = false, saw_idat = false, saw_iend = false, saw_plte = false;
+  uint8_t color_type = 0;
+
+  while (pos < raw.size()) {
+    if (raw.size() - pos < 12) return std::unexpected("truncated PNG chunk header");
+    uint32_t length = read_be32(raw.data() + pos);
+    const uint8_t* ctype = raw.data() + pos + 4;
+    size_t data_start = pos + 8;
+    if (length > raw.size() - data_start) return std::unexpected("truncated PNG chunk body");
+    size_t data_end = data_start + length;
+    if (raw.size() - data_end < 4) return std::unexpected("truncated PNG chunk CRC");
+    size_t crc_end = data_end + 4;
+
+    uint32_t expected_crc = read_be32(raw.data() + data_end);
+    uint32_t actual_crc = png_crc32(ctype, 4 + length);
+    if (actual_crc != expected_crc) return std::unexpected("PNG chunk CRC mismatch");
+
+    std::string_view type_sv(reinterpret_cast<const char*>(ctype), 4);
+    if (!saw_ihdr) {
+      if (type_sv != "IHDR" || length != 13) {
+        return std::unexpected("first PNG chunk must be 13-byte IHDR");
+      }
+      const uint8_t* d = raw.data() + data_start;
+      uint32_t w = read_be32(d);
+      uint32_t h = read_be32(d + 4);
+      uint8_t depth = d[8];
+      color_type = d[9];
+      uint8_t comp = d[10];
+      uint8_t filt = d[11];
+      uint8_t inter = d[12];
+
+      if (w == 0 || h == 0 || w > kMaxPngDimension || h > kMaxPngDimension) {
+        return std::unexpected("PNG dimensions out of bounds");
+      }
+      if (!valid_png_depth_color(depth, color_type)) {
+        return std::unexpected("invalid PNG bit depth / color type");
+      }
+      if (comp != 0 || filt != 0 || (inter != 0 && inter != 1)) {
+        return std::unexpected("invalid PNG compression/filter/interlace");
+      }
+      saw_ihdr = true;
+      out.insert(out.end(), raw.begin() + static_cast<ptrdiff_t>(pos),
+                 raw.begin() + static_cast<ptrdiff_t>(crc_end));
+    } else if (type_sv == "PLTE") {
+      if (length == 0 || (length % 3) != 0 || length > 768) {
+        return std::unexpected("invalid PLTE chunk");
+      }
+      saw_plte = true;
+      out.insert(out.end(), raw.begin() + static_cast<ptrdiff_t>(pos),
+                 raw.begin() + static_cast<ptrdiff_t>(crc_end));
+    } else if (type_sv == "IDAT") {
+      saw_idat = true;
+      out.insert(out.end(), raw.begin() + static_cast<ptrdiff_t>(pos),
+                 raw.begin() + static_cast<ptrdiff_t>(crc_end));
+    } else if (type_sv == "tRNS" || type_sv == "sRGB" || type_sv == "gAMA" ||
+               type_sv == "cHRM" || type_sv == "pHYs") {
+      out.insert(out.end(), raw.begin() + static_cast<ptrdiff_t>(pos),
+                 raw.begin() + static_cast<ptrdiff_t>(crc_end));
+    } else if (type_sv == "IEND") {
+      if (length != 0) return std::unexpected("non-empty IEND chunk");
+      saw_iend = true;
+      out.insert(out.end(), raw.begin() + static_cast<ptrdiff_t>(pos),
+                 raw.begin() + static_cast<ptrdiff_t>(crc_end));
+      break;
+    }
+    pos = crc_end;
+  }
+
+  if (!saw_ihdr || !saw_idat || !saw_iend) {
+    return std::unexpected("PNG missing required IHDR/IDAT/IEND");
+  }
+  if (color_type == 3 && !saw_plte) {
+    return std::unexpected("indexed PNG missing PLTE");
+  }
+  return out;
+}
+
+std::expected<std::vector<uint8_t>, std::string> sanitize_svg(std::string_view raw) {
+  if (raw.size() > kMaxSvgBytes) return std::unexpected("SVG exceeds size limit");
+  std::string low = to_lower_ascii(raw);
+  if (low.find("<!doctype") != std::string::npos || low.find("<!entity") != std::string::npos) {
+    return std::unexpected("SVG contains forbidden DOCTYPE or ENTITY declaration");
+  }
+  if (low.find("<svg") == std::string::npos || low.find("</svg") == std::string::npos) {
+    return std::unexpected("SVG missing root <svg>...</svg>");
+  }
+
+  std::string clean(raw);
+  for (std::string_view tag : {"script", "foreignobject", "iframe", "object", "embed", "audio", "video"}) {
+    clean = strip_element_block(clean, tag);
+  }
+  clean = strip_event_handlers(clean);
+  clean = strip_external_refs(clean);
+
+  std::string clean_low = to_lower_ascii(clean);
+  if (clean_low.find("javascript:") != std::string::npos || clean_low.find("<script") != std::string::npos) {
+    return std::unexpected("SVG still contains active script content");
+  }
+  return std::vector<uint8_t>(clean.begin(), clean.end());
+}
+
+std::expected<SanitizedIcon, std::string> sanitize_icon(std::span<const uint8_t> raw) {
+  if (raw.size() >= 8 && std::memcmp(raw.data(), kPngSig.data(), 8) == 0) {
+    auto png = sanitize_png(raw);
+    if (!png) return std::unexpected(png.error());
+    return SanitizedIcon{IconKind::Png, std::move(*png)};
+  }
+
+  std::string_view sv(reinterpret_cast<const char*>(raw.data()), raw.size());
+  if (sv.starts_with("\xEF\xBB\xBF")) sv.remove_prefix(3);
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+  if (sv.starts_with("<svg") || sv.starts_with("<?xml") || sv.starts_with("<!--")) {
+    if (to_lower_ascii(sv).find("<svg") != std::string::npos) {
+      auto svg = sanitize_svg(sv);
+      if (!svg) return std::unexpected(svg.error());
+      return SanitizedIcon{IconKind::Svg, std::move(*svg)};
+    }
+  }
+  return std::unexpected("unsupported or invalid icon format (only sanitized PNG and SVG accepted)");
+}
+
+} // namespace capsule

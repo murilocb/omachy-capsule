@@ -1,0 +1,904 @@
+#include "updater.hpp"
+#include "extract.hpp"
+#include "install.hpp"
+#include "net.hpp"
+#include "procs.hpp"
+#include "zsync.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fcntl.h>
+#include <mutex>
+#include <sstream>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+namespace capsule {
+
+namespace {
+
+constexpr size_t kMaxConcurrency = 8;
+
+struct ResolvedRelease {
+  std::string version;
+  std::string download_url;
+  std::optional<uint64_t> size;
+  std::optional<std::string> digest;
+  std::string verification = "none";
+  std::optional<std::string> etag;
+};
+
+bool is_valid_sha256_hex(std::string_view s) {
+  if (s.size() != 64) return false;
+  return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+bool is_newer_or_different(const std::optional<std::string>& current, std::string_view available) {
+  if (!current || trim_ascii(*current).empty()) return true;
+  return normalize_version(*current) != normalize_version(available);
+}
+
+bool matches_arch(std::string_view low, AppImageArch arch) {
+  switch (arch) {
+    case AppImageArch::X86_64:
+      return low.find("x86_64") != std::string_view::npos ||
+             low.find("amd64") != std::string_view::npos ||
+             low.find("x64") != std::string_view::npos;
+    case AppImageArch::Aarch64:
+      return low.find("aarch64") != std::string_view::npos ||
+             low.find("arm64") != std::string_view::npos;
+    case AppImageArch::X86:
+      return low.find("i386") != std::string_view::npos ||
+             low.find("i686") != std::string_view::npos;
+    case AppImageArch::Arm:
+      return low.find("armv7") != std::string_view::npos ||
+             low.find("armhf") != std::string_view::npos;
+    case AppImageArch::Riscv64:
+      return low.find("riscv64") != std::string_view::npos;
+    case AppImageArch::Unknown:
+      return false;
+  }
+  return false;
+}
+
+bool is_incompatible_arch(std::string_view low, AppImageArch arch) {
+  bool x64 = low.find("x86_64") != std::string_view::npos ||
+             low.find("amd64") != std::string_view::npos ||
+             low.find("x64") != std::string_view::npos;
+  bool arm64 = low.find("aarch64") != std::string_view::npos ||
+               low.find("arm64") != std::string_view::npos;
+  bool armv7 = low.find("armv7") != std::string_view::npos ||
+               low.find("armhf") != std::string_view::npos;
+  bool x86 = low.find("i386") != std::string_view::npos ||
+             low.find("i686") != std::string_view::npos;
+
+  if (arch == AppImageArch::X86_64) return (arm64 || armv7 || x86) && !x64;
+  if (arch == AppImageArch::Aarch64) return (x64 || armv7 || x86) && !arm64;
+  return false;
+}
+
+struct GhLikeRelease {
+  std::string tag_name;
+  bool draft = false;
+  bool prerelease = false;
+  std::vector<ReleaseAssetCandidate> assets;
+};
+
+std::vector<GhLikeRelease> parse_gh_releases(const Json& j) {
+  std::vector<GhLikeRelease> out;
+  auto parse_one = [](const Json& r) -> std::optional<GhLikeRelease> {
+    auto tag = r.get_string("tag_name");
+    if (!tag) return std::nullopt;
+    GhLikeRelease rel;
+    rel.tag_name = *tag;
+    rel.draft = r.get_bool("draft").value_or(false);
+    rel.prerelease = r.get_bool("prerelease").value_or(false);
+    if (const Json* arr = r.find("assets"); arr && arr->is_array()) {
+      for (const auto& a : arr->as_array()) {
+        auto name = a.get_string("name");
+        auto url = a.get_string("browser_download_url");
+        if (!name || !url) continue;
+        ReleaseAssetCandidate c;
+        c.name = *name;
+        c.url = *url;
+        if (auto sz = a.get_int("size"); sz && *sz >= 0) c.size = static_cast<uint64_t>(*sz);
+        c.digest = a.get_string("digest");
+        rel.assets.push_back(std::move(c));
+      }
+    }
+    return rel;
+  };
+
+  if (j.is_array()) {
+    for (const auto& item : j.as_array()) {
+      if (auto r = parse_one(item)) out.push_back(std::move(*r));
+    }
+  } else if (j.is_object()) {
+    if (auto r = parse_one(j)) out.push_back(std::move(*r));
+  }
+  return out;
+}
+
+std::expected<std::optional<ResolvedRelease>, std::string> resolve_gh_like(
+    const HttpClient& client,
+    const std::vector<GhLikeRelease>& releases,
+    const UpdateSource& src,
+    AppImageArch arch,
+    std::optional<std::string> etag) {
+  std::optional<std::string_view> glob =
+      (src.filename_glob && !trim_ascii(*src.filename_glob).empty())
+          ? std::optional<std::string_view>(*src.filename_glob)
+          : std::nullopt;
+
+  for (const auto& rel : releases) {
+    if (rel.draft) continue;
+    if (rel.prerelease && !src.allow_prereleases) continue;
+    if (src.tag_prefix && !src.tag_prefix->empty() && !rel.tag_name.starts_with(*src.tag_prefix)) {
+      continue;
+    }
+
+    std::vector<ReleaseAssetCandidate> appimages;
+    for (const auto& a : rel.assets) {
+      if (to_lower_ascii(a.name).ends_with(".appimage")) appimages.push_back(a);
+    }
+    auto idx = pick_best_asset_index(appimages, glob, arch);
+    if (!idx) continue;
+    const auto& chosen = appimages[*idx];
+
+    // 1. Companion .zsync asset (gives delta + SHA-1)
+    std::string zsync_name_low = to_lower_ascii(chosen.name + ".zsync");
+    for (const auto& a : rel.assets) {
+      if (to_lower_ascii(a.name) == zsync_name_low) {
+        return ResolvedRelease{
+            .version = rel.tag_name,
+            .download_url = a.url,
+            .size = chosen.size,
+            .digest = chosen.digest,
+            .verification = "zsync-sha1",
+            .etag = std::move(etag),
+        };
+      }
+    }
+
+    // 2. Native GitHub sha256 digest
+    if (chosen.digest && chosen.digest->starts_with("sha256:")) {
+      std::string hex_sha = chosen.digest->substr(7);
+      if (is_valid_sha256_hex(hex_sha)) {
+        return ResolvedRelease{
+            .version = rel.tag_name,
+            .download_url = chosen.url,
+            .size = chosen.size,
+            .digest = "sha256:" + to_lower_ascii(hex_sha),
+            .verification = "sha256",
+            .etag = std::move(etag),
+        };
+      }
+    }
+
+    // 3. Companion SHA256SUMS / *.sha256
+    std::string chosen_low = to_lower_ascii(chosen.name);
+    for (const auto& a : rel.assets) {
+      std::string l = to_lower_ascii(a.name);
+      if (l == "sha256sums" || l == "sha256sums.txt" || l == chosen_low + ".sha256" ||
+          l == chosen_low + ".sha256sum" || l.ends_with("sha256sums.txt")) {
+        auto fetched = client.get_bytes(a.url, std::nullopt, std::nullopt, std::nullopt, 512 * 1024);
+        if (fetched && !fetched->not_modified) {
+          std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
+          if (auto found_sha = parse_sha256sums_for_file(sv, chosen.name); found_sha) {
+            return ResolvedRelease{
+                .version = rel.tag_name,
+                .download_url = chosen.url,
+                .size = chosen.size,
+                .digest = "sha256:" + *found_sha,
+                .verification = "sha256sums",
+                .etag = std::move(etag),
+            };
+          }
+        }
+        break;
+      }
+    }
+
+    return ResolvedRelease{
+        .version = rel.tag_name,
+        .download_url = chosen.url,
+        .size = chosen.size,
+        .digest = std::nullopt,
+        .verification = "none",
+        .etag = std::move(etag),
+    };
+  }
+  return std::unexpected("no matching AppImage asset found in releases");
+}
+
+std::expected<std::optional<ResolvedRelease>, std::string> resolve_github(
+    const HttpClient& client,
+    const UpdateSource& src,
+    AppImageArch arch,
+    std::optional<std::string_view> github_token) {
+  if (!src.repo || src.repo->find('/') == std::string::npos) {
+    return std::unexpected("GitHub update source missing owner/repo");
+  }
+  bool use_list = src.allow_prereleases || (src.tag_prefix && !src.tag_prefix->empty());
+  std::string api_url = use_list
+                            ? ("https://api.github.com/repos/" + *src.repo + "/releases?per_page=25")
+                            : ("https://api.github.com/repos/" + *src.repo + "/releases/latest");
+  auto fetched = client.get_bytes(api_url,
+                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  github_token,
+                                  "application/vnd.github+json",
+                                  kMaxMetadataBytes);
+  if (!fetched) return std::unexpected(fetched.error());
+  if (fetched->not_modified) return std::nullopt;
+
+  std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
+  auto json = Json::parse(sv);
+  if (!json) return std::unexpected("failed parsing GitHub JSON: " + json.error());
+  return resolve_gh_like(client, parse_gh_releases(*json), src, arch, std::move(fetched->etag));
+}
+
+std::expected<std::optional<ResolvedRelease>, std::string> resolve_forgejo(
+    const HttpClient& client, const UpdateSource& src, AppImageArch arch) {
+  if (!src.repo || src.repo->find('/') == std::string::npos) {
+    return std::unexpected("Codeberg/Forgejo source missing owner/repo");
+  }
+  std::string base = (src.url && !src.url->empty()) ? *src.url : "https://codeberg.org";
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  std::string api_url = base + "/api/v1/repos/" + *src.repo + "/releases?limit=15";
+
+  auto fetched = client.get_bytes(api_url,
+                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  std::nullopt, std::nullopt, kMaxMetadataBytes);
+  if (!fetched) return std::unexpected(fetched.error());
+  if (fetched->not_modified) return std::nullopt;
+
+  std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
+  auto json = Json::parse(sv);
+  if (!json) return std::unexpected("failed parsing Forgejo JSON: " + json.error());
+  return resolve_gh_like(client, parse_gh_releases(*json), src, arch, std::move(fetched->etag));
+}
+
+std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
+    const HttpClient& client, const UpdateSource& src, AppImageArch arch) {
+  if (!src.repo || src.repo->empty()) return std::unexpected("GitLab source missing group/project");
+  std::string base = (src.url && !src.url->empty()) ? *src.url : "https://gitlab.com";
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  std::string encoded;
+  for (char c : *src.repo) {
+    if (c == '/') encoded += "%2F";
+    else encoded.push_back(c);
+  }
+  std::string api_url = base + "/api/v4/projects/" + encoded + "/releases?per_page=15";
+
+  auto fetched = client.get_bytes(api_url,
+                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  std::nullopt, std::nullopt, kMaxMetadataBytes);
+  if (!fetched) return std::unexpected(fetched.error());
+  if (fetched->not_modified) return std::nullopt;
+
+  std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
+  auto json = Json::parse(sv);
+  if (!json || !json->is_array()) return std::unexpected("failed parsing GitLab JSON");
+
+  std::optional<std::string_view> glob =
+      (src.filename_glob && !trim_ascii(*src.filename_glob).empty())
+          ? std::optional<std::string_view>(*src.filename_glob)
+          : std::nullopt;
+
+  for (const auto& rel : json->as_array()) {
+    auto tag = rel.get_string("tag_name");
+    if (!tag) continue;
+    if (src.tag_prefix && !src.tag_prefix->empty() && !tag->starts_with(*src.tag_prefix)) continue;
+    const Json* assets = rel.find("assets");
+    const Json* links = (assets && assets->is_object()) ? assets->find("links") : nullptr;
+    if (!links || !links->is_array()) continue;
+
+    std::vector<ReleaseAssetCandidate> cands;
+    for (const auto& l : links->as_array()) {
+      auto name = l.get_string("name");
+      auto direct = l.get_string("direct_asset_url");
+      auto url = direct ? direct : l.get_string("url");
+      if (!name || !url) continue;
+      if (to_lower_ascii(*name).ends_with(".appimage") || to_lower_ascii(*url).ends_with(".appimage")) {
+        cands.push_back(ReleaseAssetCandidate{.name = *name, .url = *url});
+      }
+    }
+    if (auto idx = pick_best_asset_index(cands, glob, arch); idx) {
+      return ResolvedRelease{
+          .version = *tag,
+          .download_url = cands[*idx].url,
+          .size = std::nullopt,
+          .digest = std::nullopt,
+          .verification = "none",
+          .etag = std::move(fetched->etag),
+      };
+    }
+  }
+  return std::unexpected("no matching AppImage asset found in GitLab releases");
+}
+
+std::expected<std::optional<ResolvedRelease>, std::string> resolve_zsync_src(
+    const HttpClient& client, const UpdateSource& src) {
+  if (!src.url || src.url->empty()) return std::unexpected("zsync source missing URL");
+  auto fetched = client.get_bytes(*src.url,
+                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  std::nullopt, std::nullopt, kMaxMetadataBytes);
+  if (!fetched) return std::unexpected(fetched.error());
+  if (fetched->not_modified) return std::nullopt;
+
+  auto ctrl = parse_zsync(fetched->body, fetched->final_url);
+  if (!ctrl) return std::unexpected(ctrl.error());
+  return ResolvedRelease{
+      .version = "zsync-" + ctrl->sha1_hex.substr(0, 12),
+      .download_url = fetched->final_url,
+      .size = ctrl->length,
+      .digest = "sha1:" + ctrl->sha1_hex,
+      .verification = "zsync-sha1",
+      .etag = std::move(fetched->etag),
+  };
+}
+
+std::expected<std::optional<ResolvedRelease>, std::string> resolve_static_src(
+    const HttpClient& client, const UpdateSource& src) {
+  if (!src.url || src.url->empty()) return std::unexpected("static source missing URL");
+  auto fetched = client.get_bytes(*src.url,
+                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  std::nullopt, std::nullopt, 1024);
+  if (!fetched) return std::unexpected(fetched.error());
+  if (fetched->not_modified) return std::nullopt;
+  std::string ver = fetched->etag.value_or("latest");
+  while (!ver.empty() && ver.front() == '"') ver.erase(ver.begin());
+  while (!ver.empty() && ver.back() == '"') ver.pop_back();
+  return ResolvedRelease{
+      .version = ver.empty() ? "latest" : ver,
+      .download_url = fetched->final_url,
+      .size = std::nullopt,
+      .digest = std::nullopt,
+      .verification = "none",
+      .etag = std::move(fetched->etag),
+  };
+}
+
+std::expected<std::optional<ResolvedRelease>, std::string> resolve_latest(
+    const HttpClient& client,
+    const AppRecord& app,
+    const UpdateSource& src,
+    std::optional<std::string_view> github_token) {
+  AppImageArch arch = parse_arch_str(app.arch);
+  if (src.kind == "github") return resolve_github(client, src, arch, github_token);
+  if (src.kind == "gitlab") return resolve_gitlab(client, src, arch);
+  if (src.kind == "codeberg" || src.kind == "forgejo") return resolve_forgejo(client, src, arch);
+  if (src.kind == "zsync") return resolve_zsync_src(client, src);
+  if (src.kind == "static") return resolve_static_src(client, src);
+  return std::unexpected("unsupported update source kind '" + src.kind + "'");
+}
+
+CheckItemResult check_single_app(const HttpClient& client,
+                                 const AppRecord& app,
+                                 UpdateSource& src,
+                                 std::optional<std::string_view> github_token) {
+  src.last_checked_at = now_iso();
+  auto resolved = resolve_latest(client, app, src, github_token);
+
+  CheckItemResult item;
+  item.app_id = app.id;
+  item.name = app.name;
+  item.current_version = app.version;
+
+  if (!resolved) {
+    src.last_error = resolved.error();
+    item.status = "error";
+    item.available_version = src.available_version;
+    item.available_url = src.available_url;
+    item.available_size = src.available_size;
+    item.verification = src.verification;
+    item.error = resolved.error();
+    return item;
+  }
+
+  if (!resolved->has_value()) {
+    // HTTP 304 Not Modified
+    src.last_error.reset();
+    bool avail = src.available_version.has_value() &&
+                 is_newer_or_different(app.version, *src.available_version);
+    item.status = avail ? "update_available" : "not_modified";
+    item.available_version = src.available_version;
+    item.available_url = src.available_url;
+    item.available_size = src.available_size;
+    item.verification = src.verification;
+    item.cached_304 = true;
+    return item;
+  }
+
+  const auto& r = **resolved;
+  src.last_error.reset();
+  if (r.etag) src.etag = r.etag;
+  bool has_update = is_newer_or_different(app.version, r.version);
+  if (has_update) {
+    src.available_version = r.version;
+    src.available_url = r.download_url;
+    src.available_size = r.size;
+    src.available_digest = r.digest;
+    src.verification = r.verification;
+  } else {
+    src.available_version.reset();
+    src.available_url.reset();
+    src.available_size.reset();
+    src.available_digest.reset();
+    src.verification = r.verification;
+  }
+
+  item.status = has_update ? "update_available" : "up_to_date";
+  if (has_update) {
+    item.available_version = r.version;
+    item.available_url = r.download_url;
+  }
+  item.available_size = r.size;
+  item.verification = r.verification;
+  return item;
+}
+
+void send_update_summary_notification(
+    const std::vector<std::tuple<std::string, std::string, std::string>>& items) {
+  auto ns = which_in_path("notify-send");
+  if (!ns || items.empty()) return;
+
+  std::string summary, body;
+  if (items.size() == 1) {
+    summary = std::get<1>(items[0]) + " update available";
+    body = "Version " + std::get<2>(items[0]) + " is ready in Capsule.";
+  } else {
+    summary = std::to_string(items.size()) + " AppImage updates available";
+    size_t limit = std::min<size_t>(items.size(), 5);
+    for (size_t i = 0; i < limit; ++i) {
+      if (i > 0) body += ", ";
+      body += std::get<1>(items[i]) + " (" + std::get<2>(items[i]) + ")";
+    }
+    if (items.size() > 5) body += " +" + std::to_string(items.size() - 5) + " more";
+  }
+
+  pid_t pid = ::fork();
+  if (pid == 0) {
+    int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::dup2(devnull, STDOUT_FILENO);
+      ::dup2(devnull, STDERR_FILENO);
+      if (devnull > 2) ::close(devnull);
+    }
+    std::vector<std::string> args = {
+        ns->string(), "-a", "Capsule", "-i", "software-update-available", summary, body,
+    };
+    std::vector<char*> cargv;
+    for (auto& s : args) cargv.push_back(s.data());
+    cargv.push_back(nullptr);
+    ::execv(cargv[0], cargv.data());
+    ::_exit(127);
+  } else if (pid > 0) {
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+  }
+}
+
+} // namespace
+
+Json CheckItemResult::to_json() const {
+  Json j = Json::object();
+  j["app_id"] = app_id;
+  j["name"] = name;
+  j["status"] = status;
+  j["current_version"] = Json::from_optional(current_version);
+  j["available_version"] = Json::from_optional(available_version);
+  j["available_url"] = Json::from_optional(available_url);
+  j["available_size"] = Json::from_optional(available_size);
+  j["verification"] = Json::from_optional(verification);
+  j["cached_304"] = cached_304;
+  j["error"] = Json::from_optional(error);
+  return j;
+}
+
+Json UpdateProgressEvent::to_json() const {
+  Json j = Json::object();
+  j["event"] = event;
+  j["app_id"] = app_id;
+  j["stage"] = Json::from_optional(stage);
+  j["downloaded"] = Json::from_optional(downloaded);
+  j["total"] = Json::from_optional(total);
+  j["percent"] = percent ? Json(static_cast<int64_t>(*percent)) : Json(nullptr);
+  j["message"] = Json::from_optional(message);
+  j["used_delta"] = Json::from_optional(used_delta);
+  j["reused_bytes"] = Json::from_optional(reused_bytes);
+  return j;
+}
+
+Json UpdateApplyResult::to_json() const {
+  Json j = Json::object();
+  j["app_id"] = app_id;
+  j["name"] = name;
+  j["previous_version"] = Json::from_optional(previous_version);
+  j["new_version"] = Json::from_optional(new_version);
+  j["verification"] = verification;
+  j["used_delta"] = used_delta;
+  j["reused_bytes"] = reused_bytes;
+  j["downloaded_bytes"] = downloaded_bytes;
+  j["backup_saved"] = backup_saved;
+  return j;
+}
+
+std::optional<size_t> pick_best_asset_index(const std::vector<ReleaseAssetCandidate>& assets,
+                                            std::optional<std::string_view> glob_pat,
+                                            AppImageArch target_arch) {
+  AppImageArch arch = (target_arch == AppImageArch::Unknown) ? host_arch() : target_arch;
+  std::optional<size_t> best_idx;
+  int best_score = -1000;
+
+  for (size_t i = 0; i < assets.size(); ++i) {
+    std::string low = to_lower_ascii(assets[i].name);
+    if (glob_pat && !glob_pat->empty() && !glob_match_ci(*glob_pat, low)) continue;
+    if (is_incompatible_arch(low, arch)) continue;
+
+    int score = 10;
+    if (matches_arch(low, arch)) score += 20;
+    if (low.find("linux") != std::string::npos) score += 5;
+    if (low.find("debug") != std::string::npos || low.find("symbols") != std::string::npos) score -= 10;
+
+    if (!best_idx || score > best_score) {
+      best_score = score;
+      best_idx = i;
+    }
+  }
+  return best_idx;
+}
+
+std::optional<std::string> parse_sha256sums_for_file(std::string_view content,
+                                                     std::string_view target_filename) {
+  std::string target_low = to_lower_ascii(target_filename);
+  size_t non_empty_lines = 0;
+  std::optional<std::string> single_hash;
+
+  size_t pos = 0;
+  while (pos <= content.size()) {
+    size_t nl = content.find('\n', pos);
+    std::string_view raw = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+    std::string line = trim_ascii(raw);
+    if (!line.empty() && line.front() != '#') {
+      ++non_empty_lines;
+      std::istringstream iss(line);
+      std::string hash, fname;
+      iss >> hash;
+      if (is_valid_sha256_hex(hash)) {
+        if (iss >> fname) {
+          while (!fname.empty() && (fname.front() == '*' || fname.front() == '.')) {
+            if (fname.starts_with("./")) fname.erase(0, 2);
+            else if (fname.front() == '*') fname.erase(0, 1);
+            else break;
+          }
+          std::string fl = to_lower_ascii(fname);
+          std::string base = to_lower_ascii(fs::path(fname).filename().string());
+          if (fl == target_low || base == target_low) return to_lower_ascii(hash);
+        } else {
+          single_hash = to_lower_ascii(hash);
+        }
+      }
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+  }
+
+  if (non_empty_lines == 1 && single_hash) return single_hash;
+  return std::nullopt;
+}
+
+std::expected<std::vector<CheckItemResult>, std::string> check_updates(
+    const Paths& paths,
+    Database& db,
+    std::optional<std::string_view> target_id,
+    bool send_notify) {
+  std::vector<AppRecord> apps;
+  if (target_id) {
+    auto f = db.find_app_by_target(*target_id);
+    if (!f) return std::unexpected(f.error());
+    if (!*f) return std::unexpected("AppImage '" + std::string(*target_id) + "' not found");
+    apps.push_back(**f);
+  } else {
+    auto list = db.list_apps(false);
+    if (!list) return std::unexpected(list.error());
+    apps = std::move(*list);
+  }
+
+  std::vector<std::pair<AppRecord, UpdateSource>> work;
+  std::vector<CheckItemResult> results;
+
+  for (const auto& app : apps) {
+    auto src = db.get_update_source(app.id);
+    if (!src) return std::unexpected(src.error());
+    if (*src) {
+      work.emplace_back(app, **src);
+    } else if (target_id) {
+      CheckItemResult r;
+      r.app_id = app.id;
+      r.name = app.name;
+      r.status = "no_source";
+      r.current_version = app.version;
+      r.error = "no update source configured";
+      results.push_back(std::move(r));
+    }
+  }
+
+  if (work.empty()) return results;
+
+  auto token = discover_github_token();
+  size_t next_idx = 0;
+  std::mutex q_mtx;
+  std::mutex r_mtx;
+  std::vector<std::pair<UpdateSource, CheckItemResult>> collected;
+  collected.reserve(work.size());
+
+  size_t workers = std::min(kMaxConcurrency, work.size());
+  {
+    std::vector<std::jthread> pool;
+    pool.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) {
+      pool.emplace_back([&]() {
+        HttpClient client;
+        std::optional<std::string_view> tok = token ? std::optional<std::string_view>(*token) : std::nullopt;
+        while (true) {
+          size_t idx = 0;
+          {
+            std::lock_guard lk(q_mtx);
+            if (next_idx >= work.size()) break;
+            idx = next_idx++;
+          }
+          auto [app, src] = work[idx];
+          CheckItemResult item = check_single_app(client, app, src, tok);
+          std::lock_guard lk(r_mtx);
+          collected.emplace_back(std::move(src), std::move(item));
+        }
+      });
+    }
+  }
+
+  std::vector<std::tuple<std::string, std::string, std::string>> newly_notifiable;
+  for (auto& [src, item] : collected) {
+    (void)db.upsert_update_source(src);
+    if (item.status == "update_available" && item.available_version &&
+        src.notified_version != item.available_version) {
+      newly_notifiable.emplace_back(item.app_id, item.name, *item.available_version);
+    }
+    results.push_back(std::move(item));
+  }
+
+  std::sort(results.begin(), results.end(), [](const CheckItemResult& a, const CheckItemResult& b) {
+    return to_lower_ascii(a.name) < to_lower_ascii(b.name);
+  });
+
+  auto settings = db.get_settings(paths);
+  if (send_notify && settings && settings->notify_updates && !newly_notifiable.empty()) {
+    send_update_summary_notification(newly_notifiable);
+    for (const auto& [id, _, ver] : newly_notifiable) {
+      (void)db.mark_notified(id, ver);
+    }
+  }
+
+  return results;
+}
+
+std::expected<UpdateApplyResult, std::string> apply_update(
+    const Paths& paths,
+    Database& db,
+    std::string_view target,
+    bool allow_unverified_override,
+    const EventEmitter& emit) {
+  auto found = db.find_app_by_target(target);
+  if (!found) return std::unexpected(found.error());
+  if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
+  AppRecord app = **found;
+
+  auto lock = AppLock::acquire(paths, app.id);
+  if (!lock) return std::unexpected(lock.error());
+
+  auto src_res = db.get_update_source(app.id);
+  if (!src_res) return std::unexpected(src_res.error());
+  if (!*src_res) return std::unexpected("no update source configured for '" + app.name + "'");
+  UpdateSource src = **src_res;
+
+  HttpClient client;
+  auto token = discover_github_token();
+
+  if (!src.available_url) {
+    if (emit) {
+      emit(UpdateProgressEvent{.event = "stage", .app_id = app.id, .stage = "checking",
+                               .message = "Checking latest release..."});
+    }
+    auto item = check_single_app(client, app, src,
+                                 token ? std::optional<std::string_view>(*token) : std::nullopt);
+    (void)db.upsert_update_source(src);
+    if (item.error) return std::unexpected(*item.error);
+  }
+
+  if (!src.available_url) return std::unexpected("'" + app.name + "' is already up to date");
+
+  std::string download_url = *src.available_url;
+  std::optional<std::string> target_version = src.available_version;
+  std::optional<std::string> expected_digest = src.available_digest;
+  std::string verification = src.verification.value_or("none");
+
+  bool is_zsync_url = to_lower_ascii(download_url).ends_with(".zsync");
+  bool has_crypto = is_zsync_url || expected_digest.has_value();
+  if (!has_crypto && !(src.allow_unverified || allow_unverified_override)) {
+    return std::unexpected(
+        "refusing unverified update for '" + app.name +
+        "': upstream provides no SHA-256/zsync digest (pass --allow-unverified or enable allow_unverified for this app)");
+  }
+
+  fs::path app_path(app.file_path);
+  std::error_code ec;
+  fs::create_directories(app_path.parent_path(), ec);
+
+  std::string tmp_tmpl = (app_path.parent_path() / ".capsule-dl-XXXXXX").string();
+  int tmp_fd = ::mkstemp(tmp_tmpl.data());
+  if (tmp_fd < 0) return std::unexpected("failed to create temp download file");
+  ::close(tmp_fd);
+  fs::path tmp_path(tmp_tmpl);
+  struct TmpCleanup {
+    fs::path p;
+    ~TmpCleanup() {
+      std::error_code e;
+      fs::remove(p, e);
+    }
+  } tmp_guard{tmp_path};
+
+  if (emit) {
+    emit(UpdateProgressEvent{.event = "stage", .app_id = app.id, .stage = "downloading",
+                             .downloaded = 0, .total = src.available_size, .percent = 0,
+                             .message = "Downloading " + target_version.value_or("update") + "..."});
+  }
+
+  uint8_t last_pct = 255;
+  DownloadSummary summary;
+  bool used_delta = false;
+  uint64_t reused_bytes = 0;
+  uint64_t downloaded_bytes = 0;
+
+  auto prog = [&](uint64_t done, std::optional<uint64_t> total) {
+    uint8_t pct = (total && *total > 0)
+                      ? static_cast<uint8_t>(std::min<uint64_t>(100, (done * 100) / *total))
+                      : 0;
+    if (pct != last_pct && emit) {
+      last_pct = pct;
+      emit(UpdateProgressEvent{.event = "progress", .app_id = app.id, .stage = "downloading",
+                               .downloaded = done, .total = total, .percent = pct,
+                               .used_delta = is_zsync_url});
+    }
+  };
+
+  if (is_zsync_url) {
+    auto ctrl = fetch_zsync_control(client, download_url);
+    if (!ctrl) return std::unexpected(ctrl.error());
+    std::optional<fs::path> seed = fs::is_regular_file(app_path, ec) ? std::optional<fs::path>(app_path) : std::nullopt;
+    auto rep = download_with_zsync(client, *ctrl, seed, tmp_path, prog);
+    if (!rep) return std::unexpected(rep.error());
+    summary = std::move(rep->summary);
+    used_delta = rep->used_delta;
+    reused_bytes = rep->reused_bytes;
+    downloaded_bytes = rep->downloaded_bytes;
+  } else {
+    auto dl = client.download_to_file(download_url, tmp_path, kMaxDownloadBytes, prog);
+    if (!dl) return std::unexpected(dl.error());
+    summary = std::move(*dl);
+    downloaded_bytes = summary.bytes;
+  }
+
+  if (emit) {
+    emit(UpdateProgressEvent{.event = "stage", .app_id = app.id, .stage = "verifying",
+                             .downloaded = summary.bytes, .total = summary.bytes, .percent = 100,
+                             .message = "Verifying integrity and ELF format...",
+                             .used_delta = used_delta, .reused_bytes = reused_bytes});
+  }
+
+  if (expected_digest) {
+    if (expected_digest->starts_with("sha256:")) {
+      std::string exp = to_lower_ascii(expected_digest->substr(7));
+      if (to_lower_ascii(summary.sha256) != exp) {
+        return std::unexpected("SHA-256 mismatch for '" + app.name + "'");
+      }
+    } else if (expected_digest->starts_with("sha1:")) {
+      std::string exp = to_lower_ascii(expected_digest->substr(5));
+      if (to_lower_ascii(summary.sha1) != exp) {
+        return std::unexpected("SHA-1 mismatch for '" + app.name + "'");
+      }
+    }
+  }
+
+  auto insp = inspect_appimage(tmp_path);
+  if (!insp || !format_is_valid(insp->format)) {
+    return std::unexpected("downloaded file is not a valid AppImage");
+  }
+
+  auto settings = db.get_settings(paths);
+  bool backup_saved = false;
+  if (settings && settings->keep_backup && fs::is_regular_file(app_path, ec)) {
+    if (auto bp = paths.backup_path_for(app.id); bp) {
+      std::optional<std::string> cur_sha = app.sha256;
+      if (!cur_sha) {
+        if (auto s = sha256_file(app_path); s) cur_sha = *s;
+      }
+      if (atomic_install_file(app_path, *bp, 0755, nullptr)) {
+        app.backup_path = bp->string();
+        app.backup_version = app.version;
+        app.backup_sha256 = cur_sha;
+        backup_saved = true;
+      }
+    }
+  }
+
+  if (emit) {
+    emit(UpdateProgressEvent{.event = "stage", .app_id = app.id, .stage = "installing",
+                             .downloaded = summary.bytes, .total = summary.bytes, .percent = 100,
+                             .message = "Installing update atomically...",
+                             .used_delta = used_delta, .reused_bytes = reused_bytes});
+  }
+
+  if (auto ok = atomic_install_file(tmp_path, app_path, 0755, [&]() -> std::expected<void, std::string> {
+        quit_app(app_path, std::chrono::seconds(5));
+        return {};
+      });
+      !ok) {
+    return std::unexpected(ok.error());
+  }
+
+  std::optional<std::string> prev_ver = app.version;
+  if (auto extracted = extract_metadata(app_path); extracted) {
+    std::optional<fs::path> ic;
+    if (extracted->icon) {
+      fs::path ip = paths.icons_dir() / (app.id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
+      if (atomic_write_bytes(ip, extracted->icon->bytes, 0644)) {
+        app.icon_path = ip.string();
+        ic = ip;
+      }
+    } else if (app.icon_path) {
+      ic = fs::path(*app.icon_path);
+    }
+    DesktopFile df = extracted->desktop;
+    df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, app_path, ic, app.name);
+    std::string rendered = df.render();
+    (void)atomic_write_bytes(
+        app.desktop_path,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
+        0644);
+    refresh_desktop_database(paths.applications_dir);
+    app.format = std::string(format_to_str(extracted->inspection.format));
+    app.arch = std::string(arch_to_str(extracted->inspection.arch));
+  }
+
+  if (target_version) app.version = target_version;
+  app.sha256 = summary.sha256;
+  app.size_bytes = summary.bytes;
+  app.updated_at = now_iso();
+
+  if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+  (void)db.clear_available_update(app.id);
+
+  if (emit) {
+    emit(UpdateProgressEvent{.event = "done", .app_id = app.id, .stage = "done",
+                             .downloaded = summary.bytes, .total = summary.bytes, .percent = 100,
+                             .message = "Updated " + app.name + " cleanly",
+                             .used_delta = used_delta, .reused_bytes = reused_bytes});
+  }
+
+  return UpdateApplyResult{
+      .app_id = app.id,
+      .name = app.name,
+      .previous_version = prev_ver,
+      .new_version = app.version,
+      .verification = verification,
+      .used_delta = used_delta,
+      .reused_bytes = reused_bytes,
+      .downloaded_bytes = downloaded_bytes,
+      .backup_saved = backup_saved,
+  };
+}
+
+} // namespace capsule
