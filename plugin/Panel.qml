@@ -913,14 +913,18 @@ Panel {
 
           // Master-Detail split layout
           RowLayout {
+            id: splitRow
             anchors.fill: parent
             visible: root.items.length > 0
             spacing: Style.space(12)
 
             // ---- LEFT PANE: Search + Filter Chips + App List --------------
             ColumnLayout {
-              Layout.preferredWidth: Math.round(parent.width * 0.48)
-              Layout.minimumWidth: Style.space(240)
+              readonly property int paneW: Math.max(Style.space(240), Math.round(splitRow.width * 0.45))
+              Layout.preferredWidth: paneW
+              Layout.minimumWidth: paneW
+              Layout.maximumWidth: paneW
+              Layout.fillWidth: false
               Layout.fillHeight: true
               spacing: Style.space(8)
 
@@ -1314,13 +1318,17 @@ Panel {
             Rectangle {
               Layout.fillHeight: true
               Layout.preferredWidth: 1
+              Layout.minimumWidth: 1
+              Layout.maximumWidth: 1
               color: root.borderHairline
             }
 
             // ---- RIGHT PANE: SELECTED APP INSPECTOR -----------------------
             Item {
               Layout.fillWidth: true
+              Layout.minimumWidth: 0
               Layout.fillHeight: true
+              clip: true
 
               Text {
                 anchors.centerIn: parent
