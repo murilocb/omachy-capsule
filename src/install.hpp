@@ -62,6 +62,7 @@ std::expected<void, std::string> atomic_install_file(
 
 fs::path resolve_capsule_bin(const Paths& paths);
 bool is_appimage_filename(const fs::path& path);
+int64_t file_mtime_seconds(const fs::path& path);
 void refresh_desktop_database(const fs::path& applications_dir);
 
 std::expected<std::optional<std::string>, std::string> ensure_cli_symlink(
@@ -105,6 +106,17 @@ std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
                                                           Database& db,
                                                           std::string_view target,
                                                           const fs::path& image_path);
+std::expected<AppRecord, std::string> reset_app_icon(const Paths& paths,
+                                                     Database& db,
+                                                     std::string_view target);
+std::expected<AppRecord, std::string> rename_app(const Paths& paths,
+                                                 Database& db,
+                                                 std::string_view target,
+                                                 std::optional<std::string_view> new_name);
+std::expected<AppRecord, std::string> set_app_hidden(const Paths& paths,
+                                                     Database& db,
+                                                     std::string_view target,
+                                                     bool hidden);
 std::expected<BackupCleanupReport, std::string> cleanup_backups(const Paths& paths, Database& db);
 StorageStats compute_storage_stats(const Paths& paths, const std::vector<AppRecord>& apps);
 

@@ -206,7 +206,7 @@ BarWidget {
     unsubscribe = Store.subscribe(syncFromStore)
     if (!Store.service() && Store.data.items.length === 0) {
       probeStdout = ""
-      probeProc.command = [capsuleBin, "--json", "list"]
+      probeProc.command = [capsuleBin, "--json", "list", "--all"]
       probeProc.running = true
     }
   }

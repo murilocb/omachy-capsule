@@ -38,6 +38,8 @@ struct AppRecord {
   std::optional<std::string> backup_sha256;
   bool hidden = false;
   bool favorite = false;
+  std::optional<std::string> custom_name;
+  int64_t file_mtime = 0;
   std::string created_at;
   std::string updated_at;
 
@@ -149,6 +151,8 @@ public:
   std::expected<std::vector<AppRecord>, std::string> list_apps(bool include_hidden) const;
   std::expected<bool, std::string> delete_app(std::string_view id);
   std::expected<void, std::string> set_favorite(std::string_view id, bool favorite);
+  std::expected<void, std::string> set_hidden(std::string_view id, bool hidden);
+  std::expected<void, std::string> set_file_mtime(std::string_view id, int64_t mtime);
   std::expected<void, std::string> clear_backup_metadata(std::string_view id);
 
   std::expected<void, std::string> upsert_update_source(const UpdateSource& src);

@@ -32,6 +32,7 @@ Panel {
   property var activeJobs: ({})
   property int updateCount: 0
   property int runningCount: 0
+  property int hiddenCount: 0
   property real appsTotalBytes: 0
   property int backupsCount: 0
   property real backupsTotalBytes: 0
@@ -41,7 +42,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.3.2"
+  property string expectedVersion: "0.4.0"
   property string noticeText: ""
   property string errorText: ""
 
@@ -84,6 +85,8 @@ Panel {
 
   // Per-app config editor form state
   property string editAppId: ""
+  property string editDisplayName: ""
+  property string editOrigCustomName: ""
   property string editKind: "github"
   property string editRepo: ""
   property string editUrl: ""
@@ -122,13 +125,13 @@ Panel {
 
   readonly property int favoritesCount: {
     var n = 0
-    for (var i = 0; i < items.length; i++) if (items[i].favorite) n += 1
+    for (var i = 0; i < items.length; i++) if (items[i].favorite && !items[i].hidden) n += 1
     return n
   }
 
   readonly property int noSourceCount: {
     var n = 0
-    for (var i = 0; i < items.length; i++) if (!items[i].update_source) n += 1
+    for (var i = 0; i < items.length; i++) if (!items[i].update_source && !items[i].hidden) n += 1
     return n
   }
 
@@ -138,10 +141,15 @@ Panel {
     var out = []
     for (var i = 0; i < items.length; i++) {
       var it = items[i]
-      if (f === "favorites" && !it.favorite) continue
-      if (f === "running" && !it.running) continue
-      if (f === "updates" && !it.update_available) continue
-      if (f === "no_source" && it.update_source) continue
+      if (f === "hidden") {
+        if (!it.hidden) continue
+      } else {
+        if (it.hidden) continue
+        if (f === "favorites" && !it.favorite) continue
+        if (f === "running" && !it.running) continue
+        if (f === "updates" && !it.update_available) continue
+        if (f === "no_source" && it.update_source) continue
+      }
       if (q) {
         var hay = ((it.name || "") + " " + (it.id || "") + " " + (it.categories || "")).toLowerCase()
         if (hay.indexOf(q) === -1) continue
@@ -239,6 +247,7 @@ Panel {
     activeJobs = Store.data.activeJobs || {}
     updateCount = Store.data.updateCount || 0
     runningCount = Store.data.runningCount || 0
+    hiddenCount = Store.data.hiddenCount || 0
     appsTotalBytes = Store.data.appsTotalBytes || 0
     backupsCount = Store.data.backupsCount || 0
     backupsTotalBytes = Store.data.backupsTotalBytes || 0
@@ -248,7 +257,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.3.2"
+    expectedVersion = Store.data.expectedVersion || "0.4.0"
     noticeText = Store.data.notice || ""
     errorText = Store.data.error || ""
     if (noticeText !== "") noticeClearTimer.restart()
@@ -269,6 +278,8 @@ Panel {
   function loadConfigFormFor(item) {
     if (!item) return
     editAppId = item.id
+    editDisplayName = item.custom_name ? String(item.custom_name) : ""
+    editOrigCustomName = editDisplayName
     var src = item.update_source || null
     editKind = src && src.kind ? src.kind : "github"
     editRepo = src && src.repo ? src.repo : ""
@@ -294,6 +305,10 @@ Panel {
   function saveEditor(item) {
     var svc = Store.service()
     if (!svc || !item) return
+    var trimmedName = editDisplayName.trim()
+    if (trimmedName !== editOrigCustomName) {
+      svc.renameApp(item.id, trimmedName)
+    }
     if (editRepo.trim() !== "" || editUrl.trim() !== "") {
       svc.saveSource(item.id, item.name, {
         kind: editKind,
@@ -305,21 +320,17 @@ Panel {
         allowUnverified: editAllowUnverified
       })
     }
-    Qt.callLater(function() {
-      var s = Store.service()
-      if (!s) return
-      s.saveConfig(item.id, item.name, {
-        args: editArgs.trim(),
-        envText: editEnvText.trim(),
-        wrapper: editWrapper.trim(),
-        hidpi: editHidpi.trim() || "auto",
-        wayland: editWayland.trim() || "auto",
-        gamemode: editGamemode,
-        mangohud: editMangohud,
-        sandbox: editSandbox,
-        extractAndRun: editExtractAndRun,
-        autostart: editAutostart
-      })
+    svc.saveConfig(item.id, item.name, {
+      args: editArgs.trim(),
+      envText: editEnvText.trim(),
+      wrapper: editWrapper.trim(),
+      hidpi: editHidpi.trim() || "auto",
+      wayland: editWayland.trim() || "auto",
+      gamemode: editGamemode,
+      mangohud: editMangohud,
+      sandbox: editSandbox,
+      extractAndRun: editExtractAndRun,
+      autostart: editAutostart
     })
     inspectorTab = "overview"
   }
@@ -357,7 +368,7 @@ Panel {
       svc.refreshStatus()
     } else if (!fallbackListProc.running) {
       fallbackListStdout = ""
-      fallbackListProc.command = [capsuleBin, "--json", "list"]
+      fallbackListProc.command = [capsuleBin, "--json", "list", "--all"]
       fallbackListProc.running = true
     }
   }
@@ -949,7 +960,7 @@ Panel {
                 spacing: Style.space(4)
 
                 Button {
-                  text: strings.t("filter.all") + " (" + String(root.items.length) + ")"
+                  text: strings.t("filter.all") + " (" + String(Math.max(0, root.items.length - root.hiddenCount)) + ")"
                   fontSize: Style.font.caption
                   horizontalPadding: Style.space(7)
                   verticalPadding: Style.space(3)
@@ -1027,6 +1038,24 @@ Panel {
                   accent: root.accentCol
                   onClicked: {
                     root.activeFilter = root.activeFilter === "no_source" ? "all" : "no_source"
+                    root.selectedIndex = 0
+                  }
+                }
+
+                Button {
+                  visible: root.hiddenCount > 0 || root.activeFilter === "hidden"
+                  iconText: "󰈉"
+                  iconSize: Style.font.caption
+                  text: strings.t("filter.hidden") + " (" + String(root.hiddenCount) + ")"
+                  fontSize: Style.font.caption
+                  horizontalPadding: Style.space(7)
+                  verticalPadding: Style.space(3)
+                  bordered: true
+                  selected: root.activeFilter === "hidden"
+                  foreground: root.activeFilter === "hidden" ? root.accentCol : root.fgDim
+                  accent: root.accentCol
+                  onClicked: {
+                    root.activeFilter = root.activeFilter === "hidden" ? "all" : "hidden"
                     root.selectedIndex = 0
                   }
                 }
@@ -1401,6 +1430,18 @@ Panel {
                     Text {
                       Layout.fillWidth: true
                       Layout.minimumWidth: 0
+                      visible: root.selectedApp && !!root.selectedApp.hidden
+                      text: "󰈉 " + strings.t("row.hidden")
+                      textFormat: Text.PlainText
+                      elide: Text.ElideRight
+                      font.family: root.fontFam
+                      font.pixelSize: Style.font.caption
+                      color: root.fgDim
+                    }
+
+                    Text {
+                      Layout.fillWidth: true
+                      Layout.minimumWidth: 0
                       visible: root.selectedApp && !!root.selectedApp.update_available
                       text: root.selectedApp && root.selectedApp.update_source
                         ? ("󰇚 " + (root.selectedApp.version || "?") + " → " + (root.selectedApp.update_source.available_version || "latest"))
@@ -1744,6 +1785,22 @@ Panel {
                               if (svc && root.selectedApp) svc.rollbackApp(root.selectedApp.id, root.selectedApp.name)
                             }
                           }
+
+                          Button {
+                            iconText: (root.selectedApp && root.selectedApp.hidden) ? "󰈈" : "󰈉"
+                            iconSize: Style.font.caption
+                            text: (root.selectedApp && root.selectedApp.hidden) ? strings.t("menu.unhide") : strings.t("menu.hide")
+                            fontSize: Style.font.caption
+                            horizontalPadding: Style.space(9)
+                            verticalPadding: Style.space(5)
+                            bordered: true
+                            onClicked: {
+                              var svc = Store.service()
+                              if (svc && root.selectedApp) {
+                                svc.setHidden(root.selectedApp.id, root.selectedApp.name, !root.selectedApp.hidden)
+                              }
+                            }
+                          }
                         }
 
                         PanelSectionHeader {
@@ -1909,6 +1966,21 @@ Panel {
                         width: parent.width
                         visible: root.inspectorTab === "config"
                         spacing: Style.space(8)
+
+                        PanelSectionHeader {
+                          text: strings.t("editor.nameSection")
+                          foreground: root.fg
+                        }
+
+                        TextField {
+                          Layout.fillWidth: true
+                          Layout.minimumWidth: 0
+                          placeholderText: strings.t("editor.displayName")
+                          text: root.editDisplayName
+                          foreground: root.fg
+                          accent: root.accentCol
+                          onTextChanged: root.editDisplayName = text
+                        }
 
                         PanelSectionHeader {
                           text: strings.t("editor.sourceSection")
@@ -2190,6 +2262,18 @@ Panel {
                             bordered: true
                             onClicked: {
                               if (root.selectedApp) root.startFilePick("icon", root.selectedApp.id, root.selectedApp.name)
+                            }
+                          }
+
+                          Button {
+                            iconText: "󰑐"
+                            iconSize: Style.font.caption
+                            text: strings.t("editor.resetIcon")
+                            fontSize: Style.font.caption
+                            bordered: true
+                            onClicked: {
+                              var svc = Store.service()
+                              if (svc && root.selectedApp) svc.resetIcon(root.selectedApp.id, root.selectedApp.name)
                             }
                           }
 

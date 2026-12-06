@@ -7,6 +7,7 @@
 var data = {
   items: [],
   installedCount: 0,
+  hiddenCount: 0,
   runningCount: 0,
   updateCount: 0,
   appsTotalBytes: 0,
@@ -17,7 +18,7 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.3.2",
+  expectedVersion: "0.4.0",
   cliBuilding: false,
   checking: false,
   syncing: false,
@@ -98,12 +99,15 @@ function setItems(items) {
   data.installedCount = arr.length
   var run = 0
   var upd = 0
+  var hid = 0
   for (var i = 0; i < arr.length; i++) {
     if (arr[i].running) run += 1
     if (arr[i].update_available) upd += 1
+    if (arr[i].hidden) hid += 1
   }
   data.runningCount = run
   data.updateCount = upd
+  data.hiddenCount = hid
   data.cliMissing = false
   notify()
 }

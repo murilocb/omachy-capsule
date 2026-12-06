@@ -23,6 +23,7 @@ Item {
   }
 
   property var updateQueue: []
+  property var actionQueue: []
   property string currentUpdateId: ""
   property bool currentUpdateAllowUnverified: false
 
@@ -39,7 +40,7 @@ Item {
   function refreshList() {
     if (listProc.running) return
     listStdout = ""
-    listProc.command = [capsuleBin, "--json", "list"]
+    listProc.command = [capsuleBin, "--json", "list", "--all"]
     listProc.running = true
   }
 
@@ -203,6 +204,27 @@ Item {
     runAction("set-icon", appName || appId, [capsuleBin, "--json", "set-icon", appId, imagePath])
   }
 
+  function resetIcon(appId, appName) {
+    if (!appId) return
+    runAction("reset-icon", appName || appId, [capsuleBin, "--json", "reset-icon", appId])
+  }
+
+  function renameApp(appId, newName) {
+    if (!appId) return
+    var trimmed = String(newName || "").trim()
+    var args = [capsuleBin, "--json", "rename", appId]
+    if (trimmed.length > 0) args.push(trimmed)
+    else args.push("--reset")
+    runAction("rename", trimmed || appId, args)
+  }
+
+  function setHidden(appId, appName, hidden) {
+    if (!appId) return
+    runAction(hidden ? "hide" : "unhide", appName || appId, [
+      capsuleBin, "--json", hidden ? "hide" : "unhide", appId
+    ])
+  }
+
   function integrateSource(source, inPlace, nameOverride, allowUnverified) {
     var args = [capsuleBin, "--json", "integrate", source]
     if (inPlace) args.push("--in-place")
@@ -277,14 +299,17 @@ Item {
   }
 
   function runAction(kind, label, cmd) {
-    if (actionProc.running) {
-      Store.setError("Another action is currently running")
-      return
-    }
-    actionKind = kind
-    actionLabel = label
+    actionQueue.push({ kind: kind, label: label, cmd: cmd })
+    pumpActionQueue()
+  }
+
+  function pumpActionQueue() {
+    if (actionProc.running || actionQueue.length === 0) return
+    var next = actionQueue.shift()
+    actionKind = next.kind
+    actionLabel = next.label
     actionStdout = ""
-    actionProc.command = cmd
+    actionProc.command = next.cmd
     actionProc.running = true
   }
 
@@ -508,14 +533,26 @@ Item {
           Store.setNotice("Imported " + rest + " app config(s)")
         } else if (root.actionKind === "set-icon") {
           Store.setNotice("Updated icon for " + root.actionLabel)
+        } else if (root.actionKind === "reset-icon") {
+          Store.setNotice("Restored original icon for " + root.actionLabel)
+        } else if (root.actionKind === "rename") {
+          Store.setNotice("Renamed to " + (env.data && env.data.name ? env.data.name : root.actionLabel))
+        } else if (root.actionKind === "hide") {
+          Store.setNotice("Hidden " + root.actionLabel + " from launcher")
+        } else if (root.actionKind === "unhide") {
+          Store.setNotice("Shown " + root.actionLabel + " in launcher")
         } else if (root.actionKind === "quit") Store.setNotice("Stopped " + root.actionLabel)
       } else if (env.error) {
         Store.setError(env.error)
       } else if (code !== 0) {
         Store.setError("Action failed (" + root.actionKind + ")")
       }
-      root.refreshList()
-      root.refreshStatus()
+      if (root.actionQueue.length > 0) {
+        root.pumpActionQueue()
+      } else {
+        root.refreshList()
+        root.refreshStatus()
+      }
     }
   }
 

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install build and runtime dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git cmake ninja gcc pkgconf jq \
+            sqlite curl openssl zlib zstd xz lz4
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate manifest and i18n JSON catalogs
+        run: |
+          jq -e '.schemaVersion == 1 and (.id | length > 0) and (.version | length > 0)' manifest.json >/dev/null
+          for f in plugin/i18n/*.json; do
+            jq empty "$f"
+          done
+
+      - name: Build and test with ASan + UBSan
+        run: |
+          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCAPSULE_ENABLE_SANITIZERS=ON
+          cmake --build build-asan
+          ctest --test-dir build-asan --output-on-failure --verbose
+
+      - name: Build and test Release binary
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          ./build/capsule --version

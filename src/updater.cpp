@@ -457,14 +457,14 @@ void send_update_summary_notification(
 
   std::string summary, body;
   if (items.size() == 1) {
-    summary = std::get<1>(items[0]) + " update available";
-    body = "Version " + std::get<2>(items[0]) + " is ready in Capsule.";
+    summary = escape_pango_markup(std::get<1>(items[0])) + " update available";
+    body = "Version " + escape_pango_markup(std::get<2>(items[0])) + " is ready in Capsule.";
   } else {
     summary = std::to_string(items.size()) + " AppImage updates available";
     size_t limit = std::min<size_t>(items.size(), 5);
     for (size_t i = 0; i < limit; ++i) {
       if (i > 0) body += ", ";
-      body += std::get<1>(items[i]) + " (" + std::get<2>(items[i]) + ")";
+      body += escape_pango_markup(std::get<1>(items[i])) + " (" + escape_pango_markup(std::get<2>(items[i])) + ")";
     }
     if (items.size() > 5) body += " +" + std::to_string(items.size() - 5) + " more";
   }
@@ -535,6 +535,22 @@ Json UpdateApplyResult::to_json() const {
   j["downloaded_bytes"] = downloaded_bytes;
   j["backup_saved"] = backup_saved;
   return j;
+}
+
+std::string escape_pango_markup(std::string_view input) {
+  std::string out;
+  out.reserve(input.size() + 8);
+  for (char raw_c : input) {
+    switch (raw_c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '\r':
+      case '\n': out += ' '; break;
+      default: out += raw_c; break;
+    }
+  }
+  return out;
 }
 
 std::optional<size_t> pick_best_asset_index(const std::vector<ReleaseAssetCandidate>& assets,
@@ -872,7 +888,14 @@ std::expected<UpdateApplyResult, std::string> apply_update(
       ic = fs::path(*app.icon_path);
     }
     DesktopFile df = extracted->desktop;
+    if (!app.custom_name || trim_ascii(*app.custom_name).empty()) {
+      auto pv = extracted->to_preview(app_path);
+      if (!pv.name.empty()) app.name = pv.name;
+    } else {
+      app.name = *app.custom_name;
+    }
     df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, app_path, ic, app.name);
+    if (app.hidden) df.set("NoDisplay", "true");
     std::string rendered = df.render();
     (void)atomic_write_bytes(
         app.desktop_path,
@@ -886,6 +909,7 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   if (target_version) app.version = target_version;
   app.sha256 = summary.sha256;
   app.size_bytes = summary.bytes;
+  app.file_mtime = file_mtime_seconds(app_path);
   app.updated_at = now_iso();
 
   if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());

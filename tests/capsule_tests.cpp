@@ -707,6 +707,71 @@ TEST_CASE(v03_doctor_repair_and_data_cleanup) {
   EXPECT(fs::is_directory(paths.trash_dir / "files/demoapp"));
 }
 
+TEST_CASE(v04_rename_hide_mtime_sync_and_pango_escape) {
+  // Pango markup escaping for desktop notifications
+  EXPECT(escape_pango_markup("App <b>&</b> <script>") == "App &lt;b&gt;&amp;&lt;/b&gt; &lt;script&gt;");
+
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  EXPECT(paths.ensure_dirs().has_value());
+  fs::create_directories(paths.default_appimages_dir);
+
+  fs::path app_file = paths.default_appimages_dir / "MyCoolApp.AppImage";
+  write_synthetic_elf64(app_file, {0x41, 0x49, 0x02}, "DWARFS\x02\x05v1-payload", std::nullopt);
+
+  bool json_mode = false;
+  EXPECT(run_cli({"sync"}, paths, json_mode).has_value());
+
+  auto db = Database::open(paths.db_path());
+  EXPECT(db.has_value());
+  auto initial = db->get_app("mycoolapp");
+  EXPECT(initial.has_value() && initial->has_value());
+  EXPECT((*initial)->file_mtime > 0);
+  std::string orig_sha = (*initial)->sha256.value_or("");
+
+  // Rename persistently -> updates DB & .desktop
+  EXPECT(run_cli({"rename", "mycoolapp", "Cool", "Custom", "Name"}, paths, json_mode).has_value());
+  auto renamed = db->get_app("mycoolapp")->value();
+  EXPECT(renamed.name == "Cool Custom Name" && renamed.custom_name == "Cool Custom Name");
+  {
+    std::ifstream din(renamed.desktop_path);
+    std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+    EXPECT(dtxt.find("Name=Cool Custom Name") != std::string::npos);
+  }
+
+  // Hide from desktop launcher -> writes NoDisplay=true and hides from default list
+  EXPECT(run_cli({"hide", "mycoolapp"}, paths, json_mode).has_value());
+  EXPECT(db->get_app("mycoolapp")->value().hidden);
+  EXPECT(db->list_apps(false)->empty());
+  EXPECT(db->list_apps(true)->size() == 1);
+  {
+    std::ifstream din(renamed.desktop_path);
+    std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+    EXPECT(dtxt.find("NoDisplay=true") != std::string::npos);
+  }
+
+  // Overwrite AppImage file on disk with different bytes/mtime -> sync detects & re-integrates while PRESERVING custom_name & hidden!
+  write_synthetic_elf64(app_file, {0x41, 0x49, 0x02}, "DWARFS\x02\x05v2-longer-payload-data", std::nullopt);
+  auto sync_rep = sync_library(paths, *db, false);
+  EXPECT(sync_rep.has_value() && sync_rep->updated.size() == 1 && sync_rep->updated[0] == "mycoolapp");
+  auto after_sync = db->get_app("mycoolapp")->value();
+  EXPECT(after_sync.sha256.value_or("") != orig_sha);
+  EXPECT(after_sync.name == "Cool Custom Name" && after_sync.custom_name == "Cool Custom Name");
+  EXPECT(after_sync.hidden);
+
+  // Unhide & reset custom name
+  EXPECT(run_cli({"unhide", "mycoolapp"}, paths, json_mode).has_value());
+  EXPECT(!db->get_app("mycoolapp")->value().hidden);
+  {
+    std::ifstream din(after_sync.desktop_path);
+    std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+    EXPECT(dtxt.find("NoDisplay=true") == std::string::npos);
+  }
+  EXPECT(run_cli({"rename", "mycoolapp", "--reset"}, paths, json_mode).has_value());
+  auto reset = db->get_app("mycoolapp")->value();
+  EXPECT(!reset.custom_name.has_value() && reset.name == "MyCoolApp");
+}
+
 } // namespace
 
 int main() {
@@ -726,6 +791,7 @@ int main() {
   Reg_v02_favorites_autostart_icon_cleanup_and_export_import t13;
   Reg_v03_icon_scoring_desktop_actions_and_source_autodetect t14;
   Reg_v03_doctor_repair_and_data_cleanup t15;
+  Reg_v04_rename_hide_mtime_sync_and_pango_escape t16;
 
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;

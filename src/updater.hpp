@@ -115,6 +115,7 @@ std::expected<AppRecord, std::string> install_from_repo(
     const EventEmitter& emit);
 
 // Exposed for unit tests
+std::string escape_pango_markup(std::string_view input);
 std::optional<std::string> parse_sha256sums_for_file(std::string_view content,
                                                      std::string_view target_filename);
 

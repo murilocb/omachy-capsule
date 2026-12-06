@@ -71,6 +71,8 @@ AppRecord row_to_app(sqlite3_stmt* st) {
   a.created_at = col_text(st, 18);
   a.updated_at = col_text(st, 19);
   a.favorite = sqlite3_column_int64(st, 20) != 0;
+  a.custom_name = col_opt_text(st, 21);
+  a.file_mtime = sqlite3_column_int64(st, 22);
   return a;
 }
 
@@ -141,6 +143,8 @@ Json AppRecord::to_json() const {
   j["backup_sha256"] = Json::from_optional(backup_sha256);
   j["hidden"] = hidden;
   j["favorite"] = favorite;
+  j["custom_name"] = Json::from_optional(custom_name);
+  j["file_mtime"] = file_mtime;
   j["created_at"] = created_at;
   j["updated_at"] = updated_at;
   return j;
@@ -301,6 +305,8 @@ std::expected<void, std::string> Database::migrate() {
       backup_sha256 TEXT,
       hidden INTEGER NOT NULL DEFAULT 0,
       favorite INTEGER NOT NULL DEFAULT 0,
+      custom_name TEXT,
+      file_mtime INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -355,6 +361,8 @@ std::expected<void, std::string> Database::migrate() {
     if (rc != SQLITE_OK && err) sqlite3_free(err);
   };
   add_col_if_missing("ALTER TABLE apps ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;");
+  add_col_if_missing("ALTER TABLE apps ADD COLUMN custom_name TEXT;");
+  add_col_if_missing("ALTER TABLE apps ADD COLUMN file_mtime INTEGER NOT NULL DEFAULT 0;");
   add_col_if_missing("ALTER TABLE launch_profiles ADD COLUMN custom_wrapper TEXT NOT NULL DEFAULT '';");
   add_col_if_missing("ALTER TABLE launch_profiles ADD COLUMN autostart INTEGER NOT NULL DEFAULT 0;");
   return {};
@@ -365,11 +373,13 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
     INSERT INTO apps (
       id, name, file_path, desktop_path, icon_path, version, format, arch,
       wm_class, comment, categories, symlink_path, sha256, size_bytes,
-      backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite
+      backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,
+      custom_name, file_mtime
     ) VALUES (
       ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
       ?9, ?10, ?11, ?12, ?13, ?14,
-      ?15, ?16, ?17, ?18, ?19, ?20, ?21
+      ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+      ?22, ?23
     )
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
@@ -390,7 +400,9 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
       backup_sha256 = excluded.backup_sha256,
       hidden = excluded.hidden,
       updated_at = excluded.updated_at,
-      favorite = excluded.favorite
+      favorite = excluded.favorite,
+      custom_name = excluded.custom_name,
+      file_mtime = excluded.file_mtime
   )SQL";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -417,6 +429,8 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
   bind_text(g.stmt, 19, app.created_at);
   bind_text(g.stmt, 20, app.updated_at);
   sqlite3_bind_int64(g.stmt, 21, app.favorite ? 1 : 0);
+  bind_opt_text(g.stmt, 22, app.custom_name);
+  sqlite3_bind_int64(g.stmt, 23, static_cast<sqlite3_int64>(app.file_mtime));
 
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return {};
@@ -426,7 +440,8 @@ std::expected<std::optional<AppRecord>, std::string> Database::get_app(std::stri
   static constexpr const char* kSql =
       "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
       " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
-      " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite"
+      " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,"
+      " custom_name, file_mtime"
       " FROM apps WHERE id = ?1";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -444,7 +459,8 @@ Database::find_app_by_file_path(std::string_view path) const {
   static constexpr const char* kSql =
       "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
       " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
-      " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite"
+      " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,"
+      " custom_name, file_mtime"
       " FROM apps WHERE file_path = ?1";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -483,11 +499,13 @@ std::expected<std::vector<AppRecord>, std::string> Database::list_apps(bool incl
       include_hidden
           ? "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
             " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
-            " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite"
+            " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,"
+            " custom_name, file_mtime"
             " FROM apps ORDER BY favorite DESC, LOWER(name) ASC"
           : "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
             " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
-            " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite"
+            " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,"
+            " custom_name, file_mtime"
             " FROM apps WHERE hidden = 0 ORDER BY favorite DESC, LOWER(name) ASC";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -519,6 +537,28 @@ std::expected<void, std::string> Database::set_favorite(std::string_view id, boo
   }
   bind_text(g.stmt, 1, id);
   sqlite3_bind_int64(g.stmt, 2, favorite ? 1 : 0);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  return {};
+}
+
+std::expected<void, std::string> Database::set_hidden(std::string_view id, bool hidden) {
+  StmtGuard g;
+  if (sqlite3_prepare_v2(conn_, "UPDATE apps SET hidden = ?2 WHERE id = ?1", -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  bind_text(g.stmt, 1, id);
+  sqlite3_bind_int64(g.stmt, 2, hidden ? 1 : 0);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  return {};
+}
+
+std::expected<void, std::string> Database::set_file_mtime(std::string_view id, int64_t mtime) {
+  StmtGuard g;
+  if (sqlite3_prepare_v2(conn_, "UPDATE apps SET file_mtime = ?2 WHERE id = ?1", -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  bind_text(g.stmt, 1, id);
+  sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(mtime));
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return {};
 }

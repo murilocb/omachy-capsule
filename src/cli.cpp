@@ -54,6 +54,9 @@ Commands:
   source <TARGET> [opts]            Inspect or edit update source
   config <TARGET> [opts]            Inspect or edit launch profile, wrapper, autostart, favorite
   set-icon <TARGET> <IMAGE>         Install a sanitized custom PNG/SVG icon for an app
+  reset-icon <TARGET>               Restore the embedded icon from the AppImage
+  rename <TARGET> [NAME | --reset]  Set a persistent custom display name (or restore default)
+  hide <TARGET> / unhide <TARGET>   Hide/show app in desktop launcher (NoDisplay=true)
   cleanup-backups                   Delete saved rollback backups and report freed space
   export [--output <FILE>]          Export portable JSON library (apps, sources, profiles, settings)
   import <FILE> [--install]         Import portable JSON library (optionally installing missing apps)
@@ -280,11 +283,13 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   if (cmd == "status") {
     auto settings = db.get_settings(paths);
     if (!settings) return std::unexpected(settings.error());
-    auto apps = db.list_apps(false);
+    auto apps = db.list_apps(true);
     if (!apps) return std::unexpected(apps.error());
     auto running_map = find_running_for_apps(*apps);
     size_t updates = 0;
+    size_t hidden_count = 0;
     for (const auto& a : *apps) {
+      if (a.hidden) ++hidden_count;
       auto it = running_map.find(a.id);
       auto v = db.build_app_view(a, it == running_map.end() ? std::vector<uint32_t>{} : it->second);
       if (v && v->update_available) ++updates;
@@ -295,6 +300,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     Json payload = Json::object();
     payload["cli_version"] = CAPSULE_VERSION;
     payload["total"] = static_cast<uint64_t>(apps->size());
+    payload["hidden"] = static_cast<uint64_t>(hidden_count);
     payload["running"] = static_cast<uint64_t>(running_map.size());
     payload["updates_available"] = static_cast<uint64_t>(updates);
     payload["apps_total_bytes"] = storage.apps_total_bytes;
@@ -837,6 +843,45 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     return {};
   }
 
+  if (cmd == "reset-icon") {
+    if (args.size() < 2) return std::unexpected("usage: capsule reset-icon <TARGET>");
+    auto rec = reset_app_icon(paths, db, args[1]);
+    if (!rec) return std::unexpected(rec.error());
+    if (json) print_json_ok(rec->to_json());
+    else std::cout << "Restored embedded icon for " << rec->name << "\n";
+    return {};
+  }
+
+  if (cmd == "rename") {
+    if (args.size() < 2) return std::unexpected("usage: capsule rename <TARGET> [NEW_NAME | --reset]");
+    std::optional<std::string> new_name;
+    if (args.size() >= 3 && args[2] != "--reset") {
+      std::string joined;
+      for (size_t i = 2; i < args.size(); ++i) {
+        if (i > 2) joined += ' ';
+        joined += args[i];
+      }
+      new_name = std::move(joined);
+    }
+    auto rec = rename_app(
+        paths, db, args[1],
+        new_name ? std::optional<std::string_view>(*new_name) : std::nullopt);
+    if (!rec) return std::unexpected(rec.error());
+    if (json) print_json_ok(rec->to_json());
+    else std::cout << "Renamed " << rec->id << " -> " << rec->name << "\n";
+    return {};
+  }
+
+  if (cmd == "hide" || cmd == "unhide") {
+    if (args.size() < 2) return std::unexpected("usage: capsule " + cmd + " <TARGET>");
+    bool hidden = (cmd == "hide");
+    auto rec = set_app_hidden(paths, db, args[1], hidden);
+    if (!rec) return std::unexpected(rec.error());
+    if (json) print_json_ok(rec->to_json());
+    else std::cout << (hidden ? "Hidden " : "Shown ") << rec->name << " in desktop launcher\n";
+    return {};
+  }
+
   if (cmd == "cleanup-backups") {
     auto rep = cleanup_backups(paths, db);
     if (!rep) return std::unexpected(rep.error());
@@ -871,7 +916,9 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       Json item = Json::object();
       item["id"] = a.id;
       item["name"] = a.name;
+      item["custom_name"] = Json::from_optional(a.custom_name);
       item["favorite"] = a.favorite;
+      item["hidden"] = a.hidden;
       if (auto src = db.get_update_source(a.id); src && src->has_value()) {
         Json sj = Json::object();
         sj["kind"] = (*src)->kind;
@@ -1003,6 +1050,12 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         }
 
         if (auto fav = item.get_bool("favorite")) (void)db.set_favorite(id, *fav);
+        if (auto cn = item.get_string("custom_name"); cn && !trim_ascii(*cn).empty()) {
+          (void)rename_app(paths, db, id, *cn);
+        }
+        if (auto hid = item.get_bool("hidden")) {
+          (void)set_app_hidden(paths, db, id, *hid);
+        }
 
         if (const Json* us = item.find("update_source"); us && us->is_object()) {
           if (auto kind = us->get_string("kind")) {

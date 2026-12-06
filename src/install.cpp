@@ -246,6 +246,12 @@ bool is_appimage_filename(const fs::path& path) {
   return to_lower_ascii(path.filename().string()).ends_with(".appimage");
 }
 
+int64_t file_mtime_seconds(const fs::path& path) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) return 0;
+  return static_cast<int64_t>(st.st_mtime);
+}
+
 void refresh_desktop_database(const fs::path& applications_dir) {
   if (auto bin = which_in_path("update-desktop-database")) {
     spawn_detached_quiet({bin->string(), applications_dir.string()});
@@ -303,9 +309,22 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   auto lock = AppLock::acquire(paths, app_id);
   if (!lock) return std::unexpected(lock.error());
 
-  std::string display_name = (opts.name_override && !trim_ascii(*opts.name_override).empty())
-                                 ? *opts.name_override
-                                 : preview.name;
+  auto existing_res = db.get_app(app_id);
+  if (!existing_res) return std::unexpected(existing_res.error());
+  const auto& existing = *existing_res;
+
+  std::optional<std::string> custom_name;
+  std::string display_name;
+  if (opts.name_override && !trim_ascii(*opts.name_override).empty()) {
+    custom_name = sanitize_desktop_value(trim_ascii(*opts.name_override));
+    display_name = *custom_name;
+  } else if (existing && existing->custom_name && !trim_ascii(*existing->custom_name).empty()) {
+    custom_name = existing->custom_name;
+    display_name = *custom_name;
+  } else {
+    display_name = preview.name;
+  }
+  const bool keep_hidden = existing ? existing->hidden : false;
 
   fs::path dest_path;
   if (opts.in_place || !settings.move_on_integrate) {
@@ -338,10 +357,6 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
     }
   }
 
-  auto existing_res = db.get_app(app_id);
-  if (!existing_res) return std::unexpected(existing_res.error());
-  const auto& existing = *existing_res;
-
   std::optional<fs::path> icon_path;
   if (extracted->icon) {
     fs::path ic = paths.icons_dir() / (app_id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
@@ -355,6 +370,7 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
 
   DesktopFile df = extracted->desktop;
   df.rewrite_for_capsule(resolve_capsule_bin(paths), app_id, dest_path, icon_path, display_name);
+  if (keep_hidden) df.set("NoDisplay", "true");
   auto desktop_path = paths.desktop_file_for(app_id);
   if (!desktop_path) return std::unexpected(desktop_path.error());
   std::string rendered = df.render();
@@ -382,11 +398,13 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   auto sha = sha256_file(dest_path);
   if (!sha) return std::unexpected(sha.error());
   uint64_t fsize = fs::file_size(dest_path, ec);
+  int64_t mtime = file_mtime_seconds(dest_path);
   std::string now = now_iso();
 
   AppRecord rec;
   rec.id = app_id;
   rec.name = display_name;
+  rec.custom_name = custom_name;
   rec.file_path = dest_path.string();
   rec.desktop_path = desktop_path->string();
   if (icon_path) rec.icon_path = icon_path->string();
@@ -401,11 +419,12 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   rec.symlink_path = symlink_path;
   rec.sha256 = *sha;
   rec.size_bytes = fsize;
+  rec.file_mtime = mtime;
   if (existing) {
     rec.backup_path = existing->backup_path;
     rec.backup_version = existing->backup_version;
     rec.backup_sha256 = existing->backup_sha256;
-    rec.hidden = existing->hidden;
+    rec.hidden = keep_hidden;
     rec.favorite = existing->favorite;
     rec.created_at = existing->created_at;
   } else {
@@ -476,6 +495,7 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
   app.version = app.backup_version;
   app.sha256 = *backup_sha;
   app.size_bytes = fs::file_size(dest_path, ec);
+  app.file_mtime = file_mtime_seconds(dest_path);
   app.backup_path.reset();
   app.backup_version.reset();
   app.backup_sha256.reset();
@@ -494,6 +514,7 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
     }
     DesktopFile df = extracted->desktop;
     df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, dest_path, ic, app.name);
+    if (app.hidden) df.set("NoDisplay", "true");
     std::string rendered = df.render();
     (void)atomic_write_bytes(
         app.desktop_path,
@@ -636,14 +657,36 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
       continue;
     }
     uint64_t sz = fs::file_size(p, ec);
-    if (!ec && sz != app.size_bytes) {
-      if (auto sha = sha256_file(p); sha) {
-        app.sha256 = *sha;
-        app.size_bytes = sz;
-        app.updated_at = now_iso();
-        (void)db.upsert_app(app);
+    int64_t mtime = file_mtime_seconds(p);
+    bool size_changed = !ec && sz != app.size_bytes;
+    bool mtime_changed = (app.file_mtime > 0 && mtime > 0 && mtime != app.file_mtime);
+    if (!size_changed && !mtime_changed) {
+      if (app.file_mtime == 0 && mtime > 0) (void)db.set_file_mtime(app.id, mtime);
+      continue;
+    }
+
+    // File was replaced on disk (size or mtime changed) -> refresh metadata, icon, version, and SHA-256
+    auto prof = db.get_launch_profile(app.id).value_or(LaunchProfile{.app_id = app.id});
+    if (trim_ascii(prof.custom_wrapper).empty()) {
+      IntegrateOptions iopts;
+      iopts.id_override = app.id;
+      iopts.in_place = true;
+      if (auto rec = integrate_appimage(paths, db, p, iopts); rec) {
         report.updated.push_back(app.id);
+        continue;
       }
+    }
+    if (auto sha = sha256_file(p); sha) {
+      app.sha256 = *sha;
+      app.size_bytes = sz;
+      app.file_mtime = mtime;
+      if (auto extracted = extract_metadata(p); extracted) {
+        auto pv = extracted->to_preview(p);
+        if (pv.version) app.version = pv.version;
+      }
+      app.updated_at = now_iso();
+      (void)db.upsert_app(app);
+      report.updated.push_back(app.id);
     }
   }
 
@@ -846,6 +889,140 @@ std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
     }
   }
 
+  return app;
+}
+
+std::expected<AppRecord, std::string> reset_app_icon(const Paths& paths,
+                                                     Database& db,
+                                                     std::string_view target) {
+  auto found = db.find_app_by_target(target);
+  if (!found) return std::unexpected(found.error());
+  if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
+  AppRecord app = **found;
+
+  auto lock = AppLock::acquire(paths, app.id);
+  if (!lock) return std::unexpected(lock.error());
+
+  auto extracted = extract_metadata(fs::path(app.file_path));
+  if (!extracted) return std::unexpected(extracted.error());
+  if (!extracted->icon) {
+    return std::unexpected("no embedded icon found inside " + app.name);
+  }
+
+  fs::path new_icon = paths.icons_dir() / (app.id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
+  if (auto ok = atomic_write_bytes(new_icon, extracted->icon->bytes, 0644); !ok) {
+    return std::unexpected(ok.error());
+  }
+
+  std::error_code ec;
+  if (app.icon_path && *app.icon_path != new_icon.string()) {
+    if (auto c = ensure_contained(*app.icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
+  }
+
+  app.icon_path = new_icon.string();
+  app.updated_at = now_iso();
+  if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+
+  if (fs::is_regular_file(app.desktop_path, ec)) {
+    std::ifstream din(app.desktop_path);
+    if (din) {
+      std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+      if (auto df = DesktopFile::parse(txt); df) {
+        df->set("Icon", new_icon.string());
+        std::string rendered = df->render();
+        (void)atomic_write_bytes(
+            app.desktop_path,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
+            0644);
+        refresh_desktop_database(paths.applications_dir);
+      }
+    }
+  }
+  return app;
+}
+
+std::expected<AppRecord, std::string> rename_app(const Paths& paths,
+                                                 Database& db,
+                                                 std::string_view target,
+                                                 std::optional<std::string_view> new_name) {
+  auto found = db.find_app_by_target(target);
+  if (!found) return std::unexpected(found.error());
+  if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
+  AppRecord app = **found;
+
+  auto lock = AppLock::acquire(paths, app.id);
+  if (!lock) return std::unexpected(lock.error());
+
+  std::string trimmed = new_name ? sanitize_desktop_value(trim_ascii(*new_name)) : "";
+  if (trimmed.empty()) {
+    app.custom_name.reset();
+    if (auto extracted = extract_metadata(fs::path(app.file_path)); extracted) {
+      app.name = extracted->to_preview(fs::path(app.file_path)).name;
+    } else {
+      app.name = friendly_name_from_filename(fs::path(app.file_path));
+    }
+  } else {
+    app.custom_name = trimmed;
+    app.name = trimmed;
+  }
+  app.updated_at = now_iso();
+  if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+
+  std::error_code ec;
+  if (fs::is_regular_file(app.desktop_path, ec)) {
+    std::ifstream din(app.desktop_path);
+    if (din) {
+      std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+      if (auto df = DesktopFile::parse(txt); df) {
+        df->set("Name", app.name);
+        std::string rendered = df->render();
+        (void)atomic_write_bytes(
+            app.desktop_path,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
+            0644);
+        refresh_desktop_database(paths.applications_dir);
+      }
+    }
+  }
+  if (auto prof = db.get_launch_profile(app.id); prof && prof->autostart) {
+    (void)set_app_autostart(paths, app, true);
+  }
+  return app;
+}
+
+std::expected<AppRecord, std::string> set_app_hidden(const Paths& paths,
+                                                     Database& db,
+                                                     std::string_view target,
+                                                     bool hidden) {
+  auto found = db.find_app_by_target(target);
+  if (!found) return std::unexpected(found.error());
+  if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
+  AppRecord app = **found;
+
+  auto lock = AppLock::acquire(paths, app.id);
+  if (!lock) return std::unexpected(lock.error());
+
+  app.hidden = hidden;
+  app.updated_at = now_iso();
+  if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+
+  std::error_code ec;
+  if (fs::is_regular_file(app.desktop_path, ec)) {
+    std::ifstream din(app.desktop_path);
+    if (din) {
+      std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+      if (auto df = DesktopFile::parse(txt); df) {
+        if (hidden) df->set("NoDisplay", "true");
+        else df->remove_key("NoDisplay");
+        std::string rendered = df->render();
+        (void)atomic_write_bytes(
+            app.desktop_path,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
+            0644);
+        refresh_desktop_database(paths.applications_dir);
+      }
+    }
+  }
   return app;
 }
 
@@ -1126,6 +1303,7 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
           DesktopFile df = extracted->desktop;
           std::optional<fs::path> ic = app.icon_path ? std::optional<fs::path>(*app.icon_path) : std::nullopt;
           df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, file_path, ic, app.name);
+          if (app.hidden) df.set("NoDisplay", "true");
           std::string rendered = df.render();
           if (atomic_write_bytes(
                   app.desktop_path,
