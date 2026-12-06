@@ -406,6 +406,7 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
     rec.backup_version = existing->backup_version;
     rec.backup_sha256 = existing->backup_sha256;
     rec.hidden = existing->hidden;
+    rec.favorite = existing->favorite;
     rec.created_at = existing->created_at;
   } else {
     rec.created_at = now;
@@ -567,6 +568,9 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
   if (app.backup_path) {
     if (auto c = ensure_contained(*app.backup_path, paths.backups_dir()); c) fs::remove(*c, ec);
   }
+  if (auto as_path = paths.autostart_file_for(app.id); as_path) {
+    if (auto c = ensure_contained(*as_path, paths.autostart_dir); c) fs::remove(*c, ec);
+  }
   if (app.symlink_path) {
     fs::path sp(*app.symlink_path);
     if (sp.parent_path() == paths.bin_dir && fs::is_symlink(fs::symlink_status(sp, ec))) {
@@ -715,6 +719,229 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
   }
 
   return report;
+}
+
+Json BackupCleanupReport::to_json() const {
+  Json j = Json::object();
+  j["removed_count"] = static_cast<uint64_t>(removed_count);
+  j["freed_bytes"] = freed_bytes;
+  return j;
+}
+
+std::expected<void, std::string> set_app_autostart(const Paths& paths,
+                                                   const AppRecord& app,
+                                                   bool enabled) {
+  auto as_path = paths.autostart_file_for(app.id);
+  if (!as_path) return std::unexpected(as_path.error());
+  std::error_code ec;
+  if (!enabled) {
+    if (fs::exists(*as_path, ec)) {
+      if (auto c = ensure_contained(*as_path, paths.autostart_dir); c) fs::remove(*c, ec);
+    }
+    return {};
+  }
+
+  fs::create_directories(paths.autostart_dir, ec);
+  fs::path bin = resolve_capsule_bin(paths);
+  std::string content =
+      "[Desktop Entry]\n"
+      "Type=Application\n"
+      "Name=" + sanitize_desktop_value(app.name) + "\n"
+      "Exec=" + quote_exec_arg(bin.string()) + " launch " + quote_exec_arg(app.id) + "\n"
+      "TryExec=" + sanitize_desktop_value(app.file_path) + "\n"
+      "Icon=" + sanitize_desktop_value(app.icon_path.value_or("application-x-executable")) + "\n"
+      "Terminal=false\n"
+      "X-GNOME-Autostart-enabled=true\n"
+      "X-Capsule-Autostart=true\n"
+      "X-Capsule-AppId=" + sanitize_desktop_value(app.id) + "\n";
+
+  return atomic_write_bytes(
+      *as_path,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()), content.size()),
+      0644);
+}
+
+std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
+                                                          Database& db,
+                                                          std::string_view target,
+                                                          const fs::path& image_path) {
+  auto found = db.find_app_by_target(target);
+  if (!found) return std::unexpected(found.error());
+  if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
+  AppRecord app = **found;
+
+  auto lock = AppLock::acquire(paths, app.id);
+  if (!lock) return std::unexpected(lock.error());
+
+  std::ifstream in(image_path, std::ios::binary);
+  if (!in) return std::unexpected("failed to open icon file: " + image_path.string());
+  std::vector<uint8_t> raw;
+  std::vector<uint8_t> chunk(32 * 1024);
+  while (in) {
+    in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+    std::streamsize n = in.gcount();
+    if (n <= 0) break;
+    if (raw.size() + static_cast<size_t>(n) > kMaxPngBytes) {
+      return std::unexpected("icon file exceeds 8 MiB limit");
+    }
+    raw.insert(raw.end(), chunk.begin(), chunk.begin() + n);
+  }
+
+  auto sanitized = sanitize_icon(raw);
+  if (!sanitized) return std::unexpected(sanitized.error());
+
+  fs::path new_icon = paths.icons_dir() / (app.id + "." + std::string(icon_kind_ext(sanitized->kind)));
+  if (auto ok = atomic_write_bytes(new_icon, sanitized->bytes, 0644); !ok) {
+    return std::unexpected(ok.error());
+  }
+
+  // Remove old icon if extension changed (e.g. png -> svg)
+  std::error_code ec;
+  if (app.icon_path && *app.icon_path != new_icon.string()) {
+    if (auto c = ensure_contained(*app.icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
+  }
+
+  app.icon_path = new_icon.string();
+  app.updated_at = now_iso();
+  if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+
+  // Refresh Icon= line in .desktop cleanly
+  if (fs::is_regular_file(app.desktop_path, ec)) {
+    std::ifstream din(app.desktop_path);
+    if (din) {
+      std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+      if (auto df = DesktopFile::parse(txt); df) {
+        df->set("Icon", new_icon.string());
+        std::string rendered = df->render();
+        (void)atomic_write_bytes(
+            app.desktop_path,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
+            0644);
+        refresh_desktop_database(paths.applications_dir);
+      }
+    }
+  }
+
+  return app;
+}
+
+std::expected<BackupCleanupReport, std::string> cleanup_backups(const Paths& paths, Database& db) {
+  BackupCleanupReport rep;
+  std::error_code ec;
+
+  if (fs::is_directory(paths.backups_dir(), ec)) {
+    for (const auto& entry : fs::directory_iterator(paths.backups_dir(), ec)) {
+      auto contained = ensure_contained(entry.path(), paths.backups_dir());
+      if (!contained || !fs::is_regular_file(*contained, ec)) continue;
+      uint64_t sz = fs::file_size(*contained, ec);
+      if (fs::remove(*contained, ec)) {
+        ++rep.removed_count;
+        rep.freed_bytes += ec ? 0 : sz;
+      }
+    }
+  }
+
+  if (auto apps = db.list_apps(true); apps) {
+    for (const auto& a : *apps) {
+      if (a.backup_path) (void)db.clear_backup_metadata(a.id);
+    }
+  }
+  return rep;
+}
+
+StorageStats compute_storage_stats(const Paths& paths, const std::vector<AppRecord>& apps) {
+  StorageStats st;
+  std::error_code ec;
+  for (const auto& a : apps) {
+    uint64_t sz = fs::file_size(a.file_path, ec);
+    st.apps_total_bytes += ec ? a.size_bytes : sz;
+  }
+  if (fs::is_directory(paths.backups_dir(), ec)) {
+    for (const auto& entry : fs::directory_iterator(paths.backups_dir(), ec)) {
+      if (entry.is_regular_file(ec)) {
+        uint64_t sz = fs::file_size(entry.path(), ec);
+        if (!ec) {
+          ++st.backups_count;
+          st.backups_total_bytes += sz;
+        }
+      }
+    }
+  }
+  return st;
+}
+
+std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::string_view kind) {
+  std::vector<std::string> argv;
+  bool is_icon = (kind == "icon");
+  bool is_json = (kind == "json");
+
+  if (auto zenity = which_in_path("zenity")) {
+    argv = {zenity->string(), "--file-selection"};
+    if (is_icon) {
+      argv.push_back("--title=Choose custom icon");
+      argv.push_back("--file-filter=Icons (PNG, SVG) | *.png *.svg *.PNG *.SVG");
+    } else if (is_json) {
+      argv.push_back("--title=Choose Capsule library JSON");
+      argv.push_back("--file-filter=JSON files | *.json");
+    } else {
+      argv.push_back("--title=Choose AppImage");
+      argv.push_back("--file-filter=AppImages | *.AppImage *.appimage");
+      argv.push_back("--file-filter=All files | *");
+    }
+  } else if (auto kdialog = which_in_path("kdialog")) {
+    argv = {kdialog->string(), "--getopenfilename", "."};
+    if (is_icon) argv.push_back("*.png *.svg|Icons");
+    else if (is_json) argv.push_back("*.json|JSON files");
+    else argv.push_back("*.AppImage *.appimage|AppImages");
+  } else if (auto qarma = which_in_path("qarma")) {
+    argv = {qarma->string(), "--file-selection"};
+  } else {
+    return std::unexpected("no file dialog helper installed (install zenity or kdialog)");
+  }
+
+  int pipefd[2];
+  if (::pipe(pipefd) != 0) return std::unexpected("pipe failed");
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    return std::unexpected("fork failed");
+  }
+  if (pid == 0) {
+    ::close(pipefd[0]);
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    ::close(pipefd[1]);
+    int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::dup2(devnull, STDERR_FILENO);
+      if (devnull > 2) ::close(devnull);
+    }
+    std::vector<char*> cargv;
+    for (auto& s : argv) cargv.push_back(s.data());
+    cargv.push_back(nullptr);
+    ::execv(cargv[0], cargv.data());
+    ::_exit(127);
+  }
+
+  ::close(pipefd[1]);
+  std::string out;
+  char buf[1024];
+  ssize_t n = 0;
+  while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0) {
+    if (out.size() + static_cast<size_t>(n) > 16384) break;
+    out.append(buf, static_cast<size_t>(n));
+  }
+  ::close(pipefd[0]);
+
+  int status = 0;
+  ::waitpid(pid, &status, 0);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return std::optional<std::string>{std::nullopt}; // user cancelled
+  }
+  std::string trimmed = trim_ascii(out);
+  if (trimmed.empty()) return std::optional<std::string>{std::nullopt};
+  return std::optional<std::string>{std::move(trimmed)};
 }
 
 std::expected<fs::path, std::string> register_mime_handler(const Paths& paths) {

@@ -117,7 +117,13 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
     if (auto mh = which_in_path("mangohud")) argv.push_back(mh->string());
   }
 
-  if (prof.sandbox) {
+  if (!trim_ascii(prof.custom_wrapper).empty()) {
+    fs::path wrapper = expand_tilde(trim_ascii(prof.custom_wrapper), paths.home_dir);
+    if (!fs::is_regular_file(wrapper, ec)) {
+      return std::unexpected("custom wrapper not found: " + wrapper.string());
+    }
+    argv.push_back(wrapper.string());
+  } else if (prof.sandbox) {
     auto bwrap = which_in_path("bwrap");
     if (!bwrap) return std::unexpected("sandbox mode requested but 'bwrap' is not installed");
     fs::path sandbox_home = paths.state_dir / "sandboxes" / app.id;

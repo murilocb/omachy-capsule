@@ -36,6 +36,7 @@ struct AppRecord {
   std::optional<std::string> backup_version;
   std::optional<std::string> backup_sha256;
   bool hidden = false;
+  bool favorite = false;
   std::string created_at;
   std::string updated_at;
 
@@ -75,6 +76,8 @@ struct LaunchProfile {
   bool sandbox = false;
   bool extract_and_run = false;
   bool manage_symlink = true;
+  std::string custom_wrapper;
+  bool autostart = false;
 
   Json to_json() const;
 };
@@ -143,6 +146,8 @@ public:
   std::expected<std::optional<AppRecord>, std::string> find_app_by_file_path(std::string_view path) const;
   std::expected<std::vector<AppRecord>, std::string> list_apps(bool include_hidden) const;
   std::expected<bool, std::string> delete_app(std::string_view id);
+  std::expected<void, std::string> set_favorite(std::string_view id, bool favorite);
+  std::expected<void, std::string> clear_backup_metadata(std::string_view id);
 
   std::expected<void, std::string> upsert_update_source(const UpdateSource& src);
   std::expected<std::optional<UpdateSource>, std::string> get_update_source(std::string_view app_id) const;

@@ -23,6 +23,7 @@ constexpr size_t kMaxConcurrency = 8;
 
 struct ResolvedRelease {
   std::string version;
+  std::string asset_name;
   std::string download_url;
   std::optional<uint64_t> size;
   std::optional<std::string> digest;
@@ -157,6 +158,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gh_like(
       if (to_lower_ascii(a.name) == zsync_name_low) {
         return ResolvedRelease{
             .version = rel.tag_name,
+            .asset_name = chosen.name,
             .download_url = a.url,
             .size = chosen.size,
             .digest = chosen.digest,
@@ -172,6 +174,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gh_like(
       if (is_valid_sha256_hex(hex_sha)) {
         return ResolvedRelease{
             .version = rel.tag_name,
+            .asset_name = chosen.name,
             .download_url = chosen.url,
             .size = chosen.size,
             .digest = "sha256:" + to_lower_ascii(hex_sha),
@@ -193,6 +196,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gh_like(
           if (auto found_sha = parse_sha256sums_for_file(sv, chosen.name); found_sha) {
             return ResolvedRelease{
                 .version = rel.tag_name,
+                .asset_name = chosen.name,
                 .download_url = chosen.url,
                 .size = chosen.size,
                 .digest = "sha256:" + *found_sha,
@@ -207,6 +211,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gh_like(
 
     return ResolvedRelease{
         .version = rel.tag_name,
+        .asset_name = chosen.name,
         .download_url = chosen.url,
         .size = chosen.size,
         .digest = std::nullopt,
@@ -312,6 +317,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
     if (auto idx = pick_best_asset_index(cands, glob, arch); idx) {
       return ResolvedRelease{
           .version = *tag,
+          .asset_name = cands[*idx].name,
           .download_url = cands[*idx].url,
           .size = std::nullopt,
           .digest = std::nullopt,
@@ -903,6 +909,278 @@ std::expected<UpdateApplyResult, std::string> apply_update(
       .downloaded_bytes = downloaded_bytes,
       .backup_saved = backup_saved,
   };
+}
+
+Json RepoResolvePreview::to_json() const {
+  Json j = Json::object();
+  j["is_repo"] = true;
+  j["kind"] = kind;
+  j["repo"] = repo;
+  j["version"] = version;
+  j["asset_name"] = asset_name;
+  j["download_url"] = download_url;
+  j["file_size"] = size.value_or(0);
+  j["digest"] = Json::from_optional(digest);
+  j["verification"] = verification;
+  j["suggested_id"] = suggested_id;
+  j["name"] = name;
+  j["format"] = kind + ":" + repo;
+  j["arch"] = std::string(arch_to_str(host_arch()));
+  j["synthetic_fallback"] = false;
+  j["warnings"] = Json::array();
+  return j;
+}
+
+std::optional<RepoSpec> parse_repo_input(std::string_view raw) {
+  std::string s = trim_ascii(raw);
+  if (s.empty()) return std::nullopt;
+  std::string low = to_lower_ascii(s);
+
+  // Direct AppImage/zsync asset download URLs are NOT repo specs
+  if (low.ends_with(".appimage") || low.ends_with(".zsync")) return std::nullopt;
+
+  auto is_slug_seg = [](std::string_view seg) {
+    if (seg.empty() || seg == "." || seg == "..") return false;
+    for (char raw_c : seg) {
+      unsigned char c = static_cast<unsigned char>(raw_c);
+      if (!(std::isalnum(c) || c == '-' || c == '_' || c == '.')) return false;
+    }
+    return true;
+  };
+
+  auto strip_git_slash = [](std::string r) {
+    while (!r.empty() && r.back() == '/') r.pop_back();
+    if (r.ends_with(".git")) r.resize(r.size() - 4);
+    return r;
+  };
+
+  // Explicit prefixed form: github:owner/repo, gitlab:group/proj, codeberg:owner/repo
+  for (std::string_view pfx : {"github:", "gitlab:", "codeberg:"}) {
+    if (low.starts_with(pfx)) {
+      std::string kind(pfx.substr(0, pfx.size() - 1));
+      std::string rest = strip_git_slash(trim_ascii(std::string_view(s).substr(pfx.size())));
+      size_t sl = rest.find('/');
+      if (sl != std::string::npos && sl > 0 && sl + 1 < rest.size()) {
+        return RepoSpec{.kind = kind, .repo = rest};
+      }
+      return std::nullopt;
+    }
+  }
+
+  // Full HTTPS repository URLs
+  auto parse_host_repo = [&](std::string_view prefix, std::string_view kind) -> std::optional<RepoSpec> {
+    if (!low.starts_with(prefix)) return std::nullopt;
+    std::string_view rest = std::string_view(s).substr(prefix.size());
+    size_t q = rest.find_first_of("?#");
+    if (q != std::string_view::npos) rest = rest.substr(0, q);
+    std::vector<std::string_view> parts;
+    size_t i = 0;
+    while (i < rest.size()) {
+      while (i < rest.size() && rest[i] == '/') ++i;
+      size_t st = i;
+      while (i < rest.size() && rest[i] != '/') ++i;
+      if (i > st) parts.push_back(rest.substr(st, i - st));
+    }
+    if (parts.size() < 2) return std::nullopt;
+    // Skip GitHub/Codeberg download links that slipped through
+    if (parts.size() >= 4 && parts[2] == "releases" && parts[3] == "download") return std::nullopt;
+    std::string owner(parts[0]);
+    std::string repo = strip_git_slash(std::string(parts[1]));
+    if (!is_slug_seg(owner) || !is_slug_seg(repo)) return std::nullopt;
+    return RepoSpec{.kind = std::string(kind), .repo = owner + "/" + repo};
+  };
+
+  if (auto r = parse_host_repo("https://github.com/", "github")) return r;
+  if (auto r = parse_host_repo("https://www.github.com/", "github")) return r;
+  if (auto r = parse_host_repo("https://gitlab.com/", "gitlab")) return r;
+  if (auto r = parse_host_repo("https://codeberg.org/", "codeberg")) return r;
+
+  // Bare "owner/repo" shorthand (only if it does not look like a local filesystem path)
+  if (!s.starts_with('/') && !s.starts_with('.') && !s.starts_with('~') &&
+      s.find("://") == std::string::npos) {
+    size_t first_sl = s.find('/');
+    size_t last_sl = s.rfind('/');
+    if (first_sl != std::string::npos && first_sl == last_sl) {
+      std::string_view owner = std::string_view(s).substr(0, first_sl);
+      std::string repo = strip_git_slash(s.substr(first_sl + 1));
+      if (is_slug_seg(owner) && is_slug_seg(repo)) {
+        std::error_code ec;
+        if (!fs::exists(s, ec)) {
+          return RepoSpec{.kind = "github", .repo = std::string(owner) + "/" + repo};
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::expected<RepoResolvePreview, std::string> resolve_repo_for_install(
+    const RepoSpec& spec,
+    std::optional<std::string_view> filename_glob,
+    std::optional<std::string_view> tag_prefix,
+    bool allow_prereleases) {
+  HttpClient client;
+  auto token = discover_github_token();
+
+  UpdateSource src;
+  src.kind = spec.kind;
+  src.repo = spec.repo;
+  src.url = spec.base_url;
+  if (filename_glob && !filename_glob->empty()) src.filename_glob = std::string(*filename_glob);
+  if (tag_prefix && !tag_prefix->empty()) src.tag_prefix = std::string(*tag_prefix);
+  src.allow_prereleases = allow_prereleases;
+
+  AppRecord dummy;
+  dummy.arch = std::string(arch_to_str(host_arch()));
+
+  auto resolved = resolve_latest(
+      client, dummy, src,
+      token ? std::optional<std::string_view>(*token) : std::nullopt);
+  if (!resolved) return std::unexpected(resolved.error());
+  if (!resolved->has_value()) return std::unexpected("unexpected empty release response");
+
+  const auto& r = **resolved;
+  std::string repo_name = spec.repo.substr(spec.repo.find('/') + 1);
+  std::string asset = r.asset_name.empty() ? (repo_name + ".AppImage") : r.asset_name;
+
+  RepoResolvePreview out;
+  out.kind = spec.kind;
+  out.repo = spec.repo;
+  out.version = r.version;
+  out.asset_name = asset;
+  out.download_url = r.download_url;
+  out.size = r.size;
+  out.digest = r.digest;
+  out.verification = r.verification;
+  out.suggested_id = slugify(repo_name);
+  out.name = friendly_name_from_filename(asset);
+  return out;
+}
+
+std::expected<AppRecord, std::string> install_from_repo(
+    const Paths& paths,
+    Database& db,
+    const RepoSpec& spec,
+    std::optional<std::string_view> filename_glob,
+    std::optional<std::string_view> tag_prefix,
+    bool allow_prereleases,
+    bool allow_unverified,
+    const IntegrateOptions& integrate_opts,
+    const EventEmitter& emit) {
+  if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
+  auto settings_res = db.get_settings(paths);
+  if (!settings_res) return std::unexpected(settings_res.error());
+  fs::path appimages_dir = settings_res->resolved_appimages_dir(paths);
+  std::error_code ec;
+  fs::create_directories(appimages_dir, ec);
+
+  if (emit) {
+    emit(UpdateProgressEvent{.event = "stage", .app_id = spec.repo, .stage = "resolving",
+                             .message = "Resolving latest release for " + spec.repo + "..."});
+  }
+
+  auto resolved = resolve_repo_for_install(spec, filename_glob, tag_prefix, allow_prereleases);
+  if (!resolved) return std::unexpected(resolved.error());
+
+  bool is_zsync_url = to_lower_ascii(resolved->download_url).ends_with(".zsync");
+  bool has_crypto = is_zsync_url || resolved->digest.has_value();
+  if (!has_crypto && !allow_unverified) {
+    return std::unexpected(
+        "refusing unverified install from '" + spec.repo +
+        "': release provides no SHA-256/zsync digest (pass --allow-unverified to override)");
+  }
+
+  std::string tmp_tmpl = (appimages_dir / ".capsule-repo-XXXXXX").string();
+  int tmp_fd = ::mkstemp(tmp_tmpl.data());
+  if (tmp_fd < 0) return std::unexpected("failed to create temp file for download");
+  ::close(tmp_fd);
+  fs::path tmp_path(tmp_tmpl);
+  struct Guard {
+    fs::path p;
+    ~Guard() { std::error_code e; fs::remove(p, e); }
+  } guard{tmp_path};
+
+  if (emit) {
+    emit(UpdateProgressEvent{.event = "stage", .app_id = resolved->suggested_id, .stage = "downloading",
+                             .downloaded = 0, .total = resolved->size, .percent = 0,
+                             .message = "Downloading " + resolved->asset_name + "..."});
+  }
+
+  HttpClient client;
+  uint8_t last_pct = 255;
+  auto prog = [&](uint64_t done, std::optional<uint64_t> total) {
+    uint8_t pct = (total && *total > 0)
+                      ? static_cast<uint8_t>(std::min<uint64_t>(100, (done * 100) / *total))
+                      : 0;
+    if (pct != last_pct && emit) {
+      last_pct = pct;
+      emit(UpdateProgressEvent{.event = "progress", .app_id = resolved->suggested_id,
+                               .stage = "downloading", .downloaded = done, .total = total,
+                               .percent = pct});
+    }
+  };
+
+  DownloadSummary summary;
+  if (is_zsync_url) {
+    auto ctrl = fetch_zsync_control(client, resolved->download_url);
+    if (!ctrl) return std::unexpected(ctrl.error());
+    auto rep = download_with_zsync(client, *ctrl, std::nullopt, tmp_path, prog);
+    if (!rep) return std::unexpected(rep.error());
+    summary = std::move(rep->summary);
+  } else {
+    auto dl = client.download_to_file(resolved->download_url, tmp_path, kMaxDownloadBytes, prog);
+    if (!dl) return std::unexpected(dl.error());
+    summary = std::move(*dl);
+  }
+
+  if (resolved->digest) {
+    if (resolved->digest->starts_with("sha256:")) {
+      std::string exp = to_lower_ascii(resolved->digest->substr(7));
+      if (to_lower_ascii(summary.sha256) != exp) {
+        return std::unexpected("SHA-256 mismatch downloading " + resolved->asset_name);
+      }
+    } else if (resolved->digest->starts_with("sha1:")) {
+      std::string exp = to_lower_ascii(resolved->digest->substr(5));
+      if (to_lower_ascii(summary.sha1) != exp) {
+        return std::unexpected("SHA-1 mismatch downloading " + resolved->asset_name);
+      }
+    }
+  }
+
+  auto insp = inspect_appimage(tmp_path);
+  if (!insp || !format_is_valid(insp->format)) {
+    return std::unexpected("downloaded asset is not a valid AppImage");
+  }
+
+  // Clean filename inside appimages_dir
+  std::string safe_fname = fs::path(resolved->asset_name).filename().string();
+  if (safe_fname.empty() || !to_lower_ascii(safe_fname).ends_with(".appimage")) {
+    safe_fname = resolved->suggested_id + ".AppImage";
+  }
+  fs::path final_path = appimages_dir / safe_fname;
+  if (auto ok = atomic_install_file(tmp_path, final_path, 0755, nullptr); !ok) {
+    return std::unexpected(ok.error());
+  }
+
+  IntegrateOptions opts = integrate_opts;
+  opts.in_place = true;
+  if (!opts.version_override) opts.version_override = resolved->version;
+  auto rec = integrate_appimage(paths, db, final_path, opts);
+  if (!rec) return std::unexpected(rec.error());
+
+  // Automatically configure UpdateSource so updates work from day 1!
+  UpdateSource src;
+  src.app_id = rec->id;
+  src.kind = spec.kind;
+  src.repo = spec.repo;
+  src.url = spec.base_url;
+  if (filename_glob && !filename_glob->empty()) src.filename_glob = std::string(*filename_glob);
+  if (tag_prefix && !tag_prefix->empty()) src.tag_prefix = std::string(*tag_prefix);
+  src.allow_prereleases = allow_prereleases;
+  src.allow_unverified = allow_unverified;
+  (void)db.upsert_update_source(src);
+
+  return *rec;
 }
 
 } // namespace capsule

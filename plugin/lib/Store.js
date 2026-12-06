@@ -2,16 +2,22 @@
 
 // Shared reactive store between BarWidget.qml, Service.qml, and Panel.qml.
 // Service.qml owns all long-running backend processes so closing Panel.qml never
-// cancels active downloads, update checks, or inotify watching.
+// cancels active downloads, update checks, builds, or inotify watching.
 
 var data = {
   items: [],
   installedCount: 0,
   runningCount: 0,
   updateCount: 0,
+  appsTotalBytes: 0,
+  backupsCount: 0,
+  backupsTotalBytes: 0,
   fuse2Available: true,
   bwrapAvailable: false,
   cliMissing: false,
+  cliVersion: "",
+  expectedVersion: "0.2.0",
+  cliBuilding: false,
   checking: false,
   syncing: false,
   // Map appId -> { stage, percent, downloaded, total, usedDelta, message }
@@ -20,7 +26,9 @@ var data = {
     appimages_dir: "",
     auto_check_enabled: true,
     check_interval_minutes: 360,
+    move_on_integrate: true,
     keep_backup: true,
+    create_symlinks: true,
     watch_folder: true,
     notify_updates: true
   },
@@ -62,9 +70,23 @@ function service() {
   return _service
 }
 
+function setExpectedVersion(v) {
+  if (v && data.expectedVersion !== v) {
+    data.expectedVersion = v
+    notify()
+  }
+}
+
 function setCliMissing(missing) {
   if (data.cliMissing !== missing) {
     data.cliMissing = missing
+    notify()
+  }
+}
+
+function setCliBuilding(v) {
+  if (data.cliBuilding !== !!v) {
+    data.cliBuilding = !!v
     notify()
   }
 }
@@ -87,8 +109,13 @@ function setItems(items) {
 
 function setStatusMeta(meta) {
   if (!meta) return
+  if (typeof meta.cli_version === "string") data.cliVersion = meta.cli_version
   if (typeof meta.fuse2_available === "boolean") data.fuse2Available = meta.fuse2_available
   if (typeof meta.bwrap_available === "boolean") data.bwrapAvailable = meta.bwrap_available
+  if (typeof meta.apps_total_bytes === "number") data.appsTotalBytes = meta.apps_total_bytes
+  if (typeof meta.backups_count === "number") data.backupsCount = meta.backups_count
+  if (typeof meta.backups_total_bytes === "number") data.backupsTotalBytes = meta.backups_total_bytes
+  data.cliMissing = false
   notify()
 }
 
@@ -172,9 +199,38 @@ function parseDropUrls(urls) {
 
 function formatBytes(bytes) {
   var n = Number(bytes || 0)
-  if (!isFinite(n) || n <= 0) return ""
+  if (!isFinite(n) || n <= 0) return "0 B"
   if (n >= 1073741824) return (n / 1073741824).toFixed(1) + " GiB"
   if (n >= 1048576) return (n / 1048576).toFixed(1) + " MiB"
   if (n >= 1024) return Math.round(n / 1024) + " KiB"
   return n + " B"
+}
+
+function formatEnvMap(envObj) {
+  if (!envObj || typeof envObj !== "object") return ""
+  var parts = []
+  for (var k in envObj) {
+    if (Object.prototype.hasOwnProperty.call(envObj, k)) {
+      parts.push(k + "=" + envObj[k])
+    }
+  }
+  return parts.join(" ")
+}
+
+function parseEnvText(raw) {
+  var out = []
+  var tokens = String(raw || "").trim().split(/[\s,]+/)
+  for (var i = 0; i < tokens.length; i++) {
+    var t = tokens[i].trim()
+    if (!t) continue
+    var eq = t.indexOf("=")
+    if (eq > 0) out.push(t)
+  }
+  return out
+}
+
+function dirnameOf(path) {
+  var s = String(path || "")
+  var idx = s.lastIndexOf("/")
+  return idx > 0 ? s.slice(0, idx) : s
 }

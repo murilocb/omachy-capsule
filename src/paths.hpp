@@ -19,6 +19,7 @@ struct Paths {
   fs::path state_dir;
   fs::path config_dir;
   fs::path applications_dir;
+  fs::path autostart_dir;
   fs::path bin_dir;
   fs::path default_appimages_dir;
   fs::path trash_dir;
@@ -34,6 +35,7 @@ struct Paths {
 
   std::expected<void, std::string> ensure_dirs() const;
   std::expected<fs::path, std::string> desktop_file_for(std::string_view app_id) const;
+  std::expected<fs::path, std::string> autostart_file_for(std::string_view app_id) const;
   std::expected<fs::path, std::string> symlink_path_for(std::string_view slug) const;
   std::expected<fs::path, std::string> backup_path_for(std::string_view app_id) const;
   std::expected<fs::path, std::string> lock_path_for(std::string_view app_id) const;

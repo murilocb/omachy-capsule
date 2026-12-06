@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <unistd.h>
@@ -37,8 +38,8 @@ Usage: capsule [--json] <command> [options]
 Commands:
   list [--all]                      List integrated AppImages with live running/update status
   status                            Show system and library status counts
-  preview <FILE>                    Inspect an AppImage without executing it
-  integrate <SOURCE> [opts]         Integrate a local .AppImage or https:// URL
+  preview <FILE|REPO>               Inspect a local AppImage or GitHub/GitLab/Codeberg repo
+  integrate <SOURCE> [opts]         Integrate a local .AppImage, https:// URL, or owner/repo
   launch <TARGET> [--new-instance]  Launch app or focus its Hyprland window
   quit <TARGET>                     Gracefully stop running processes for an AppImage
   check [TARGET] [--notify]         Check for updates in parallel with ETag caching
@@ -46,7 +47,12 @@ Commands:
   rollback <TARGET>                 Restore previous version backup atomically
   remove <TARGET> [--trash|--delete-file]
   source <TARGET> [opts]            Inspect or edit update source
-  config <TARGET> [opts]            Inspect or edit launch profile
+  config <TARGET> [opts]            Inspect or edit launch profile, wrapper, autostart, favorite
+  set-icon <TARGET> <IMAGE>         Install a sanitized custom PNG/SVG icon for an app
+  cleanup-backups                   Delete saved rollback backups and report freed space
+  export [--output <FILE>]          Export portable JSON library (apps, sources, profiles, settings)
+  import <FILE> [--install]         Import portable JSON library (optionally installing missing apps)
+  pick-file [--kind appimage|icon]  Open native desktop file picker dialog
   sync [--import-legacy] [--watch]  Sync AppImages folder or watch via inotify
   settings [opts]                   Inspect or edit global settings
   register-mime                     Register .AppImage desktop MIME handler
@@ -137,10 +143,60 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   const std::string& cmd = args[0];
   const bool json = out_json_mode;
 
-  // `preview` does not require opening the DB
+  // `pick-file` and `preview` do not require opening the DB
+  if (cmd == "pick-file") {
+    std::string kind = "appimage";
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--kind") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        kind = *v;
+      }
+    }
+    auto picked = pick_desktop_file(kind);
+    if (!picked) return std::unexpected(picked.error());
+    if (json) {
+      Json o = Json::object();
+      o["path"] = Json::from_optional(*picked);
+      print_json_ok(o);
+    } else if (*picked) {
+      std::cout << **picked << "\n";
+    }
+    return {};
+  }
+
   if (cmd == "preview") {
-    if (args.size() < 2) return std::unexpected("usage: capsule preview <FILE>");
-    fs::path file(args[1]);
+    if (args.size() < 2) return std::unexpected("usage: capsule preview <FILE|REPO_URL>");
+    std::string target = args[1];
+    std::optional<std::string> glob, tag_prefix;
+    bool prereleases = false;
+    for (size_t i = 2; i < args.size(); ++i) {
+      const auto& a = args[i];
+      if (a == "--glob") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); glob = *v; }
+      else if (a == "--tag-prefix") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); tag_prefix = *v; }
+      else if (a == "--prereleases") prereleases = true;
+    }
+
+    if (auto repo = parse_repo_input(target); repo) {
+      auto resolved = resolve_repo_for_install(
+          *repo,
+          glob ? std::optional<std::string_view>(*glob) : std::nullopt,
+          tag_prefix ? std::optional<std::string_view>(*tag_prefix) : std::nullopt,
+          prereleases);
+      if (!resolved) return std::unexpected(resolved.error());
+      if (json) {
+        print_json_ok(resolved->to_json());
+      } else {
+        std::cout << "Repo:       " << resolved->kind << ":" << resolved->repo << "\n"
+                  << "Version:    " << resolved->version << "\n"
+                  << "Asset:      " << resolved->asset_name << "\n"
+                  << "Size:       " << resolved->size.value_or(0) << " bytes\n"
+                  << "Verify:     " << resolved->verification << "\n";
+      }
+      return {};
+    }
+
+    fs::path file(target);
     auto extracted = extract_metadata(file);
     if (!extracted) return std::unexpected(extracted.error());
     auto preview = extracted->to_preview(file);
@@ -224,10 +280,16 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (v && v->update_available) ++updates;
     }
 
+    StorageStats storage = compute_storage_stats(paths, *apps);
+
     Json payload = Json::object();
+    payload["cli_version"] = CAPSULE_VERSION;
     payload["total"] = static_cast<uint64_t>(apps->size());
     payload["running"] = static_cast<uint64_t>(running_map.size());
     payload["updates_available"] = static_cast<uint64_t>(updates);
+    payload["apps_total_bytes"] = storage.apps_total_bytes;
+    payload["backups_count"] = static_cast<uint64_t>(storage.backups_count);
+    payload["backups_total_bytes"] = storage.backups_total_bytes;
     payload["fuse2_available"] = has_fuse2();
     payload["bwrap_available"] = which_in_path("bwrap").has_value();
     payload["dwarfsextract_available"] = which_in_path("dwarfsextract").has_value();
@@ -237,9 +299,12 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (json) {
       print_json_ok(payload);
     } else {
-      std::cout << "Apps: " << apps->size()
+      std::cout << "Capsule " << CAPSULE_VERSION
+                << " | Apps: " << apps->size()
                 << " | Running: " << running_map.size()
                 << " | Updates: " << updates
+                << " | Backups: " << storage.backups_count
+                << " (" << (storage.backups_total_bytes / (1024 * 1024)) << " MiB)"
                 << " | FUSE2: " << (has_fuse2() ? "yes" : "no")
                 << " | bwrap: " << (which_in_path("bwrap") ? "yes" : "no") << "\n";
     }
@@ -268,7 +333,27 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       else if (source.empty()) source = a;
       else return std::unexpected("unexpected argument: " + a);
     }
-    if (source.empty()) return std::unexpected("usage: capsule integrate <FILE|HTTPS_URL>");
+    if (source.empty()) return std::unexpected("usage: capsule integrate <FILE|HTTPS_URL|REPO>");
+
+    // Check if source is a GitHub/GitLab/Codeberg repository URL or owner/repo shorthand
+    if (auto repo_spec = parse_repo_input(source); repo_spec) {
+      auto rec = install_from_repo(
+          paths, db, *repo_spec,
+          glob ? std::optional<std::string_view>(*glob) : std::nullopt,
+          tag_prefix ? std::optional<std::string_view>(*tag_prefix) : std::nullopt,
+          prereleases, allow_unverified, opts,
+          [&](const UpdateProgressEvent& ev) {
+            if (json) std::cout << ev.to_json().dump() << std::endl;
+            else if (ev.event == "stage" && ev.message) std::cerr << "[" << ev.app_id << "] " << *ev.message << "\n";
+          });
+      if (!rec) return std::unexpected(rec.error());
+      auto view = db.build_app_view(*rec, {});
+      if (!view) return std::unexpected(view.error());
+      if (json) print_json_ok(view->to_json());
+      else std::cout << "Integrated " << view->app.name << " (" << view->app.id << ") from "
+                     << repo_spec->kind << ":" << repo_spec->repo << "\n";
+      return {};
+    }
 
     fs::path local_path;
     if (source.starts_with("https://") || source.starts_with("http://")) {
@@ -585,10 +670,13 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (!prof_res) return std::unexpected(prof_res.error());
     LaunchProfile prof = *prof_res;
     bool mutated = false;
+    bool autostart_changed = false;
+    std::optional<bool> favorite_change;
 
     for (size_t i = 2; i < args.size(); ++i) {
       const auto& a = args[i];
       if (a == "--args") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); prof.args = *v; mutated = true; }
+      else if (a == "--env-clear") { prof.env.clear(); mutated = true; }
       else if (a == "--env") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         size_t eq = v->find('=');
@@ -601,26 +689,276 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         mutated = true;
       } else if (a == "--hidpi") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); prof.hidpi_scale = *v; mutated = true; }
       else if (a == "--wayland") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); prof.wayland_hint = *v; mutated = true; }
+      else if (a == "--wrapper") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); prof.custom_wrapper = *v; mutated = true; }
       else if (a == "--gamemode" || a == "--mangohud" || a == "--sandbox" ||
-               a == "--extract-and-run" || a == "--symlink") {
+               a == "--extract-and-run" || a == "--symlink" || a == "--autostart" || a == "--favorite") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         auto b = parse_bool_flag(*v); if (!b) return std::unexpected(b.error());
-        if (a == "--gamemode") prof.gamemode = *b;
-        else if (a == "--mangohud") prof.mangohud = *b;
-        else if (a == "--sandbox") prof.sandbox = *b;
-        else if (a == "--extract-and-run") prof.extract_and_run = *b;
-        else if (a == "--symlink") prof.manage_symlink = *b;
-        mutated = true;
+        if (a == "--gamemode") { prof.gamemode = *b; mutated = true; }
+        else if (a == "--mangohud") { prof.mangohud = *b; mutated = true; }
+        else if (a == "--sandbox") { prof.sandbox = *b; mutated = true; }
+        else if (a == "--extract-and-run") { prof.extract_and_run = *b; mutated = true; }
+        else if (a == "--symlink") { prof.manage_symlink = *b; mutated = true; }
+        else if (a == "--autostart") { prof.autostart = *b; mutated = true; autostart_changed = true; }
+        else if (a == "--favorite") { favorite_change = *b; }
       } else {
         return std::unexpected("unknown option for config: " + a);
       }
     }
 
+    if (favorite_change) {
+      if (auto ok = db.set_favorite((*app)->id, *favorite_change); !ok) return std::unexpected(ok.error());
+    }
     if (mutated) {
       if (auto ok = db.upsert_launch_profile(prof); !ok) return std::unexpected(ok.error());
+      if (autostart_changed) {
+        if (auto ok = set_app_autostart(paths, **app, prof.autostart); !ok) {
+          return std::unexpected(ok.error());
+        }
+      }
     }
-    if (json) print_json_ok(prof.to_json());
-    else std::cout << prof.to_json().dump() << "\n";
+    if (json) {
+      Json out = prof.to_json();
+      if (favorite_change) out["favorite"] = *favorite_change;
+      print_json_ok(out);
+    } else {
+      std::cout << prof.to_json().dump() << "\n";
+    }
+    return {};
+  }
+
+  if (cmd == "set-icon") {
+    if (args.size() < 3) return std::unexpected("usage: capsule set-icon <TARGET> <IMAGE_PATH>");
+    auto rec = set_app_custom_icon(paths, db, args[1], fs::path(args[2]));
+    if (!rec) return std::unexpected(rec.error());
+    if (json) print_json_ok(rec->to_json());
+    else std::cout << "Updated icon for " << rec->name << " -> " << rec->icon_path.value_or("") << "\n";
+    return {};
+  }
+
+  if (cmd == "cleanup-backups") {
+    auto rep = cleanup_backups(paths, db);
+    if (!rep) return std::unexpected(rep.error());
+    if (json) print_json_ok(rep->to_json());
+    else std::cout << "Removed " << rep->removed_count << " backup(s), freed "
+                   << (rep->freed_bytes / (1024 * 1024)) << " MiB\n";
+    return {};
+  }
+
+  if (cmd == "export") {
+    std::optional<fs::path> output_path;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--output" || args[i] == "-o") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        output_path = expand_tilde(*v, paths.home_dir);
+      }
+    }
+    auto settings = db.get_settings(paths);
+    if (!settings) return std::unexpected(settings.error());
+    auto apps = db.list_apps(true);
+    if (!apps) return std::unexpected(apps.error());
+
+    Json bundle = Json::object();
+    bundle["schema_version"] = kSchemaVersion;
+    bundle["exported_at"] = now_iso();
+    bundle["capsule_version"] = CAPSULE_VERSION;
+    bundle["settings"] = settings->to_json();
+
+    Json app_list = Json::array();
+    for (const auto& a : *apps) {
+      Json item = Json::object();
+      item["id"] = a.id;
+      item["name"] = a.name;
+      item["favorite"] = a.favorite;
+      if (auto src = db.get_update_source(a.id); src && src->has_value()) {
+        Json sj = Json::object();
+        sj["kind"] = (*src)->kind;
+        sj["repo"] = Json::from_optional((*src)->repo);
+        sj["url"] = Json::from_optional((*src)->url);
+        sj["filename_glob"] = Json::from_optional((*src)->filename_glob);
+        sj["tag_prefix"] = Json::from_optional((*src)->tag_prefix);
+        sj["allow_prereleases"] = (*src)->allow_prereleases;
+        sj["allow_unverified"] = (*src)->allow_unverified;
+        item["update_source"] = std::move(sj);
+      } else {
+        item["update_source"] = nullptr;
+      }
+      if (auto prof = db.get_launch_profile(a.id); prof) {
+        item["launch_profile"] = prof->to_json();
+      }
+      app_list.push_back(std::move(item));
+    }
+    bundle["apps"] = std::move(app_list);
+
+    if (output_path) {
+      std::string dumped = bundle.dump() + "\n";
+      if (auto ok = atomic_write_bytes(
+              *output_path,
+              std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dumped.data()), dumped.size()),
+              0644);
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+      if (json) {
+        Json res = Json::object();
+        res["output"] = output_path->string();
+        res["count"] = static_cast<uint64_t>(apps->size());
+        print_json_ok(res);
+      } else {
+        std::cout << "Exported " << apps->size() << " app(s) to " << output_path->string() << "\n";
+      }
+    } else if (json) {
+      print_json_ok(bundle);
+    } else {
+      std::cout << bundle.dump() << "\n";
+    }
+    return {};
+  }
+
+  if (cmd == "import") {
+    std::string input_path;
+    bool do_install = false;
+    bool allow_unverified = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--install") do_install = true;
+      else if (args[i] == "--allow-unverified") allow_unverified = true;
+      else if (input_path.empty()) input_path = args[i];
+    }
+    if (input_path.empty()) return std::unexpected("usage: capsule import <FILE.json> [--install] [--allow-unverified]");
+    fs::path p = expand_tilde(input_path, paths.home_dir);
+    std::ifstream in(p);
+    if (!in) return std::unexpected("failed to open import file: " + p.string());
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto parsed = Json::parse(raw);
+    if (!parsed || !parsed->is_object()) return std::unexpected("invalid Capsule library JSON");
+
+    // Allow importing either a raw bundle or an envelope { data: bundle }
+    const Json* bundle = parsed->find("apps") ? &(*parsed) : parsed->find("data");
+    if (!bundle || !bundle->is_object()) return std::unexpected("missing 'apps' array in import bundle");
+
+    if (const Json* sj = bundle->find("settings"); sj && sj->is_object()) {
+      auto cur_s = db.get_settings(paths);
+      if (cur_s) {
+        Settings s = *cur_s;
+        if (auto b = sj->get_bool("auto_check_enabled")) s.auto_check_enabled = *b;
+        if (auto n = sj->get_int("check_interval_minutes"); n && *n >= 5) {
+          s.check_interval_minutes = std::clamp(static_cast<uint32_t>(*n), 5u, 10080u);
+        }
+        if (auto b = sj->get_bool("move_on_integrate")) s.move_on_integrate = *b;
+        if (auto b = sj->get_bool("keep_backup")) s.keep_backup = *b;
+        if (auto b = sj->get_bool("create_symlinks")) s.create_symlinks = *b;
+        if (auto b = sj->get_bool("watch_folder")) s.watch_folder = *b;
+        if (auto b = sj->get_bool("notify_updates")) s.notify_updates = *b;
+        (void)db.save_settings(s);
+      }
+    }
+
+    Json restored_arr = Json::array();
+    Json installed_arr = Json::array();
+    Json skipped_arr = Json::array();
+    Json errors_arr = Json::array();
+
+    if (const Json* apps_j = bundle->find("apps"); apps_j && apps_j->is_array()) {
+      for (const auto& item : apps_j->as_array()) {
+        auto id_opt = item.get_string("id");
+        if (!id_opt || !validate_flat_id(*id_opt)) continue;
+        std::string id = *id_opt;
+
+        auto existing = db.get_app(id);
+        bool exists_now = (existing && existing->has_value());
+
+        if (!exists_now && do_install) {
+          if (const Json* us = item.find("update_source"); us && us->is_object()) {
+            auto kind = us->get_string("kind");
+            auto repo = us->get_string("repo");
+            if (kind && repo && (*kind == "github" || *kind == "gitlab" || *kind == "codeberg")) {
+              RepoSpec spec{.kind = *kind, .repo = *repo, .base_url = us->get_string("url")};
+              IntegrateOptions iopts;
+              iopts.id_override = id;
+              iopts.name_override = item.get_string("name");
+              auto glob_opt = us->get_string("filename_glob");
+              auto tp_opt = us->get_string("tag_prefix");
+              bool pre = us->get_bool("allow_prereleases").value_or(false);
+              bool unv = allow_unverified || us->get_bool("allow_unverified").value_or(false);
+              auto inst = install_from_repo(
+                  paths, db, spec,
+                  glob_opt ? std::optional<std::string_view>(*glob_opt) : std::nullopt,
+                  tp_opt ? std::optional<std::string_view>(*tp_opt) : std::nullopt,
+                  pre, unv, iopts, nullptr);
+              if (inst) {
+                exists_now = true;
+                installed_arr.push_back(id);
+              } else {
+                errors_arr.push_back(id + ": " + inst.error());
+              }
+            }
+          }
+        }
+
+        if (!exists_now) {
+          skipped_arr.push_back(id);
+          continue;
+        }
+
+        if (auto fav = item.get_bool("favorite")) (void)db.set_favorite(id, *fav);
+
+        if (const Json* us = item.find("update_source"); us && us->is_object()) {
+          if (auto kind = us->get_string("kind")) {
+            UpdateSource src;
+            src.app_id = id;
+            src.kind = *kind;
+            src.repo = us->get_string("repo");
+            src.url = us->get_string("url");
+            src.filename_glob = us->get_string("filename_glob");
+            src.tag_prefix = us->get_string("tag_prefix");
+            src.allow_prereleases = us->get_bool("allow_prereleases").value_or(false);
+            src.allow_unverified = us->get_bool("allow_unverified").value_or(false);
+            (void)db.upsert_update_source(src);
+          }
+        }
+
+        if (const Json* lp = item.find("launch_profile"); lp && lp->is_object()) {
+          LaunchProfile prof = db.get_launch_profile(id).value_or(LaunchProfile{.app_id = id});
+          if (auto v = lp->get_string("args")) prof.args = *v;
+          if (auto v = lp->get_string("hidpi_scale")) prof.hidpi_scale = *v;
+          if (auto v = lp->get_string("wayland_hint")) prof.wayland_hint = *v;
+          if (auto v = lp->get_string("custom_wrapper")) prof.custom_wrapper = *v;
+          if (auto b = lp->get_bool("gamemode")) prof.gamemode = *b;
+          if (auto b = lp->get_bool("mangohud")) prof.mangohud = *b;
+          if (auto b = lp->get_bool("sandbox")) prof.sandbox = *b;
+          if (auto b = lp->get_bool("extract_and_run")) prof.extract_and_run = *b;
+          if (auto b = lp->get_bool("manage_symlink")) prof.manage_symlink = *b;
+          if (auto b = lp->get_bool("autostart")) prof.autostart = *b;
+          if (const Json* ej = lp->find("env"); ej && ej->is_object()) {
+            prof.env.clear();
+            for (const auto& [k, v] : ej->as_object()) {
+              if (v.is_string()) prof.env[k] = v.as_string();
+            }
+          }
+          (void)db.upsert_launch_profile(prof);
+          if (auto app_rec = db.get_app(id); app_rec && *app_rec) {
+            (void)set_app_autostart(paths, **app_rec, prof.autostart);
+          }
+        }
+
+        restored_arr.push_back(id);
+      }
+    }
+
+    Json rep = Json::object();
+    rep["restored"] = restored_arr;
+    rep["installed"] = installed_arr;
+    rep["skipped_not_installed"] = skipped_arr;
+    rep["errors"] = errors_arr;
+
+    if (json) {
+      print_json_ok(rep);
+    } else {
+      std::cout << "Import complete: " << restored_arr.as_array().size() << " configured, "
+                << installed_arr.as_array().size() << " installed, "
+                << skipped_arr.as_array().size() << " skipped (pass --install to download missing apps)\n";
+    }
     return {};
   }
 

@@ -24,8 +24,8 @@ Fast, hardened **AppImage manager** and **Omarchy 4.x Quickshell plugin**, writt
   - Native Linux `inotify` folder watcher (`capsule sync --watch`) and FreeDesktop Trash removal.
 - **Omarchy 4.x Quickshell Plugin (`io.github.murilocb.capsule`)**:
   - `BarWidget.qml` (live count, urgent update badge, drag-and-drop `.AppImage` preview).
-  - `Service.qml` (owns all downloads, updates, checks, and `inotify` watcher so closing `Panel.qml` never interrupts anything).
-  - `Panel.qml` (theme-aware `qs.Ui`, `en` & `pt-BR` i18n, instant filter, live NDJSON progress bars, inline Update Source + Launch Profile editor).
+  - `Service.qml` (owns all downloads, updates, checks, 1-click CLI builds, and `inotify` watcher so closing `Panel.qml` never interrupts anything).
+  - `Panel.qml` (theme-aware `qs.Ui`, `en` & `pt-BR` i18n, instant filter, native file picker, install straight from GitHub/GitLab/Codeberg repo URLs, Global Settings + backup cleanup + JSON export/import drawer, live NDJSON progress bars, favorites, Open Folder, custom icons, autostart at login, custom wrappers, and env var editor).
 
 ## Build & Test
 

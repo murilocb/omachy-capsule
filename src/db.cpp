@@ -69,6 +69,7 @@ AppRecord row_to_app(sqlite3_stmt* st) {
   a.hidden = sqlite3_column_int64(st, 17) != 0;
   a.created_at = col_text(st, 18);
   a.updated_at = col_text(st, 19);
+  a.favorite = sqlite3_column_int64(st, 20) != 0;
   return a;
 }
 
@@ -138,6 +139,7 @@ Json AppRecord::to_json() const {
   j["backup_version"] = Json::from_optional(backup_version);
   j["backup_sha256"] = Json::from_optional(backup_sha256);
   j["hidden"] = hidden;
+  j["favorite"] = favorite;
   j["created_at"] = created_at;
   j["updated_at"] = updated_at;
   return j;
@@ -179,6 +181,8 @@ Json LaunchProfile::to_json() const {
   j["sandbox"] = sandbox;
   j["extract_and_run"] = extract_and_run;
   j["manage_symlink"] = manage_symlink;
+  j["custom_wrapper"] = custom_wrapper;
+  j["autostart"] = autostart;
   return j;
 }
 
@@ -267,7 +271,7 @@ std::expected<Database, std::string> Database::open(const fs::path& path) {
 }
 
 std::expected<void, std::string> Database::migrate() {
-  return exec_sql(R"SQL(
+  if (auto ok = exec_sql(R"SQL(
     CREATE TABLE IF NOT EXISTS apps (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -287,6 +291,7 @@ std::expected<void, std::string> Database::migrate() {
       backup_version TEXT,
       backup_sha256 TEXT,
       hidden INTEGER NOT NULL DEFAULT 0,
+      favorite INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -319,7 +324,9 @@ std::expected<void, std::string> Database::migrate() {
       mangohud INTEGER NOT NULL DEFAULT 0,
       sandbox INTEGER NOT NULL DEFAULT 0,
       extract_and_run INTEGER NOT NULL DEFAULT 0,
-      manage_symlink INTEGER NOT NULL DEFAULT 1
+      manage_symlink INTEGER NOT NULL DEFAULT 1,
+      custom_wrapper TEXT NOT NULL DEFAULT '',
+      autostart INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
@@ -327,6 +334,21 @@ std::expected<void, std::string> Database::migrate() {
     );
     CREATE INDEX IF NOT EXISTS idx_apps_file_path ON apps(file_path);
   )SQL");
+      !ok) {
+    return ok;
+  }
+
+  // Idempotent column migrations for existing v0.1 databases
+  auto add_col_if_missing = [&](const char* alter_sql) {
+    // SQLite returns an error if the column already exists; ignore duplicate-column errors.
+    char* err = nullptr;
+    int rc = sqlite3_exec(conn_, alter_sql, nullptr, nullptr, &err);
+    if (rc != SQLITE_OK && err) sqlite3_free(err);
+  };
+  add_col_if_missing("ALTER TABLE apps ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;");
+  add_col_if_missing("ALTER TABLE launch_profiles ADD COLUMN custom_wrapper TEXT NOT NULL DEFAULT '';");
+  add_col_if_missing("ALTER TABLE launch_profiles ADD COLUMN autostart INTEGER NOT NULL DEFAULT 0;");
+  return {};
 }
 
 std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
@@ -334,11 +356,11 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
     INSERT INTO apps (
       id, name, file_path, desktop_path, icon_path, version, format, arch,
       wm_class, comment, categories, symlink_path, sha256, size_bytes,
-      backup_path, backup_version, backup_sha256, hidden, created_at, updated_at
+      backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite
     ) VALUES (
       ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
       ?9, ?10, ?11, ?12, ?13, ?14,
-      ?15, ?16, ?17, ?18, ?19, ?20
+      ?15, ?16, ?17, ?18, ?19, ?20, ?21
     )
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
@@ -358,7 +380,8 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
       backup_version = excluded.backup_version,
       backup_sha256 = excluded.backup_sha256,
       hidden = excluded.hidden,
-      updated_at = excluded.updated_at
+      updated_at = excluded.updated_at,
+      favorite = excluded.favorite
   )SQL";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -384,6 +407,7 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
   sqlite3_bind_int64(g.stmt, 18, app.hidden ? 1 : 0);
   bind_text(g.stmt, 19, app.created_at);
   bind_text(g.stmt, 20, app.updated_at);
+  sqlite3_bind_int64(g.stmt, 21, app.favorite ? 1 : 0);
 
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return {};
@@ -393,7 +417,7 @@ std::expected<std::optional<AppRecord>, std::string> Database::get_app(std::stri
   static constexpr const char* kSql =
       "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
       " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
-      " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at"
+      " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite"
       " FROM apps WHERE id = ?1";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -411,7 +435,7 @@ Database::find_app_by_file_path(std::string_view path) const {
   static constexpr const char* kSql =
       "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
       " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
-      " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at"
+      " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite"
       " FROM apps WHERE file_path = ?1";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -450,12 +474,12 @@ std::expected<std::vector<AppRecord>, std::string> Database::list_apps(bool incl
       include_hidden
           ? "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
             " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
-            " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at"
-            " FROM apps ORDER BY LOWER(name) ASC"
+            " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite"
+            " FROM apps ORDER BY favorite DESC, LOWER(name) ASC"
           : "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
             " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
-            " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at"
-            " FROM apps WHERE hidden = 0 ORDER BY LOWER(name) ASC";
+            " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite"
+            " FROM apps WHERE hidden = 0 ORDER BY favorite DESC, LOWER(name) ASC";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return std::unexpected(sqlite3_errmsg(conn_));
@@ -477,6 +501,29 @@ std::expected<bool, std::string> Database::delete_app(std::string_view id) {
   bind_text(g.stmt, 1, id);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return sqlite3_changes(conn_) > 0;
+}
+
+std::expected<void, std::string> Database::set_favorite(std::string_view id, bool favorite) {
+  StmtGuard g;
+  if (sqlite3_prepare_v2(conn_, "UPDATE apps SET favorite = ?2 WHERE id = ?1", -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  bind_text(g.stmt, 1, id);
+  sqlite3_bind_int64(g.stmt, 2, favorite ? 1 : 0);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  return {};
+}
+
+std::expected<void, std::string> Database::clear_backup_metadata(std::string_view id) {
+  StmtGuard g;
+  static constexpr const char* kSql =
+      "UPDATE apps SET backup_path = NULL, backup_version = NULL, backup_sha256 = NULL WHERE id = ?1";
+  if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  bind_text(g.stmt, 1, id);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  return {};
 }
 
 std::expected<void, std::string> Database::upsert_update_source(const UpdateSource& src) {
@@ -599,8 +646,9 @@ std::expected<void, std::string> Database::upsert_launch_profile(const LaunchPro
   static constexpr const char* kSql = R"SQL(
     INSERT INTO launch_profiles (
       app_id, args, env_json, hidpi_scale, wayland_hint,
-      gamemode, mangohud, sandbox, extract_and_run, manage_symlink
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+      gamemode, mangohud, sandbox, extract_and_run, manage_symlink,
+      custom_wrapper, autostart
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
     ON CONFLICT(app_id) DO UPDATE SET
       args = excluded.args,
       env_json = excluded.env_json,
@@ -610,7 +658,9 @@ std::expected<void, std::string> Database::upsert_launch_profile(const LaunchPro
       mangohud = excluded.mangohud,
       sandbox = excluded.sandbox,
       extract_and_run = excluded.extract_and_run,
-      manage_symlink = excluded.manage_symlink
+      manage_symlink = excluded.manage_symlink,
+      custom_wrapper = excluded.custom_wrapper,
+      autostart = excluded.autostart
   )SQL";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -626,6 +676,8 @@ std::expected<void, std::string> Database::upsert_launch_profile(const LaunchPro
   sqlite3_bind_int64(g.stmt, 8, p.sandbox ? 1 : 0);
   sqlite3_bind_int64(g.stmt, 9, p.extract_and_run ? 1 : 0);
   sqlite3_bind_int64(g.stmt, 10, p.manage_symlink ? 1 : 0);
+  bind_text(g.stmt, 11, p.custom_wrapper);
+  sqlite3_bind_int64(g.stmt, 12, p.autostart ? 1 : 0);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return {};
 }
@@ -634,7 +686,8 @@ std::expected<LaunchProfile, std::string>
 Database::get_launch_profile(std::string_view app_id) const {
   static constexpr const char* kSql =
       "SELECT app_id, args, env_json, hidpi_scale, wayland_hint,"
-      " gamemode, mangohud, sandbox, extract_and_run, manage_symlink"
+      " gamemode, mangohud, sandbox, extract_and_run, manage_symlink,"
+      " custom_wrapper, autostart"
       " FROM launch_profiles WHERE app_id = ?1";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -658,6 +711,8 @@ Database::get_launch_profile(std::string_view app_id) const {
     p.sandbox = sqlite3_column_int64(g.stmt, 7) != 0;
     p.extract_and_run = sqlite3_column_int64(g.stmt, 8) != 0;
     p.manage_symlink = sqlite3_column_int64(g.stmt, 9) != 0;
+    p.custom_wrapper = col_text(g.stmt, 10);
+    p.autostart = sqlite3_column_int64(g.stmt, 11) != 0;
     return p;
   }
   if (rc == SQLITE_DONE) {

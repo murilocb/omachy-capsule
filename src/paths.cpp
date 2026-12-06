@@ -36,6 +36,7 @@ std::expected<Paths, std::string> Paths::from_env() {
   Paths p;
   p.home_dir = home_dir;
   p.applications_dir = xdg_data / "applications";
+  p.autostart_dir = xdg_config / "autostart";
   p.trash_dir = xdg_data / "Trash";
   p.data_dir = xdg_data / "capsule";
   p.state_dir = xdg_state / "capsule";
@@ -53,6 +54,7 @@ Paths Paths::in_dir(const fs::path& root) {
   p.state_dir = root / "state/capsule";
   p.config_dir = root / "config/capsule";
   p.applications_dir = root / "share/applications";
+  p.autostart_dir = root / "config/autostart";
   p.bin_dir = root / "bin";
   p.default_appimages_dir = root / "AppImages";
   p.trash_dir = root / "share/Trash";
@@ -74,6 +76,11 @@ std::expected<void, std::string> Paths::ensure_dirs() const {
 std::expected<fs::path, std::string> Paths::desktop_file_for(std::string_view app_id) const {
   if (auto ok = validate_flat_id(app_id); !ok) return std::unexpected(ok.error());
   return applications_dir / (std::string(app_id) + ".desktop");
+}
+
+std::expected<fs::path, std::string> Paths::autostart_file_for(std::string_view app_id) const {
+  if (auto ok = validate_flat_id(app_id); !ok) return std::unexpected(ok.error());
+  return autostart_dir / ("capsule-" + std::string(app_id) + ".desktop");
 }
 
 std::expected<fs::path, std::string> Paths::symlink_path_for(std::string_view slug) const {

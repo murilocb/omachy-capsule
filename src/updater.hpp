@@ -2,6 +2,7 @@
 
 #include "db.hpp"
 #include "elf.hpp"
+#include "install.hpp"
 #include "json.hpp"
 #include "paths.hpp"
 
@@ -71,6 +72,46 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     Database& db,
     std::string_view target,
     bool allow_unverified_override,
+    const EventEmitter& emit);
+
+struct RepoSpec {
+  std::string kind; // "github" | "gitlab" | "codeberg"
+  std::string repo; // "owner/repo"
+  std::optional<std::string> base_url;
+};
+
+struct RepoResolvePreview {
+  std::string kind;
+  std::string repo;
+  std::string version;
+  std::string asset_name;
+  std::string download_url;
+  std::optional<uint64_t> size;
+  std::optional<std::string> digest;
+  std::string verification;
+  std::string suggested_id;
+  std::string name;
+
+  Json to_json() const;
+};
+
+std::optional<RepoSpec> parse_repo_input(std::string_view input);
+
+std::expected<RepoResolvePreview, std::string> resolve_repo_for_install(
+    const RepoSpec& spec,
+    std::optional<std::string_view> filename_glob,
+    std::optional<std::string_view> tag_prefix,
+    bool allow_prereleases);
+
+std::expected<AppRecord, std::string> install_from_repo(
+    const Paths& paths,
+    Database& db,
+    const RepoSpec& spec,
+    std::optional<std::string_view> filename_glob,
+    std::optional<std::string_view> tag_prefix,
+    bool allow_prereleases,
+    bool allow_unverified,
+    const IntegrateOptions& integrate_opts,
     const EventEmitter& emit);
 
 // Exposed for unit tests

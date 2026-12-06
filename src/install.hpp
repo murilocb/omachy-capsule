@@ -84,6 +84,30 @@ std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& path
 std::expected<SyncReport, std::string> sync_library(const Paths& paths,
                                                     Database& db,
                                                     bool import_legacy);
+struct BackupCleanupReport {
+  size_t removed_count = 0;
+  uint64_t freed_bytes = 0;
+
+  Json to_json() const;
+};
+
+struct StorageStats {
+  uint64_t apps_total_bytes = 0;
+  size_t backups_count = 0;
+  uint64_t backups_total_bytes = 0;
+};
+
+std::expected<void, std::string> set_app_autostart(const Paths& paths,
+                                                   const AppRecord& app,
+                                                   bool enabled);
+std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
+                                                          Database& db,
+                                                          std::string_view target,
+                                                          const fs::path& image_path);
+std::expected<BackupCleanupReport, std::string> cleanup_backups(const Paths& paths, Database& db);
+StorageStats compute_storage_stats(const Paths& paths, const std::vector<AppRecord>& apps);
+
+std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::string_view kind);
 std::expected<fs::path, std::string> register_mime_handler(const Paths& paths);
 
 } // namespace capsule

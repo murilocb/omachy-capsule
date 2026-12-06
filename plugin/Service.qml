@@ -5,8 +5,9 @@ import "lib/Store.js" as Store
 
 // Persistent session service for Capsule.
 // Owns all long-running backend processes (list, sync, inotify watch, parallel
-// ETag update check, streaming NDJSON updates, rollback, integrate, remove) so
-// closing Panel.qml never interrupts downloads or leaves orphaned jobs.
+// ETag update check, streaming NDJSON updates, repo install, rollback, remove,
+// settings, backup cleanup, export/import, and 1-click CLI build) so closing
+// Panel.qml never interrupts active work.
 Item {
   id: root
 
@@ -16,6 +17,10 @@ Item {
 
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string capsuleBin: homeDir + "/.local/bin/capsule"
+  readonly property string pluginDir: {
+    if (manifest && manifest.__sourceDir) return String(manifest.__sourceDir)
+    return homeDir + "/.config/omarchy/plugins/io.github.murilocb.capsule"
+  }
 
   property var updateQueue: []
   property string currentUpdateId: ""
@@ -29,6 +34,7 @@ Item {
   property string actionStdout: ""
   property string actionKind: ""
   property string actionLabel: ""
+  property string buildOutputTail: ""
 
   function refreshList() {
     if (listProc.running) return
@@ -49,6 +55,15 @@ Item {
     settingsStdout = ""
     settingsProc.command = [capsuleBin, "--json", "settings"]
     settingsProc.running = true
+  }
+
+  function buildAndInstallCli() {
+    if (buildProc.running) return
+    buildOutputTail = ""
+    Store.setCliBuilding(true)
+    Store.setNotice("Building Capsule CLI (C++23)...")
+    buildProc.command = [pluginDir + "/install.sh", "--binary-only"]
+    buildProc.running = true
   }
 
   function syncFolder(importLegacy) {
@@ -129,6 +144,11 @@ Item {
     launchRefreshTimer.restart()
   }
 
+  function openFolder(filePath) {
+    var dir = Store.dirnameOf(filePath)
+    if (dir) Quickshell.execDetached(["xdg-open", dir])
+  }
+
   function quitApp(appId, appName) {
     runAction("quit", appName || appId, [capsuleBin, "--json", "quit", appId])
   }
@@ -143,9 +163,21 @@ Item {
     runAction("remove", appName || appId, args)
   }
 
-  function integrateSource(source, inPlace, nameOverride) {
+  function toggleFavorite(appId, appName, fav) {
+    runAction("favorite", appName || appId, [
+      capsuleBin, "--json", "config", appId, "--favorite", fav ? "true" : "false"
+    ])
+  }
+
+  function setCustomIcon(appId, appName, imagePath) {
+    if (!appId || !imagePath) return
+    runAction("set-icon", appName || appId, [capsuleBin, "--json", "set-icon", appId, imagePath])
+  }
+
+  function integrateSource(source, inPlace, nameOverride, allowUnverified) {
     var args = [capsuleBin, "--json", "integrate", source]
     if (inPlace) args.push("--in-place")
+    if (allowUnverified) args.push("--allow-unverified")
     if (nameOverride && nameOverride.trim().length > 0) {
       args.push("--name", nameOverride.trim())
     }
@@ -171,13 +203,48 @@ Item {
   function saveConfig(appId, appName, cfg) {
     var args = [capsuleBin, "--json", "config", appId]
     args.push("--args", cfg.args || "")
+    args.push("--env-clear")
+    var envPairs = Store.parseEnvText(cfg.envText || "")
+    for (var i = 0; i < envPairs.length; i++) {
+      args.push("--env", envPairs[i])
+    }
+    args.push("--wrapper", cfg.wrapper || "")
     args.push("--hidpi", cfg.hidpi || "auto")
     args.push("--wayland", cfg.wayland || "auto")
     args.push("--gamemode", cfg.gamemode ? "true" : "false")
     args.push("--mangohud", cfg.mangohud ? "true" : "false")
     args.push("--sandbox", cfg.sandbox ? "true" : "false")
     args.push("--extract-and-run", cfg.extractAndRun ? "true" : "false")
+    args.push("--autostart", cfg.autostart ? "true" : "false")
     runAction("save-config", appName || appId, args)
+  }
+
+  function saveGlobalSettings(s) {
+    var args = [capsuleBin, "--json", "settings"]
+    if (s.appimages_dir) args.push("--appimages-dir", s.appimages_dir)
+    args.push("--auto-check", s.auto_check_enabled ? "true" : "false")
+    args.push("--interval", String(Math.max(5, Number(s.check_interval_minutes || 360))))
+    args.push("--notify-updates", s.notify_updates ? "true" : "false")
+    args.push("--keep-backup", s.keep_backup ? "true" : "false")
+    args.push("--create-symlinks", s.create_symlinks ? "true" : "false")
+    args.push("--watch-folder", s.watch_folder ? "true" : "false")
+    runAction("save-settings", "settings", args)
+  }
+
+  function cleanupBackups() {
+    runAction("cleanup-backups", "backups", [capsuleBin, "--json", "cleanup-backups"])
+  }
+
+  function exportLibrary(outputPath) {
+    var dest = outputPath && outputPath.length > 0 ? outputPath : (homeDir + "/capsule-library.json")
+    runAction("export", dest, [capsuleBin, "--json", "export", "--output", dest])
+  }
+
+  function importLibrary(inputPath, doInstall) {
+    if (!inputPath) return
+    var args = [capsuleBin, "--json", "import", inputPath]
+    if (doInstall) args.push("--install")
+    runAction("import", inputPath, args)
   }
 
   function runAction(kind, label, cmd) {
@@ -210,6 +277,28 @@ Item {
   }
 
   // ---- Processes ----------------------------------------------------------
+
+  Process {
+    id: buildProc
+    stdout: SplitParser {
+      onRead: function(line) { root.buildOutputTail = line }
+    }
+    stderr: SplitParser {
+      onRead: function(line) { root.buildOutputTail = line }
+    }
+    onExited: function(code) {
+      Store.setCliBuilding(false)
+      if (code === 0) {
+        Store.setCliMissing(false)
+        Store.setNotice("Capsule CLI built and installed!")
+        root.refreshStatus()
+        root.refreshList()
+        root.loadSettings()
+      } else {
+        Store.setError("Build failed: " + (root.buildOutputTail || ("exit " + code)))
+      }
+    }
+  }
 
   Process {
     id: listProc
@@ -272,11 +361,17 @@ Item {
       var env = Store.parseEnvelope(root.syncStdout)
       if (env.ok && env.data) {
         var added = env.data.added ? env.data.added.length : 0
-        if (added > 0) Store.setNotice("Synced +" + added + " AppImage(s)")
+        var imported = env.data.imported_legacy_sources || 0
+        if (added > 0 || imported > 0) {
+          Store.setNotice("Synced: +" + added + " added, " + imported + " legacy sources")
+        } else {
+          Store.setNotice("Library synced")
+        }
       } else if (code !== 0 && env.error) {
         Store.setError(env.error)
       }
       root.refreshList()
+      root.refreshStatus()
     }
   }
 
@@ -295,11 +390,14 @@ Item {
         }
         if (updates > 0) {
           Store.setNotice(updates + " update(s) available")
+        } else {
+          Store.setNotice("All AppImages are up to date")
         }
       } else if (code !== 0 && env.error) {
         Store.setError(env.error)
       }
       root.refreshList()
+      root.refreshStatus()
       root.armCheckTimer(false)
     }
   }
@@ -338,6 +436,7 @@ Item {
         Store.setNotice("Updated " + doneId)
       }
       root.refreshList()
+      root.refreshStatus()
       root.pumpUpdateQueue()
     }
   }
@@ -354,13 +453,28 @@ Item {
         else if (root.actionKind === "remove") Store.setNotice("Removed " + root.actionLabel)
         else if (root.actionKind === "integrate") Store.setNotice("Integrated " + (env.data && env.data.name ? env.data.name : root.actionLabel))
         else if (root.actionKind === "save-source" || root.actionKind === "save-config") Store.setNotice("Saved " + root.actionLabel)
-        else if (root.actionKind === "quit") Store.setNotice("Stopped " + root.actionLabel)
+        else if (root.actionKind === "save-settings") {
+          if (env.data) Store.setSettings(env.data)
+          root.armCheckTimer(false)
+          Store.setNotice("Settings saved")
+        } else if (root.actionKind === "cleanup-backups") {
+          var freed = env.data ? Store.formatBytes(env.data.freed_bytes || 0) : "0 B"
+          Store.setNotice("Cleared backups (" + freed + " freed)")
+        } else if (root.actionKind === "export") {
+          Store.setNotice("Exported to " + (env.data && env.data.output ? env.data.output : root.actionLabel))
+        } else if (root.actionKind === "import") {
+          var rest = env.data && env.data.restored ? env.data.restored.length : 0
+          Store.setNotice("Imported " + rest + " app config(s)")
+        } else if (root.actionKind === "set-icon") {
+          Store.setNotice("Updated icon for " + root.actionLabel)
+        } else if (root.actionKind === "quit") Store.setNotice("Stopped " + root.actionLabel)
       } else if (env.error) {
         Store.setError(env.error)
       } else if (code !== 0) {
         Store.setError("Action failed (" + root.actionKind + ")")
       }
       root.refreshList()
+      root.refreshStatus()
     }
   }
 
@@ -375,6 +489,7 @@ Item {
           var ev = JSON.parse(trimmed)
           if (ev.event === "synced") {
             root.refreshList()
+            root.refreshStatus()
           }
         } catch (e) {}
       }
@@ -395,6 +510,7 @@ Item {
   }
 
   Component.onCompleted: {
+    if (manifest && manifest.version) Store.setExpectedVersion(String(manifest.version))
     Store.registerService(root)
     refreshList()
     refreshStatus()

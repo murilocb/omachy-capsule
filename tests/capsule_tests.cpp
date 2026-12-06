@@ -483,6 +483,102 @@ TEST_CASE(launch_word_splitting_and_procs) {
   EXPECT(find_running_pids("/nonexistent/definitely-not-running.AppImage").empty());
 }
 
+TEST_CASE(repo_input_parser) {
+  auto gh1 = parse_repo_input("https://github.com/Vysp3r/ProtonPlus");
+  EXPECT(gh1.has_value() && gh1->kind == "github" && gh1->repo == "Vysp3r/ProtonPlus");
+
+  auto gh2 = parse_repo_input("https://github.com/ente-io/ente/releases");
+  EXPECT(gh2.has_value() && gh2->kind == "github" && gh2->repo == "ente-io/ente");
+
+  auto gh3 = parse_repo_input("Vysp3r/ProtonPlus");
+  EXPECT(gh3.has_value() && gh3->kind == "github" && gh3->repo == "Vysp3r/ProtonPlus");
+
+  auto gl = parse_repo_input("https://gitlab.com/group/project.git");
+  EXPECT(gl.has_value() && gl->kind == "gitlab" && gl->repo == "group/project");
+
+  auto cb = parse_repo_input("https://codeberg.org/owner/repo");
+  EXPECT(cb.has_value() && cb->kind == "codeberg" && cb->repo == "owner/repo");
+
+  // Direct AppImage download URLs & local paths must NOT match as repo specs
+  EXPECT(!parse_repo_input("https://github.com/a/b/releases/download/v1/app.AppImage").has_value());
+  EXPECT(!parse_repo_input("/home/user/Downloads/app.AppImage").has_value());
+  EXPECT(!parse_repo_input("./app.AppImage").has_value());
+}
+
+TEST_CASE(v02_favorites_autostart_icon_cleanup_and_export_import) {
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  EXPECT(paths.ensure_dirs().has_value());
+  fs::create_directories(paths.default_appimages_dir);
+
+  fs::path a_file = paths.default_appimages_dir / "alpha.AppImage";
+  fs::path z_file = paths.default_appimages_dir / "zeta.AppImage";
+  write_synthetic_elf64(a_file, {0x41, 0x49, 0x02}, "DWARFS\x02\x05a", std::nullopt);
+  write_synthetic_elf64(z_file, {0x41, 0x49, 0x02}, "DWARFS\x02\x05z", std::nullopt);
+
+  bool json_mode = false;
+  EXPECT(run_cli({"sync"}, paths, json_mode).has_value());
+
+  // Pin zeta as favorite + enable autostart + custom wrapper + env vars
+  EXPECT(run_cli({"config", "zeta", "--favorite", "true", "--autostart", "true",
+                  "--wrapper", "/usr/bin/env", "--env", "A=1", "--env", "B=2"},
+                 paths, json_mode).has_value());
+
+  auto db = Database::open(paths.db_path());
+  EXPECT(db.has_value());
+  auto list = db->list_apps(false);
+  EXPECT(list.has_value() && list->size() == 2);
+  EXPECT((*list)[0].id == "zeta" && (*list)[0].favorite); // favorite sorted first!
+
+  auto as_file = paths.autostart_file_for("zeta");
+  EXPECT(as_file.has_value() && fs::is_regular_file(*as_file));
+
+  // Set custom sanitized PNG icon on zeta
+  fs::path raw_icon = tmp.path / "custom.png";
+  auto png = make_minimal_png(64, 64, true);
+  {
+    std::ofstream of(raw_icon, std::ios::binary);
+    of.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+  }
+  EXPECT(run_cli({"set-icon", "zeta", raw_icon.string()}, paths, json_mode).has_value());
+  auto zeta_after = db->get_app("zeta")->value();
+  EXPECT(zeta_after.icon_path.has_value() && fs::is_regular_file(*zeta_after.icon_path));
+
+  // Create a backup file and verify cleanup-backups frees it
+  auto bp = paths.backup_path_for("zeta");
+  fs::copy_file(z_file, *bp);
+  zeta_after.backup_path = bp->string();
+  EXPECT(db->upsert_app(zeta_after).has_value());
+
+  auto st_before = compute_storage_stats(paths, db->list_apps(true).value());
+  EXPECT(st_before.backups_count == 1 && st_before.backups_total_bytes > 0);
+  auto clean = cleanup_backups(paths, *db);
+  EXPECT(clean.has_value() && clean->removed_count == 1 && clean->freed_bytes > 0);
+  EXPECT(!fs::exists(*bp));
+  EXPECT(!db->get_app("zeta")->value().backup_path.has_value());
+
+  // Export library bundle -> clear config -> import bundle and verify full restore
+  EXPECT(run_cli({"source", "zeta", "--kind", "github", "--repo", "example/zeta", "--tag-prefix", "v"},
+                 paths, json_mode).has_value());
+  fs::path bundle = tmp.path / "library.json";
+  EXPECT(run_cli({"export", "--output", bundle.string()}, paths, json_mode).has_value());
+  EXPECT(fs::is_regular_file(bundle));
+
+  // Wipe zeta's favorite, env, autostart, and source, then re-import!
+  EXPECT(run_cli({"config", "zeta", "--favorite", "false", "--autostart", "false", "--env-clear", "--wrapper", ""},
+                 paths, json_mode).has_value());
+  EXPECT(!fs::exists(*as_file));
+  EXPECT(run_cli({"source", "zeta", "--clear"}, paths, json_mode).has_value());
+
+  EXPECT(run_cli({"import", bundle.string()}, paths, json_mode).has_value());
+  EXPECT(db->get_app("zeta")->value().favorite);
+  EXPECT(db->get_update_source("zeta")->value().repo == "example/zeta");
+  auto prof_restored = db->get_launch_profile("zeta").value();
+  EXPECT(prof_restored.autostart && prof_restored.custom_wrapper == "/usr/bin/env");
+  EXPECT(prof_restored.env["A"] == "1" && prof_restored.env["B"] == "2");
+  EXPECT(fs::is_regular_file(*as_file));
+}
+
 } // namespace
 
 int main() {
@@ -498,6 +594,8 @@ int main() {
   Reg_updater_arch_and_sha256sums t9;
   Reg_sqlite_cli_lifecycle_rollback_trash_and_symlink_safety t10;
   Reg_launch_word_splitting_and_procs t11;
+  Reg_repo_input_parser t12;
+  Reg_v02_favorites_autostart_icon_cleanup_and_export_import t13;
 
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;

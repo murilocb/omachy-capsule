@@ -11,8 +11,10 @@ import "lib/Store.js" as Store
 
 // Capsule AppImage manager panel for Omarchy.
 // All long-running operations run inside Service.qml (surviving panel close);
-// Panel.qml focuses on instant filtering, live progress, per-app configuration,
-// drag-and-drop preview, and keyboard navigation.
+// Panel.qml provides instant filtering, repo/file integration with native picker,
+// global settings & backup cleanup, library export/import, live progress,
+// per-app configuration (env, wrapper, autostart, custom icon, favorites),
+// and 1-click CLI build/update.
 Panel {
   id: root
   moduleName: "io.github.murilocb.capsule"
@@ -31,11 +33,19 @@ Panel {
   property var activeJobs: ({})
   property int updateCount: 0
   property int runningCount: 0
+  property real appsTotalBytes: 0
+  property int backupsCount: 0
+  property real backupsTotalBytes: 0
   property bool checking: false
   property bool syncing: false
   property bool cliMissing: false
+  property bool cliBuilding: false
+  property string cliVersion: ""
+  property string expectedVersion: "0.2.0"
   property string noticeText: ""
   property string errorText: ""
+
+  readonly property bool cliOutdated: !cliMissing && cliVersion !== "" && expectedVersion !== "" && cliVersion !== expectedVersion
 
   // UI view state (never named state/visible/enabled/width/opacity)
   property bool pinned: false
@@ -44,11 +54,28 @@ Panel {
   property string expandedAppId: ""
   property string confirmRemoveId: ""
   property bool addDrawerOpen: false
+  property bool settingsDrawerOpen: false
   property string addSourceInput: ""
   property bool addInPlace: false
+  property bool addAllowUnverified: false
   property var previewData: null
   property string previewStdout: ""
   property bool previewLoading: false
+
+  // File picker process state
+  property string pickStdout: ""
+  property string pickTargetMode: "" // "add" | "icon" | "import"
+  property string pickTargetAppId: ""
+  property string pickTargetAppName: ""
+
+  // Global settings drawer form state
+  property string setDir: ""
+  property bool setAutoCheck: true
+  property string setInterval: "360"
+  property bool setNotify: true
+  property bool setKeepBackup: true
+  property bool setSymlinks: true
+  property bool setWatchFolder: true
 
   // Per-app inline editor form state
   property string editKind: "github"
@@ -59,12 +86,15 @@ Panel {
   property bool editPrereleases: false
   property bool editAllowUnverified: false
   property string editArgs: ""
+  property string editEnvText: ""
+  property string editWrapper: ""
   property string editHidpi: "auto"
   property string editWayland: "auto"
   property bool editGamemode: false
   property bool editMangohud: false
   property bool editSandbox: false
   property bool editExtractAndRun: false
+  property bool editAutostart: false
 
   property var unsubscribe: null
   property string fallbackListStdout: ""
@@ -98,9 +128,15 @@ Panel {
     activeJobs = Store.data.activeJobs || {}
     updateCount = Store.data.updateCount || 0
     runningCount = Store.data.runningCount || 0
+    appsTotalBytes = Store.data.appsTotalBytes || 0
+    backupsCount = Store.data.backupsCount || 0
+    backupsTotalBytes = Store.data.backupsTotalBytes || 0
     checking = !!Store.data.checking
     syncing = !!Store.data.syncing
     cliMissing = !!Store.data.cliMissing
+    cliBuilding = !!Store.data.cliBuilding
+    cliVersion = Store.data.cliVersion || ""
+    expectedVersion = Store.data.expectedVersion || "0.2.0"
     noticeText = Store.data.notice || ""
     errorText = Store.data.error || ""
     if (noticeText !== "") noticeClearTimer.restart()
@@ -109,12 +145,24 @@ Panel {
     }
   }
 
+  function loadSettingsForm() {
+    var s = Store.data.settings || {}
+    setDir = s.appimages_dir || (homeDir + "/AppImages")
+    setAutoCheck = s.auto_check_enabled !== false
+    setInterval = String(s.check_interval_minutes || 360)
+    setNotify = s.notify_updates !== false
+    setKeepBackup = s.keep_backup !== false
+    setSymlinks = s.create_symlinks !== false
+    setWatchFolder = s.watch_folder !== false
+  }
+
   function open(payloadJson) {
     if (payloadJson && typeof payloadJson === "string" && payloadJson.length > 0) {
       try {
         var payload = JSON.parse(payloadJson)
         if (payload && payload.dropPath) {
           addDrawerOpen = true
+          settingsDrawerOpen = false
           addSourceInput = String(payload.dropPath)
           previewData = null
           runPreview(addSourceInput)
@@ -128,6 +176,7 @@ Panel {
     var svc = Store.service()
     if (svc) {
       svc.refreshList()
+      svc.refreshStatus()
     } else if (!fallbackListProc.running) {
       fallbackListStdout = ""
       fallbackListProc.command = [capsuleBin, "--json", "list"]
@@ -135,19 +184,20 @@ Panel {
     }
   }
 
+  function startFilePick(mode, appId, appName) {
+    if (pickProc.running) return
+    pickStdout = ""
+    pickTargetMode = mode
+    pickTargetAppId = appId || ""
+    pickTargetAppName = appName || ""
+    var kind = mode === "icon" ? "icon" : (mode === "import" ? "json" : "appimage")
+    pickProc.command = [capsuleBin, "--json", "pick-file", "--kind", kind]
+    pickProc.running = true
+  }
+
   function runPreview(pathOrUrl) {
     var trimmed = String(pathOrUrl || "").trim()
     if (!trimmed) return
-    if (trimmed.indexOf("https://") === 0 || trimmed.indexOf("http://") === 0) {
-      previewData = {
-        name: trimmed.split("/").pop() || "Remote AppImage",
-        format: "remote-https",
-        arch: "auto",
-        synthetic_fallback: false,
-        warnings: []
-      }
-      return
-    }
     if (previewProc.running) previewProc.running = false
     previewStdout = ""
     previewLoading = true
@@ -172,12 +222,15 @@ Panel {
 
     var prof = item.launch_profile || {}
     editArgs = prof.args || ""
+    editEnvText = Store.formatEnvMap(prof.env)
+    editWrapper = prof.custom_wrapper || ""
     editHidpi = prof.hidpi_scale || "auto"
     editWayland = prof.wayland_hint || "auto"
     editGamemode = !!prof.gamemode
     editMangohud = !!prof.mangohud
     editSandbox = !!prof.sandbox
     editExtractAndRun = !!prof.extract_and_run
+    editAutostart = !!prof.autostart
   }
 
   function saveEditor(item) {
@@ -199,12 +252,15 @@ Panel {
       if (!s) return
       s.saveConfig(item.id, item.name, {
         args: editArgs.trim(),
+        envText: editEnvText.trim(),
+        wrapper: editWrapper.trim(),
         hidpi: editHidpi.trim() || "auto",
         wayland: editWayland.trim() || "auto",
         gamemode: editGamemode,
         mangohud: editMangohud,
         sandbox: editSandbox,
-        extractAndRun: editExtractAndRun
+        extractAndRun: editExtractAndRun,
+        autostart: editAutostart
       })
     })
     expandedAppId = ""
@@ -234,6 +290,29 @@ Panel {
   }
 
   Process {
+    id: pickProc
+    stdout: SplitParser {
+      onRead: function(line) { root.pickStdout += line + "\n" }
+    }
+    onExited: function(code) {
+      if (code !== 0) return
+      var env = Store.parseEnvelope(root.pickStdout)
+      if (!env.ok || !env.data || !env.data.path) return
+      var chosen = String(env.data.path)
+      if (root.pickTargetMode === "add") {
+        root.addSourceInput = chosen
+        root.runPreview(chosen)
+      } else if (root.pickTargetMode === "icon" && root.pickTargetAppId !== "") {
+        var svc = Store.service()
+        if (svc) svc.setCustomIcon(root.pickTargetAppId, root.pickTargetAppName, chosen)
+      } else if (root.pickTargetMode === "import") {
+        var svc2 = Store.service()
+        if (svc2) svc2.importLibrary(chosen, false)
+      }
+    }
+  }
+
+  Process {
     id: previewProc
     stdout: SplitParser {
       onRead: function(line) { root.previewStdout += line + "\n" }
@@ -245,7 +324,7 @@ Panel {
         root.previewData = env.data
       } else {
         root.previewData = null
-        Store.setError(env.error || "Failed to inspect AppImage")
+        Store.setError(env.error || "Failed to inspect source")
       }
     }
   }
@@ -301,11 +380,10 @@ Panel {
       ? (root.pinned ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.Exclusive)
       : WlrKeyboardFocus.None
 
-    // Background scrim when unpinned
     Rectangle {
       anchors.fill: parent
       visible: !root.pinned
-      color: Util.alpha(Color.background, 0.45)
+      color: Util.alpha(Commons.Color.background, 0.45)
     }
 
     MouseArea {
@@ -318,15 +396,15 @@ Panel {
     BorderSurface {
       id: card
       anchors.centerIn: parent
-      width: Math.min(Style.space(480), root.pinned
+      width: Math.min(Style.space(500), root.pinned
         ? (panelWin.screen ? panelWin.screen.width : 1920) - Style.gapsOut * 2
         : panelWin.width - Style.gapsOut * 2)
       height: Math.min(
         Math.max(Style.space(220), mainColumn.implicitHeight + card.padding * 2 + Style.space(8)),
         (panelWin.screen ? panelWin.screen.height : 1080) - Style.gapsOut * 4
       )
-      color: Color.popups.background
-      borderSpec: Border.surfaceSpec("popups", "border", Color.popups.border, Math.max(1, Style.space(2)))
+      color: Commons.Color.popups.background
+      borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
       radius: Style.cornerRadius
       padding: Style.spacing.popupPadding
 
@@ -338,7 +416,6 @@ Panel {
         }
       }
 
-      // Swallow clicks inside the card
       MouseArea {
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons
@@ -354,6 +431,7 @@ Panel {
           var p = Store.parseDropUrls(drop.urls)
           if (p) {
             root.addDrawerOpen = true
+            root.settingsDrawerOpen = false
             root.addSourceInput = p
             root.runPreview(p)
           }
@@ -365,6 +443,8 @@ Panel {
           root.expandedAppId = ""
         } else if (root.addDrawerOpen) {
           root.addDrawerOpen = false
+        } else if (root.settingsDrawerOpen) {
+          root.settingsDrawerOpen = false
         } else {
           root.close()
         }
@@ -379,7 +459,7 @@ Panel {
         // ---- Header Row ---------------------------------------------------
         RowLayout {
           Layout.fillWidth: true
-          spacing: Style.space(8)
+          spacing: Style.space(6)
 
           Text {
             text: "\uf487"
@@ -412,10 +492,11 @@ Panel {
           PanelActionButton {
             iconText: "\uf067"
             tooltipText: strings.t("panel.integrate")
-            foreground: root.fg
+            foreground: root.addDrawerOpen ? root.accentCol : root.fg
             hoverColor: root.accentCol
             onClicked: {
               root.addDrawerOpen = !root.addDrawerOpen
+              if (root.addDrawerOpen) root.settingsDrawerOpen = false
               root.previewData = null
             }
           }
@@ -425,7 +506,7 @@ Panel {
             tooltipText: strings.t("panel.sync")
             foreground: root.syncing ? root.accentCol : root.fg
             hoverColor: root.accentCol
-            enabled: !root.syncing
+            enabled: !root.syncing && !root.cliMissing
             onClicked: {
               var svc = Store.service()
               if (svc) svc.syncFolder(false)
@@ -437,10 +518,25 @@ Panel {
             tooltipText: root.checking ? strings.t("panel.checking") : strings.t("panel.checkUpdates")
             foreground: root.checking ? root.accentCol : (root.updateCount > 0 ? root.urgentCol : root.fg)
             hoverColor: root.accentCol
-            enabled: !root.checking
+            enabled: !root.checking && !root.cliMissing
             onClicked: {
               var svc = Store.service()
               if (svc) svc.checkUpdates("", false)
+            }
+          }
+
+          PanelActionButton {
+            iconText: "\uf013"
+            tooltipText: strings.t("panel.settings")
+            foreground: root.settingsDrawerOpen ? root.accentCol : root.fg
+            hoverColor: root.accentCol
+            enabled: !root.cliMissing
+            onClicked: {
+              root.settingsDrawerOpen = !root.settingsDrawerOpen
+              if (root.settingsDrawerOpen) {
+                root.addDrawerOpen = false
+                root.loadSettingsForm()
+              }
             }
           }
 
@@ -461,9 +557,49 @@ Panel {
           }
         }
 
+        // ---- 1-Click CLI Outdated Banner ----------------------------------
+        Rectangle {
+          Layout.fillWidth: true
+          visible: root.cliOutdated
+          implicitHeight: outdatedRow.implicitHeight + Style.space(10)
+          radius: Style.cornerRadius
+          color: Util.alpha(root.accentCol, 0.14)
+          border.width: 1
+          border.color: Util.alpha(root.accentCol, 0.45)
+
+          RowLayout {
+            id: outdatedRow
+            anchors.fill: parent
+            anchors.margins: Style.space(6)
+            spacing: Style.space(6)
+
+            Text {
+              Layout.fillWidth: true
+              text: strings.t("panel.outdatedBinaryHint").arg(root.cliVersion).arg(root.expectedVersion)
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              font.family: root.fontFam
+              font.pixelSize: Style.font.bodySmall
+              color: root.fg
+            }
+
+            Button {
+              text: root.cliBuilding ? strings.t("panel.buildingCli") : strings.t("panel.rebuildCli")
+              bordered: true
+              accent: root.accentCol
+              enabled: !root.cliBuilding
+              onClicked: {
+                var svc = Store.service()
+                if (svc) svc.buildAndInstallCli()
+              }
+            }
+          }
+        }
+
         // ---- Search + Update All Bar --------------------------------------
         RowLayout {
           Layout.fillWidth: true
+          visible: !root.cliMissing
           spacing: Style.space(6)
 
           TextField {
@@ -544,10 +680,209 @@ Panel {
           }
         }
 
-        // ---- Add / Integrate Drawer ---------------------------------------
+        // ---- Global Settings Drawer ---------------------------------------
         Rectangle {
           Layout.fillWidth: true
-          visible: root.addDrawerOpen
+          visible: root.settingsDrawerOpen && !root.cliMissing
+          implicitHeight: settingsCol.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius
+          color: Util.alpha(root.fg, 0.05)
+          border.width: 1
+          border.color: Util.alpha(root.fg, 0.14)
+
+          ColumnLayout {
+            id: settingsCol
+            anchors.fill: parent
+            anchors.margins: Style.space(8)
+            spacing: Style.space(6)
+
+            Text {
+              text: strings.t("settings.title")
+              textFormat: Text.PlainText
+              font.family: root.fontFam
+              font.pixelSize: Style.font.body
+              font.weight: Font.DemiBold
+              color: root.accentCol
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(6)
+              TextField {
+                Layout.fillWidth: true
+                placeholderText: strings.t("settings.dir")
+                text: root.setDir
+                foreground: root.fg
+                accent: root.accentCol
+                onTextChanged: root.setDir = text
+              }
+              TextField {
+                Layout.preferredWidth: Style.space(88)
+                placeholderText: strings.t("settings.interval")
+                text: root.setInterval
+                foreground: root.fg
+                accent: root.accentCol
+                onTextChanged: root.setInterval = text
+              }
+            }
+
+            GridLayout {
+              Layout.fillWidth: true
+              columns: 4
+              columnSpacing: Style.space(8)
+              rowSpacing: Style.space(4)
+
+              Text {
+                text: strings.t("settings.autoCheck")
+                textFormat: Text.PlainText
+                font.family: root.fontFam
+                font.pixelSize: Style.font.bodySmall
+                color: root.fgDim
+              }
+              ToggleSwitch {
+                checked: root.setAutoCheck
+                onToggled: root.setAutoCheck = !root.setAutoCheck
+              }
+
+              Text {
+                text: strings.t("settings.notify")
+                textFormat: Text.PlainText
+                font.family: root.fontFam
+                font.pixelSize: Style.font.bodySmall
+                color: root.fgDim
+              }
+              ToggleSwitch {
+                checked: root.setNotify
+                onToggled: root.setNotify = !root.setNotify
+              }
+
+              Text {
+                text: strings.t("settings.keepBackup")
+                textFormat: Text.PlainText
+                font.family: root.fontFam
+                font.pixelSize: Style.font.bodySmall
+                color: root.fgDim
+              }
+              ToggleSwitch {
+                checked: root.setKeepBackup
+                onToggled: root.setKeepBackup = !root.setKeepBackup
+              }
+
+              Text {
+                text: strings.t("settings.symlinks")
+                textFormat: Text.PlainText
+                font.family: root.fontFam
+                font.pixelSize: Style.font.bodySmall
+                color: root.fgDim
+              }
+              ToggleSwitch {
+                checked: root.setSymlinks
+                onToggled: root.setSymlinks = !root.setSymlinks
+              }
+
+              Text {
+                text: strings.t("settings.watchFolder")
+                textFormat: Text.PlainText
+                font.family: root.fontFam
+                font.pixelSize: Style.font.bodySmall
+                color: root.fgDim
+              }
+              ToggleSwitch {
+                checked: root.setWatchFolder
+                onToggled: root.setWatchFolder = !root.setWatchFolder
+              }
+            }
+
+            PanelSeparator { Layout.fillWidth: true }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(6)
+              Text {
+                Layout.fillWidth: true
+                text: strings.t("settings.storage")
+                  .arg(Store.formatBytes(root.appsTotalBytes))
+                  .arg(String(root.backupsCount))
+                  .arg(Store.formatBytes(root.backupsTotalBytes))
+                textFormat: Text.PlainText
+                font.family: root.fontFam
+                font.pixelSize: Style.font.caption
+                color: root.fgDim
+              }
+              Button {
+                visible: root.backupsCount > 0
+                text: strings.t("settings.clearBackups")
+                foreground: root.urgentCol
+                bordered: true
+                onClicked: {
+                  var svc = Store.service()
+                  if (svc) svc.cleanupBackups()
+                }
+              }
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(6)
+
+              Button {
+                text: strings.t("settings.exportLib")
+                bordered: true
+                onClicked: {
+                  var svc = Store.service()
+                  if (svc) svc.exportLibrary("")
+                }
+              }
+              Button {
+                text: strings.t("settings.importLib")
+                bordered: true
+                onClicked: root.startFilePick("import", "", "")
+              }
+              Button {
+                text: strings.t("settings.importLegacy")
+                onClicked: {
+                  var svc = Store.service()
+                  if (svc) svc.syncFolder(true)
+                }
+              }
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(6)
+              Item { Layout.fillWidth: true }
+              Button {
+                text: strings.t("editor.cancel")
+                onClicked: root.settingsDrawerOpen = false
+              }
+              Button {
+                text: strings.t("settings.save")
+                bordered: true
+                accent: root.accentCol
+                onClicked: {
+                  var svc = Store.service()
+                  if (svc) {
+                    svc.saveGlobalSettings({
+                      appimages_dir: root.setDir.trim(),
+                      auto_check_enabled: root.setAutoCheck,
+                      check_interval_minutes: parseInt(root.setInterval, 10) || 360,
+                      notify_updates: root.setNotify,
+                      keep_backup: root.setKeepBackup,
+                      create_symlinks: root.setSymlinks,
+                      watch_folder: root.setWatchFolder
+                    })
+                  }
+                  root.settingsDrawerOpen = false
+                }
+              }
+            }
+          }
+        }
+
+        // ---- Add / Integrate Drawer (Local File, HTTPS URL, or GitHub/GitLab/Codeberg Repo)
+        Rectangle {
+          Layout.fillWidth: true
+          visible: root.addDrawerOpen && !root.cliMissing
           implicitHeight: addCol.implicitHeight + Style.space(14)
           radius: Style.cornerRadius
           color: Util.alpha(root.fg, 0.05)
@@ -571,7 +906,7 @@ Panel {
 
             RowLayout {
               Layout.fillWidth: true
-              spacing: Style.space(6)
+              spacing: Style.space(4)
 
               TextField {
                 Layout.fillWidth: true
@@ -584,6 +919,12 @@ Panel {
               }
 
               Button {
+                text: strings.t("integrate.browse")
+                bordered: true
+                onClicked: root.startFilePick("add", "", "")
+              }
+
+              Button {
                 text: strings.t("integrate.preview")
                 bordered: true
                 enabled: root.addSourceInput.trim().length > 0 && !root.previewLoading
@@ -591,7 +932,7 @@ Panel {
               }
             }
 
-            // Preview summary card
+            // Preview summary card (supports both local AppImage and resolved GitHub/GitLab/Codeberg release)
             ColumnLayout {
               Layout.fillWidth: true
               visible: root.previewData !== null
@@ -599,11 +940,18 @@ Panel {
 
               Text {
                 Layout.fillWidth: true
-                text: root.previewData
-                  ? (root.previewData.name + "  ·  " + strings.t("integrate.format")
-                      .arg(root.previewData.format || "unknown")
-                      .arg(root.previewData.arch || "x86_64"))
-                  : ""
+                text: {
+                  if (!root.previewData) return ""
+                  if (root.previewData.is_repo) {
+                    return strings.t("integrate.repoSummary")
+                      .arg(root.previewData.version || "latest")
+                      .arg(root.previewData.asset_name || "")
+                      .arg(root.previewData.verification || "none")
+                  }
+                  return (root.previewData.name || "") + "  ·  " + strings.t("integrate.format")
+                    .arg(root.previewData.format || "unknown")
+                    .arg(root.previewData.arch || "x86_64")
+                }
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
                 font.family: root.fontFam
@@ -625,19 +973,30 @@ Panel {
 
             RowLayout {
               Layout.fillWidth: true
-              spacing: Style.space(8)
+              spacing: Style.space(6)
 
               Text {
                 text: strings.t("integrate.inPlace")
                 textFormat: Text.PlainText
                 font.family: root.fontFam
-                font.pixelSize: Style.font.bodySmall
+                font.pixelSize: Style.font.caption
                 color: root.fgDim
               }
-
               ToggleSwitch {
                 checked: root.addInPlace
                 onToggled: root.addInPlace = !root.addInPlace
+              }
+
+              Text {
+                text: strings.t("integrate.allowUnverified")
+                textFormat: Text.PlainText
+                font.family: root.fontFam
+                font.pixelSize: Style.font.caption
+                color: root.fgDim
+              }
+              ToggleSwitch {
+                checked: root.addAllowUnverified
+                onToggled: root.addAllowUnverified = !root.addAllowUnverified
               }
 
               Item { Layout.fillWidth: true }
@@ -658,10 +1017,11 @@ Panel {
                 onClicked: {
                   var svc = Store.service()
                   if (svc) {
-                    svc.integrateSource(root.addSourceInput.trim(), root.addInPlace, "")
+                    svc.integrateSource(root.addSourceInput.trim(), root.addInPlace, "", root.addAllowUnverified)
                   }
                   root.addDrawerOpen = false
                   root.addSourceInput = ""
+                  root.addAllowUnverified = false
                   root.previewData = null
                 }
               }
@@ -673,13 +1033,13 @@ Panel {
           Layout.fillWidth: true
         }
 
-        // ---- Empty / Missing CLI States -----------------------------------
+        // ---- Empty / Missing CLI States (with 1-click Build & Install CLI button!)
         ColumnLayout {
           Layout.fillWidth: true
           Layout.topMargin: Style.space(14)
           Layout.bottomMargin: Style.space(14)
           visible: root.cliMissing || root.filteredItems.length === 0
-          spacing: Style.space(4)
+          spacing: Style.space(8)
 
           Text {
             Layout.alignment: Qt.AlignHCenter
@@ -705,6 +1065,19 @@ Panel {
             font.family: root.fontFam
             font.pixelSize: Style.font.bodySmall
             color: root.fgDim
+          }
+
+          Button {
+            Layout.alignment: Qt.AlignHCenter
+            visible: root.cliMissing
+            text: root.cliBuilding ? strings.t("panel.buildingCli") : strings.t("panel.buildCli")
+            bordered: true
+            accent: root.accentCol
+            enabled: !root.cliBuilding
+            onClicked: {
+              var svc = Store.service()
+              if (svc) svc.buildAndInstallCli()
+            }
           }
         }
 
@@ -766,7 +1139,7 @@ Panel {
 
                   RowLayout {
                     Layout.fillWidth: true
-                    spacing: Style.space(8)
+                    spacing: Style.space(6)
 
                     // Clickable main info region -> Launch / Focus Hyprland window
                     Item {
@@ -803,6 +1176,7 @@ Panel {
                             fillMode: Image.PreserveAspectFit
                             asynchronous: true
                             smooth: true
+                            cache: false
                             sourceSize.width: 64
                             sourceSize.height: 64
                           }
@@ -817,7 +1191,6 @@ Panel {
                             color: root.fgDim
                           }
 
-                          // Running status indicator dot
                           Rectangle {
                             visible: !!modelData.running
                             width: Style.space(8)
@@ -827,7 +1200,7 @@ Panel {
                             anchors.bottom: parent.bottom
                             color: root.okCol
                             border.width: 1
-                            border.color: Color.popups.background
+                            border.color: Commons.Color.popups.background
                           }
                         }
 
@@ -840,7 +1213,7 @@ Panel {
                             spacing: Style.space(6)
 
                             Text {
-                              Layout.maximumWidth: Style.space(190)
+                              Layout.maximumWidth: Style.space(175)
                               text: modelData.name || modelData.id
                               textFormat: Text.PlainText
                               elide: Text.ElideRight
@@ -870,26 +1243,23 @@ Panel {
                             }
                           }
 
-                          RowLayout {
+                          Text {
                             Layout.fillWidth: true
-                            spacing: Style.space(6)
-
-                            Text {
-                              text: {
-                                var parts = []
-                                if (modelData.running) parts.push(strings.t("row.running"))
-                                if (modelData.format) parts.push(modelData.format.replace("type2-", ""))
-                                var sz = Store.formatBytes(modelData.size_bytes)
-                                if (sz) parts.push(sz)
-                                if (modelData.file_exists === false) parts.push(strings.t("row.missingFile"))
-                                return parts.join(" · ")
-                              }
-                              textFormat: Text.PlainText
-                              elide: Text.ElideRight
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
-                              color: modelData.running ? root.okCol : root.fgDim
+                            text: {
+                              var parts = []
+                              if (modelData.running) parts.push(strings.t("row.running"))
+                              if (modelData.format) parts.push(modelData.format.replace("type2-", ""))
+                              var sz = Store.formatBytes(modelData.size_bytes)
+                              if (sz && sz !== "0 B") parts.push(sz)
+                              if (modelData.launch_profile && modelData.launch_profile.autostart) parts.push("autostart")
+                              if (modelData.file_exists === false) parts.push(strings.t("row.missingFile"))
+                              return parts.join(" · ")
                             }
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            font.family: root.fontFam
+                            font.pixelSize: Style.font.caption
+                            color: modelData.running ? root.okCol : root.fgDim
                           }
                         }
                       }
@@ -898,6 +1268,17 @@ Panel {
                     // Inline action buttons
                     RowLayout {
                       spacing: Style.space(2)
+
+                      PanelActionButton {
+                        iconText: modelData.favorite ? "\uf005" : "\uf006"
+                        tooltipText: strings.t("row.favorite")
+                        foreground: modelData.favorite ? root.accentCol : root.fgDim
+                        hoverColor: root.accentCol
+                        onClicked: {
+                          var svc = Store.service()
+                          if (svc) svc.toggleFavorite(modelData.id, modelData.name, !modelData.favorite)
+                        }
+                      }
 
                       PanelActionButton {
                         visible: !!modelData.running
@@ -933,6 +1314,17 @@ Panel {
                         onClicked: {
                           var svc = Store.service()
                           if (svc) svc.rollbackApp(modelData.id, modelData.name)
+                        }
+                      }
+
+                      PanelActionButton {
+                        iconText: "\uf07c"
+                        tooltipText: strings.t("row.openFolder")
+                        foreground: root.fgDim
+                        hoverColor: root.accentCol
+                        onClicked: {
+                          var svc = Store.service()
+                          if (svc) svc.openFolder(modelData.file_path)
                         }
                       }
 
@@ -1019,7 +1411,7 @@ Panel {
                     }
                   }
 
-                  // Inline per-app settings drawer (Update Source + Launch Profile)
+                  // Inline per-app settings drawer (Update Source + Launch Profile + Custom Icon + Wrapper + Autostart)
                   ColumnLayout {
                     Layout.fillWidth: true
                     visible: rowCard.isExpanded
@@ -1143,6 +1535,24 @@ Panel {
                       onTextChanged: root.editArgs = text
                     }
 
+                    TextField {
+                      Layout.fillWidth: true
+                      placeholderText: strings.t("editor.env")
+                      text: root.editEnvText
+                      foreground: root.fg
+                      accent: root.accentCol
+                      onTextChanged: root.editEnvText = text
+                    }
+
+                    TextField {
+                      Layout.fillWidth: true
+                      placeholderText: strings.t("editor.wrapper")
+                      text: root.editWrapper
+                      foreground: root.fg
+                      accent: root.accentCol
+                      onTextChanged: root.editWrapper = text
+                    }
+
                     RowLayout {
                       Layout.fillWidth: true
                       spacing: Style.space(6)
@@ -1217,6 +1627,18 @@ Panel {
                         checked: root.editExtractAndRun
                         onToggled: root.editExtractAndRun = !root.editExtractAndRun
                       }
+
+                      Text {
+                        text: strings.t("editor.autostart")
+                        textFormat: Text.PlainText
+                        font.family: root.fontFam
+                        font.pixelSize: Style.font.bodySmall
+                        color: root.fgDim
+                      }
+                      ToggleSwitch {
+                        checked: root.editAutostart
+                        onToggled: root.editAutostart = !root.editAutostart
+                      }
                     }
 
                     RowLayout {
@@ -1224,12 +1646,18 @@ Panel {
                       spacing: Style.space(6)
 
                       Button {
-                        visible: !!modelData.update_source
+                        text: strings.t("editor.chooseIcon")
+                        bordered: true
+                        onClicked: root.startFilePick("icon", rowCard.modelData.id, rowCard.modelData.name)
+                      }
+
+                      Button {
+                        visible: !!rowCard.modelData.update_source
                         text: strings.t("editor.clearSource")
                         foreground: root.urgentCol
                         onClicked: {
                           var svc = Store.service()
-                          if (svc) svc.saveSource(modelData.id, modelData.name, { clear: true })
+                          if (svc) svc.saveSource(rowCard.modelData.id, rowCard.modelData.name, { clear: true })
                           root.expandedAppId = ""
                         }
                       }
@@ -1245,7 +1673,7 @@ Panel {
                         text: strings.t("editor.save")
                         bordered: true
                         accent: root.accentCol
-                        onClicked: root.saveEditor(modelData)
+                        onClicked: root.saveEditor(rowCard.modelData)
                       }
                     }
                   }
@@ -1259,6 +1687,7 @@ Panel {
   }
 
   Component.onCompleted: {
+    if (manifest && manifest.version) Store.setExpectedVersion(String(manifest.version))
     syncFromStore()
     unsubscribe = Store.subscribe(syncFromStore)
   }
