@@ -12,11 +12,12 @@ var data = {
   appsTotalBytes: 0,
   backupsCount: 0,
   backupsTotalBytes: 0,
+  lastCheckedAt: "",
   fuse2Available: true,
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.2.0",
+  expectedVersion: "0.3.0",
   cliBuilding: false,
   checking: false,
   syncing: false,
@@ -115,6 +116,7 @@ function setStatusMeta(meta) {
   if (typeof meta.apps_total_bytes === "number") data.appsTotalBytes = meta.apps_total_bytes
   if (typeof meta.backups_count === "number") data.backupsCount = meta.backups_count
   if (typeof meta.backups_total_bytes === "number") data.backupsTotalBytes = meta.backups_total_bytes
+  if (typeof meta.last_checked_at === "string") data.lastCheckedAt = meta.last_checked_at
   data.cliMissing = false
   notify()
 }
@@ -233,4 +235,30 @@ function dirnameOf(path) {
   var s = String(path || "")
   var idx = s.lastIndexOf("/")
   return idx > 0 ? s.slice(0, idx) : s
+}
+
+function formatRelativeTime(isoStr) {
+  if (!isoStr) return ""
+  var ts = Date.parse(String(isoStr))
+  if (!isFinite(ts)) return ""
+  var diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000))
+  if (diffSec < 60) return "<1m"
+  var mins = Math.floor(diffSec / 60)
+  if (mins < 60) return mins + "m"
+  var hrs = Math.floor(mins / 60)
+  if (hrs < 48) return hrs + "h"
+  return Math.floor(hrs / 24) + "d"
+}
+
+function releasePageUrl(src) {
+  if (!src || typeof src !== "object") return ""
+  var kind = String(src.kind || "").toLowerCase()
+  var repo = String(src.repo || "").trim()
+  var url = String(src.url || "").trim().replace(/\/+$/, "")
+  if (kind === "github" && repo) return "https://github.com/" + repo + "/releases"
+  if (kind === "gitlab" && repo) return (url || "https://gitlab.com") + "/" + repo + "/-/releases"
+  if (kind === "codeberg" && repo) return "https://codeberg.org/" + repo + "/releases"
+  if (kind === "forgejo" && repo && url) return url + "/" + repo + "/releases"
+  if ((kind === "zsync" || kind === "static") && url) return url
+  return ""
 }

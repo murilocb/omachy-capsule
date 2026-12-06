@@ -1,5 +1,6 @@
 #pragma once
 
+#include "desktop.hpp"
 #include "json.hpp"
 #include "paths.hpp"
 
@@ -106,6 +107,7 @@ struct AppView {
   bool update_available = false;
   bool can_rollback = false;
   bool file_exists = false;
+  std::vector<DesktopAction> actions;
 
   Json to_json() const;
 };
@@ -164,6 +166,7 @@ public:
 
   std::expected<AppView, std::string> build_app_view(AppRecord app,
                                                      std::vector<uint32_t> running_pids) const;
+  std::optional<std::string> latest_checked_at() const;
 
 private:
   std::expected<void, std::string> exec_sql(const char* sql) const;

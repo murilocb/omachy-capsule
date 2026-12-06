@@ -2,6 +2,7 @@
 #include "db.hpp"
 #include "desktop.hpp"
 #include "elf.hpp"
+#include "extract.hpp"
 #include "icon.hpp"
 #include "install.hpp"
 #include "json.hpp"
@@ -579,6 +580,133 @@ TEST_CASE(v02_favorites_autostart_icon_cleanup_and_export_import) {
   EXPECT(fs::is_regular_file(*as_file));
 }
 
+TEST_CASE(v03_icon_scoring_desktop_actions_and_source_autodetect) {
+  // Higher resolution PNG scores strictly higher than 32x32, and SVG beats raster
+  auto p32 = sanitize_icon(make_minimal_png(32, 32, false));
+  auto p256 = sanitize_icon(make_minimal_png(256, 256, false));
+  EXPECT(p32.has_value() && p256.has_value());
+  auto dim32 = png_dimensions(p32->bytes);
+  auto dim256 = png_dimensions(p256->bytes);
+  EXPECT(dim32.first == 32 && dim32.second == 32);
+  EXPECT(dim256.first == 256 && dim256.second == 256);
+  EXPECT(icon_quality_score(*p256) > icon_quality_score(*p32));
+
+  std::string svg_raw = R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64"/></svg>)SVG";
+  auto s_svg = sanitize_icon(std::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(svg_raw.data()), svg_raw.size()));
+  EXPECT(s_svg.has_value());
+  EXPECT(icon_quality_score(*s_svg) > icon_quality_score(*p256));
+
+  // Desktop Actions extraction
+  std::string desktop_src =
+      "[Desktop Entry]\n"
+      "Name=HeyListen Builder\n"
+      "Exec=heylisten %U\n"
+      "Homepage=https://github.com/heylisten/builder\n"
+      "Actions=Play;Debug;\n"
+      "\n"
+      "[Desktop Action Play]\n"
+      "Name=Play Preview\n"
+      "Exec=heylisten --play --fullscreen\n"
+      "\n"
+      "[Desktop Action Debug]\n"
+      "Name=Debug Console\n"
+      "Exec=heylisten --debug\n";
+  auto df = DesktopFile::parse(desktop_src);
+  EXPECT(df.has_value());
+  auto actions = df->list_actions();
+  EXPECT(actions.size() == 2);
+  EXPECT(actions[0].id == "Play" && actions[0].name == "Play Preview");
+  EXPECT(actions[0].extra_args == "--play --fullscreen");
+  EXPECT(actions[1].id == "Debug" && actions[1].name == "Debug Console");
+
+  // Auto-detect source from Homepage
+  auto src_hp = detect_suggested_source(*df, "heylisten.desktop", std::nullopt);
+  EXPECT(src_hp.has_value() && src_hp->kind == "github" &&
+         src_hp->repo == "heylisten/builder" && src_hp->origin == "desktop_homepage");
+
+  // Auto-detect source from reverse-DNS desktop filename / StartupWMClass
+  auto df_rdns = DesktopFile::parse("[Desktop Entry]\nName=Goverlay\nStartupWMClass=io.github.benjamimgois.goverlay\n");
+  EXPECT(df_rdns.has_value());
+  auto src_rdns = detect_suggested_source(*df_rdns, "io.github.benjamimgois.goverlay.desktop", std::nullopt);
+  EXPECT(src_rdns.has_value() && src_rdns->kind == "github" &&
+         src_rdns->repo == "benjamimgois/goverlay" && src_rdns->origin == "reverse_dns");
+
+  // Auto-detect from X-AppImage-UpdateInformation
+  auto df_upd = DesktopFile::parse(
+      "[Desktop Entry]\nName=App\nX-AppImage-UpdateInformation=gh-releases-zsync|acme|demo|latest|*x86_64.AppImage.zsync\n");
+  EXPECT(df_upd.has_value());
+  auto src_upd = detect_suggested_source(*df_upd, "app.desktop", std::nullopt);
+  EXPECT(src_upd.has_value() && src_upd->kind == "github" &&
+         src_upd->repo == "acme/demo" && src_upd->origin == "desktop_upd_info");
+}
+
+TEST_CASE(v03_doctor_repair_and_data_cleanup) {
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  EXPECT(paths.ensure_dirs().has_value());
+  fs::create_directories(paths.default_appimages_dir);
+
+  fs::path app_file = paths.default_appimages_dir / "demoapp.AppImage";
+  write_synthetic_elf64(app_file, {0x41, 0x49, 0x02}, "DWARFS\x02\x05v1", std::nullopt);
+
+  bool json_mode = false;
+  EXPECT(run_cli({"sync"}, paths, json_mode).has_value());
+  EXPECT(run_cli({"config", "demoapp", "--autostart", "true"}, paths, json_mode).has_value());
+
+  auto db = Database::open(paths.db_path());
+  EXPECT(db.has_value());
+  auto rec = db->get_app("demoapp")->value();
+
+  // Break desktop file, autostart, symlink, and add orphan icon + orphan backup
+  {
+    std::ofstream bad_df(rec.desktop_path);
+    bad_df << "[Desktop Entry]\nName=Corrupted\nExec=/wrong/path\n";
+  }
+  auto as_file = paths.autostart_file_for("demoapp");
+  EXPECT(as_file.has_value());
+  fs::remove(*as_file);
+  if (rec.symlink_path) {
+    fs::remove(*rec.symlink_path);
+    fs::create_symlink("/nonexistent/stale.AppImage", *rec.symlink_path);
+  }
+  fs::path orphan_icon = paths.icons_dir() / "ghost-orphan.png";
+  fs::path orphan_bak = paths.backups_dir() / "ghost-orphan.AppImage.bak";
+  { std::ofstream f(orphan_icon); f << "x"; }
+  { std::ofstream f(orphan_bak); f << "x"; }
+
+  // Dry-run doctor reports issues without fixing
+  auto dry = run_doctor(paths, *db, /*fix=*/false, /*refresh_icons=*/false);
+  EXPECT(dry.has_value() && dry->issues.size() >= 5 && dry->fixed_count == 0);
+
+  // Repair mode fixes all of them!
+  auto fixed = run_doctor(paths, *db, /*fix=*/true, /*refresh_icons=*/false);
+  EXPECT(fixed.has_value() && fixed->fixed_count >= 5);
+  EXPECT(!fs::exists(orphan_icon));
+  EXPECT(!fs::exists(orphan_bak));
+  EXPECT(fs::is_regular_file(*as_file));
+
+  // Second pass is completely clean
+  auto clean = run_doctor(paths, *db, /*fix=*/false, /*refresh_icons=*/false);
+  EXPECT(clean.has_value() && clean->issues.empty());
+
+  // App data discovery + --clean-data on remove
+  fs::path sb_dir = paths.state_dir / "sandboxes" / "demoapp";
+  fs::path cfg_dir = paths.config_dir.parent_path() / "demoapp";
+  fs::create_directories(sb_dir);
+  fs::create_directories(cfg_dir);
+  { std::ofstream f(sb_dir / "state.txt"); f << "sandbox"; }
+  { std::ofstream f(cfg_dir / "prefs.json"); f << "{}"; }
+
+  auto found_dirs = discover_app_data_dirs(paths, rec);
+  EXPECT(found_dirs.size() == 2);
+
+  EXPECT(run_cli({"remove", "demoapp", "--trash", "--clean-data"}, paths, json_mode).has_value());
+  EXPECT(!fs::exists(sb_dir));
+  EXPECT(!fs::exists(cfg_dir));
+  EXPECT(fs::is_directory(paths.trash_dir / "files/demoapp"));
+}
+
 } // namespace
 
 int main() {
@@ -596,6 +724,8 @@ int main() {
   Reg_launch_word_splitting_and_procs t11;
   Reg_repo_input_parser t12;
   Reg_v02_favorites_autostart_icon_cleanup_and_export_import t13;
+  Reg_v03_icon_scoring_desktop_actions_and_source_autodetect t14;
+  Reg_v03_doctor_repair_and_data_cleanup t15;
 
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;

@@ -20,6 +20,7 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
                                             const Database& db,
                                             std::string_view target,
                                             bool new_instance,
-                                            const std::vector<std::string>& extra_args);
+                                            const std::vector<std::string>& extra_args,
+                                            std::optional<std::string_view> action_id = std::nullopt);
 
 } // namespace capsule

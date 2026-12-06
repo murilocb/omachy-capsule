@@ -144,9 +144,25 @@ Item {
     launchRefreshTimer.restart()
   }
 
+  function launchAction(appId, actionId) {
+    if (!appId || !actionId) return
+    Quickshell.execDetached([capsuleBin, "launch", appId, "--action", actionId])
+    launchRefreshTimer.restart()
+  }
+
   function openFolder(filePath) {
     var dir = Store.dirnameOf(filePath)
     if (dir) Quickshell.execDetached(["xdg-open", dir])
+  }
+
+  function openUrl(url) {
+    if (url && String(url).length > 0) Quickshell.execDetached(["xdg-open", String(url)])
+  }
+
+  function copyToClipboard(text, label) {
+    if (!text) return
+    Quickshell.execDetached(["wl-copy", "--", String(text)])
+    Store.setNotice("Copied " + (label || "to clipboard"))
   }
 
   function quitApp(appId, appName) {
@@ -157,10 +173,23 @@ Item {
     runAction("rollback", appName || appId, [capsuleBin, "--json", "rollback", appId])
   }
 
-  function removeApp(appId, appName, moveToTrash) {
+  function removeApp(appId, appName, moveToTrash, cleanData) {
     var args = [capsuleBin, "--json", "remove", appId]
     if (moveToTrash) args.push("--trash")
+    if (cleanData) args.push("--clean-data")
     runAction("remove", appName || appId, args)
+  }
+
+  function extractApp(appId, appName) {
+    if (!appId) return
+    runAction("extract", appName || appId, [capsuleBin, "--json", "extract", appId])
+  }
+
+  function runDoctor(fix, refreshIcons) {
+    var args = [capsuleBin, "--json", "doctor"]
+    if (fix) args.push("--fix")
+    if (refreshIcons) args.push("--refresh-icons")
+    runAction("doctor", "library", args)
   }
 
   function toggleFavorite(appId, appName, fav) {
@@ -450,8 +479,20 @@ Item {
       var env = Store.parseEnvelope(root.actionStdout)
       if (code === 0 && env.ok) {
         if (root.actionKind === "rollback") Store.setNotice("Rolled back " + root.actionLabel)
-        else if (root.actionKind === "remove") Store.setNotice("Removed " + root.actionLabel)
-        else if (root.actionKind === "integrate") Store.setNotice("Integrated " + (env.data && env.data.name ? env.data.name : root.actionLabel))
+        else if (root.actionKind === "remove") {
+          var cleaned = env.data && env.data.cleaned_data
+          Store.setNotice("Removed " + root.actionLabel + (cleaned ? " (+ app data)" : ""))
+        } else if (root.actionKind === "extract") {
+          var outDir = env.data && env.data.output_dir ? String(env.data.output_dir) : ""
+          if (outDir) Quickshell.execDetached(["xdg-open", outDir])
+          Store.setNotice("Extracted " + root.actionLabel + (outDir ? (" -> " + outDir) : ""))
+        } else if (root.actionKind === "doctor") {
+          var issCount = env.data ? (env.data.issues_count || 0) : 0
+          var fixCount = env.data ? (env.data.fixed_count || 0) : 0
+          var remCount = env.data ? (env.data.unfixable_count || 0) : 0
+          if (issCount === 0) Store.setNotice("Doctor: library is healthy")
+          else Store.setNotice("Doctor: fixed " + fixCount + "/" + issCount + (remCount > 0 ? (" (" + remCount + " remaining)") : ""))
+        } else if (root.actionKind === "integrate") Store.setNotice("Integrated " + (env.data && env.data.name ? env.data.name : root.actionLabel))
         else if (root.actionKind === "save-source" || root.actionKind === "save-config") Store.setNotice("Saved " + root.actionLabel)
         else if (root.actionKind === "save-settings") {
           if (env.data) Store.setSettings(env.data)

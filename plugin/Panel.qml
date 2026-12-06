@@ -36,12 +36,13 @@ Panel {
   property real appsTotalBytes: 0
   property int backupsCount: 0
   property real backupsTotalBytes: 0
+  property string lastCheckedAt: ""
   property bool checking: false
   property bool syncing: false
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.2.0"
+  property string expectedVersion: "0.3.0"
   property string noticeText: ""
   property string errorText: ""
 
@@ -50,9 +51,12 @@ Panel {
   // UI view state (never named state/visible/enabled/width/opacity)
   property bool pinned: false
   property string filterQuery: ""
+  property string activeFilter: "all" // "all" | "favorites" | "running" | "updates" | "no_source"
   property int selectedIndex: 0
   property string expandedAppId: ""
+  property string menuAppId: ""
   property string confirmRemoveId: ""
+  property string confirmCleanId: ""
   property bool addDrawerOpen: false
   property bool settingsDrawerOpen: false
   property string addSourceInput: ""
@@ -111,16 +115,65 @@ Panel {
     directory: Qt.resolvedUrl("i18n")
   }
 
+  readonly property int favoritesCount: {
+    var n = 0
+    for (var i = 0; i < items.length; i++) if (items[i].favorite) n += 1
+    return n
+  }
+
+  readonly property int noSourceCount: {
+    var n = 0
+    for (var i = 0; i < items.length; i++) if (!items[i].update_source) n += 1
+    return n
+  }
+
   readonly property var filteredItems: {
     var q = filterQuery.trim().toLowerCase()
-    if (!q) return items
+    var f = activeFilter
     var out = []
     for (var i = 0; i < items.length; i++) {
       var it = items[i]
-      var hay = ((it.name || "") + " " + (it.id || "") + " " + (it.categories || "")).toLowerCase()
-      if (hay.indexOf(q) !== -1) out.push(it)
+      if (f === "favorites" && !it.favorite) continue
+      if (f === "running" && !it.running) continue
+      if (f === "updates" && !it.update_available) continue
+      if (f === "no_source" && it.update_source) continue
+      if (q) {
+        var hay = ((it.name || "") + " " + (it.id || "") + " " + (it.categories || "")).toLowerCase()
+        if (hay.indexOf(q) === -1) continue
+      }
+      out.push(it)
     }
     return out
+  }
+
+  function ensureSelectedVisible() {
+    var item = listRepeater.itemAt(selectedIndex)
+    if (!item || !listFlick) return
+    var top = item.y
+    var bot = item.y + item.height
+    if (top < listFlick.contentY) {
+      listFlick.contentY = Math.max(0, top - Style.space(6))
+    } else if (bot > listFlick.contentY + listFlick.height) {
+      listFlick.contentY = Math.min(
+        Math.max(0, listFlick.contentHeight - listFlick.height),
+        bot - listFlick.height + Style.space(6)
+      )
+    }
+  }
+
+  function toggleMenuFor(item, idx) {
+    if (typeof idx === "number" && idx >= 0) selectedIndex = idx
+    if (menuAppId === item.id) {
+      menuAppId = ""
+      confirmRemoveId = ""
+      confirmCleanId = ""
+      return
+    }
+    expandedAppId = ""
+    confirmRemoveId = ""
+    confirmCleanId = ""
+    menuAppId = item.id
+    Qt.callLater(ensureSelectedVisible)
   }
 
   function syncFromStore() {
@@ -131,12 +184,13 @@ Panel {
     appsTotalBytes = Store.data.appsTotalBytes || 0
     backupsCount = Store.data.backupsCount || 0
     backupsTotalBytes = Store.data.backupsTotalBytes || 0
+    lastCheckedAt = Store.data.lastCheckedAt || ""
     checking = !!Store.data.checking
     syncing = !!Store.data.syncing
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.2.0"
+    expectedVersion = Store.data.expectedVersion || "0.3.0"
     noticeText = Store.data.notice || ""
     errorText = Store.data.error || ""
     if (noticeText !== "") noticeClearTimer.restart()
@@ -205,11 +259,15 @@ Panel {
     previewProc.running = true
   }
 
-  function openEditorFor(item) {
+  function openEditorFor(item, idx) {
+    if (typeof idx === "number" && idx >= 0) selectedIndex = idx
     if (expandedAppId === item.id) {
       expandedAppId = ""
       return
     }
+    menuAppId = ""
+    confirmRemoveId = ""
+    confirmCleanId = ""
     expandedAppId = item.id
     var src = item.update_source || null
     editKind = src && src.kind ? src.kind : "github"
@@ -231,6 +289,7 @@ Panel {
     editSandbox = !!prof.sandbox
     editExtractAndRun = !!prof.extract_and_run
     editAutostart = !!prof.autostart
+    Qt.callLater(ensureSelectedVisible)
   }
 
   function saveEditor(item) {
@@ -271,10 +330,14 @@ Panel {
       syncFromStore()
       requestRefresh()
       confirmRemoveId = ""
+      confirmCleanId = ""
+      menuAppId = ""
       Qt.callLater(function() { searchField.forceActiveFocus() })
     } else {
       expandedAppId = ""
+      menuAppId = ""
       confirmRemoveId = ""
+      confirmCleanId = ""
     }
   }
 
@@ -357,7 +420,10 @@ Panel {
     id: confirmResetTimer
     interval: 4000
     repeat: false
-    onTriggered: root.confirmRemoveId = ""
+    onTriggered: {
+      root.confirmRemoveId = ""
+      root.confirmCleanId = ""
+    }
   }
 
   PanelWindow {
@@ -439,12 +505,18 @@ Panel {
       }
 
       Keys.onEscapePressed: {
-        if (root.expandedAppId !== "") {
+        if (root.menuAppId !== "") {
+          root.menuAppId = ""
+          root.confirmRemoveId = ""
+          root.confirmCleanId = ""
+        } else if (root.expandedAppId !== "") {
           root.expandedAppId = ""
         } else if (root.addDrawerOpen) {
           root.addDrawerOpen = false
         } else if (root.settingsDrawerOpen) {
           root.settingsDrawerOpen = false
+        } else if (root.activeFilter !== "all") {
+          root.activeFilter = "all"
         } else {
           root.close()
         }
@@ -490,7 +562,7 @@ Panel {
           Item { Layout.fillWidth: true }
 
           PanelActionButton {
-            iconText: "\uf067"
+            iconText: "󰐕"
             tooltipText: strings.t("panel.integrate")
             foreground: root.addDrawerOpen ? root.accentCol : root.fg
             hoverColor: root.accentCol
@@ -502,7 +574,7 @@ Panel {
           }
 
           PanelActionButton {
-            iconText: "\uf021"
+            iconText: "󰑐"
             tooltipText: strings.t("panel.sync")
             foreground: root.syncing ? root.accentCol : root.fg
             hoverColor: root.accentCol
@@ -514,7 +586,7 @@ Panel {
           }
 
           PanelActionButton {
-            iconText: "\uf019"
+            iconText: "󰇚"
             tooltipText: root.checking ? strings.t("panel.checking") : strings.t("panel.checkUpdates")
             foreground: root.checking ? root.accentCol : (root.updateCount > 0 ? root.urgentCol : root.fg)
             hoverColor: root.accentCol
@@ -526,7 +598,7 @@ Panel {
           }
 
           PanelActionButton {
-            iconText: "\uf013"
+            iconText: "󰒓"
             tooltipText: strings.t("panel.settings")
             foreground: root.settingsDrawerOpen ? root.accentCol : root.fg
             hoverColor: root.accentCol
@@ -541,7 +613,7 @@ Panel {
           }
 
           PanelActionButton {
-            iconText: root.pinned ? "\uf08d" : "\uf435"
+            iconText: root.pinned ? "󰐃" : "󰐄"
             tooltipText: root.pinned ? strings.t("panel.unpin") : strings.t("panel.pin")
             foreground: root.pinned ? root.accentCol : root.fg
             hoverColor: root.accentCol
@@ -549,7 +621,7 @@ Panel {
           }
 
           PanelActionButton {
-            iconText: "\uf00d"
+            iconText: "󰅖"
             tooltipText: "Close"
             foreground: root.fg
             hoverColor: root.urgentCol
@@ -616,15 +688,17 @@ Panel {
             Keys.onDownPressed: {
               if (root.filteredItems.length > 0) {
                 root.selectedIndex = Math.min(root.filteredItems.length - 1, root.selectedIndex + 1)
+                root.ensureSelectedVisible()
               }
             }
             Keys.onUpPressed: {
               root.selectedIndex = Math.max(0, root.selectedIndex - 1)
+              root.ensureSelectedVisible()
             }
-            Keys.onReturnPressed: {
+            Keys.onReturnPressed: function(ev) {
               if (root.filteredItems.length > 0 && root.selectedIndex < root.filteredItems.length) {
                 var svc = Store.service()
-                if (svc) svc.launchApp(root.filteredItems[root.selectedIndex].id, false)
+                if (svc) svc.launchApp(root.filteredItems[root.selectedIndex].id, (ev.modifiers & Qt.ShiftModifier) !== 0)
               }
             }
           }
@@ -638,6 +712,95 @@ Panel {
             onClicked: {
               var svc = Store.service()
               if (svc) svc.updateAll()
+            }
+          }
+        }
+
+        // ---- Quick Filter Chips -------------------------------------------
+        Flow {
+          Layout.fillWidth: true
+          visible: !root.cliMissing && root.items.length > 0
+          spacing: Style.space(5)
+
+          Button {
+            text: strings.t("filter.all") + " (" + String(root.items.length) + ")"
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(8)
+            verticalPadding: Style.space(3)
+            bordered: true
+            selected: root.activeFilter === "all"
+            foreground: root.activeFilter === "all" ? root.accentCol : root.fgDim
+            accent: root.accentCol
+            onClicked: { root.activeFilter = "all"; root.selectedIndex = 0 }
+          }
+
+          Button {
+            visible: root.favoritesCount > 0 || root.activeFilter === "favorites"
+            iconText: "󰓎"
+            iconSize: Style.font.caption
+            text: strings.t("filter.favorites") + " (" + String(root.favoritesCount) + ")"
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(8)
+            verticalPadding: Style.space(3)
+            bordered: true
+            selected: root.activeFilter === "favorites"
+            foreground: root.activeFilter === "favorites" ? root.accentCol : root.fgDim
+            accent: root.accentCol
+            onClicked: {
+              root.activeFilter = root.activeFilter === "favorites" ? "all" : "favorites"
+              root.selectedIndex = 0
+            }
+          }
+
+          Button {
+            visible: root.runningCount > 0 || root.activeFilter === "running"
+            iconText: "󰐊"
+            iconSize: Style.font.caption
+            text: strings.t("filter.running") + " (" + String(root.runningCount) + ")"
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(8)
+            verticalPadding: Style.space(3)
+            bordered: true
+            selected: root.activeFilter === "running"
+            foreground: root.activeFilter === "running" ? root.okCol : root.fgDim
+            accent: root.okCol
+            onClicked: {
+              root.activeFilter = root.activeFilter === "running" ? "all" : "running"
+              root.selectedIndex = 0
+            }
+          }
+
+          Button {
+            visible: root.updateCount > 0 || root.activeFilter === "updates"
+            iconText: "󰇚"
+            iconSize: Style.font.caption
+            text: strings.t("filter.updates") + " (" + String(root.updateCount) + ")"
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(8)
+            verticalPadding: Style.space(3)
+            bordered: true
+            selected: root.activeFilter === "updates"
+            foreground: root.activeFilter === "updates" ? root.urgentCol : root.urgentCol
+            accent: root.urgentCol
+            onClicked: {
+              root.activeFilter = root.activeFilter === "updates" ? "all" : "updates"
+              root.selectedIndex = 0
+            }
+          }
+
+          Button {
+            visible: root.noSourceCount > 0 || root.activeFilter === "no_source"
+            text: strings.t("filter.noSource") + " (" + String(root.noSourceCount) + ")"
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(8)
+            verticalPadding: Style.space(3)
+            bordered: true
+            selected: root.activeFilter === "no_source"
+            foreground: root.activeFilter === "no_source" ? root.accentCol : root.fgDim
+            accent: root.accentCol
+            onClicked: {
+              root.activeFilter = root.activeFilter === "no_source" ? "all" : "no_source"
+              root.selectedIndex = 0
             }
           }
         }
@@ -673,7 +836,7 @@ Panel {
             }
 
             PanelActionButton {
-              iconText: "\uf00d"
+              iconText: "󰅖"
               foreground: root.fgDim
               onClicked: Store.clearMessages()
             }
@@ -821,12 +984,25 @@ Panel {
               }
             }
 
-            RowLayout {
+            Flow {
               Layout.fillWidth: true
               spacing: Style.space(6)
 
               Button {
+                iconText: "󰁨"
+                iconSize: Style.font.bodySmall
+                text: strings.t("settings.doctor")
+                fontSize: Style.font.bodySmall
+                bordered: true
+                accent: root.accentCol
+                onClicked: {
+                  var svc = Store.service()
+                  if (svc) svc.runDoctor(true, true)
+                }
+              }
+              Button {
                 text: strings.t("settings.exportLib")
+                fontSize: Style.font.bodySmall
                 bordered: true
                 onClicked: {
                   var svc = Store.service()
@@ -835,11 +1011,13 @@ Panel {
               }
               Button {
                 text: strings.t("settings.importLib")
+                fontSize: Style.font.bodySmall
                 bordered: true
                 onClicked: root.startFilePick("import", "", "")
               }
               Button {
                 text: strings.t("settings.importLegacy")
+                fontSize: Style.font.bodySmall
                 onClicked: {
                   var svc = Store.service()
                   if (svc) svc.syncFolder(true)
@@ -957,6 +1135,21 @@ Panel {
                 font.family: root.fontFam
                 font.pixelSize: Style.font.bodySmall
                 color: root.accentCol
+              }
+
+              Text {
+                Layout.fillWidth: true
+                visible: root.previewData && !!root.previewData.suggested_source
+                text: root.previewData && root.previewData.suggested_source
+                  ? strings.t("integrate.suggestedSource")
+                      .arg(root.previewData.suggested_source.kind || "")
+                      .arg(root.previewData.suggested_source.repo || root.previewData.suggested_source.url || "")
+                  : ""
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                font.family: root.fontFam
+                font.pixelSize: Style.font.caption
+                color: root.okCol
               }
 
               Text {
@@ -1081,279 +1274,482 @@ Panel {
           }
         }
 
-        // ---- AppImage List ------------------------------------------------
-        Flickable {
-          id: listFlick
+        // ---- AppImage List (with EdgeMist fades + slim scrollbar) ---------
+        Item {
+          id: listContainer
           Layout.fillWidth: true
           Layout.preferredHeight: Math.min(listColumn.implicitHeight, Style.space(420))
-          Layout.maximumHeight: Style.space(460)
+          Layout.maximumHeight: Style.space(450)
           visible: !root.cliMissing && root.filteredItems.length > 0
-          contentWidth: width
-          contentHeight: listColumn.implicitHeight
-          clip: true
-          boundsBehavior: Flickable.StopAtBounds
 
-          Column {
-            id: listColumn
-            width: listFlick.width
-            spacing: Style.space(5)
+          readonly property bool hasOverflow: listFlick.contentHeight > listFlick.height + 2
 
-            Repeater {
-              model: root.filteredItems
+          Flickable {
+            id: listFlick
+            anchors.fill: parent
+            contentWidth: width
+            contentHeight: listColumn.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
 
-              delegate: Rectangle {
-                id: rowCard
-                required property var modelData
-                required property int index
+            Column {
+              id: listColumn
+              width: listFlick.width - (listContainer.hasOverflow ? Style.space(8) : 0)
+              spacing: Style.space(5)
 
-                readonly property var job: root.activeJobs[modelData.id] || null
-                readonly property bool isExpanded: root.expandedAppId === modelData.id
-                readonly property bool isSelected: root.selectedIndex === index
-                readonly property bool confirmingRemove: root.confirmRemoveId === modelData.id
+              Repeater {
+                id: listRepeater
+                model: root.filteredItems
 
-                width: listColumn.width
-                implicitHeight: rowCol.implicitHeight + Style.space(12)
-                radius: Style.cornerRadius
-                color: isSelected
-                  ? Util.alpha(root.accentCol, 0.12)
-                  : (rowMouse.containsMouse ? Util.alpha(root.fg, 0.07) : Util.alpha(root.fg, 0.03))
-                border.width: 1
-                border.color: isSelected
-                  ? Util.alpha(root.accentCol, 0.45)
-                  : Util.alpha(root.fg, 0.1)
+                delegate: Rectangle {
+                  id: rowCard
+                  required property var modelData
+                  required property int index
 
-                Behavior on color {
-                  ColorAnimation {
-                    duration: Style.duration(120)
-                    easing.type: Easing.OutCubic
+                  readonly property var job: root.activeJobs[modelData.id] || null
+                  readonly property bool isExpanded: root.expandedAppId === modelData.id
+                  readonly property bool isMenuOpen: root.menuAppId === modelData.id
+                  readonly property bool isSelected: root.selectedIndex === index
+                  readonly property bool confirmingRemove: root.confirmRemoveId === modelData.id
+                  readonly property bool confirmingClean: root.confirmCleanId === modelData.id
+                  readonly property string releaseUrl: Store.releasePageUrl(modelData.update_source)
+
+                  width: listColumn.width
+                  implicitHeight: rowCol.implicitHeight + Style.space(12)
+                  radius: Style.cornerRadius
+                  color: isSelected
+                    ? Util.alpha(root.accentCol, 0.12)
+                    : (rowMouse.containsMouse ? Util.alpha(root.fg, 0.07) : Util.alpha(root.fg, 0.03))
+                  border.width: 1
+                  border.color: (isSelected || isMenuOpen || isExpanded)
+                    ? Util.alpha(root.accentCol, 0.45)
+                    : Util.alpha(root.fg, 0.1)
+
+                  Behavior on color {
+                    ColorAnimation {
+                      duration: Style.duration(120)
+                      easing.type: Easing.OutCubic
+                    }
                   }
-                }
 
-                ColumnLayout {
-                  id: rowCol
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.top: parent.top
-                  anchors.margins: Style.space(6)
-                  spacing: Style.space(5)
+                  ColumnLayout {
+                    id: rowCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: Style.space(6)
+                    spacing: Style.space(5)
 
-                  RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Style.space(6)
-
-                    // Clickable main info region -> Launch / Focus Hyprland window
-                    Item {
+                    RowLayout {
                       Layout.fillWidth: true
-                      implicitHeight: infoRow.implicitHeight
+                      spacing: Style.space(6)
 
-                      MouseArea {
-                        id: rowMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onEntered: root.selectedIndex = rowCard.index
-                        onClicked: function(ev) {
-                          var svc = Store.service()
-                          if (svc) svc.launchApp(modelData.id, (ev.modifiers & Qt.ShiftModifier) !== 0)
+                      // Clickable main info region -> Left-click Launch/Focus, Right-click Context Menu
+                      Item {
+                        Layout.fillWidth: true
+                        implicitHeight: infoRow.implicitHeight
+
+                        MouseArea {
+                          id: rowMouse
+                          anchors.fill: parent
+                          hoverEnabled: true
+                          acceptedButtons: Qt.LeftButton | Qt.RightButton
+                          cursorShape: Qt.PointingHandCursor
+                          onEntered: root.selectedIndex = rowCard.index
+                          onClicked: function(ev) {
+                            if (ev.button === Qt.RightButton) {
+                              root.toggleMenuFor(modelData, rowCard.index)
+                              return
+                            }
+                            var svc = Store.service()
+                            if (svc) svc.launchApp(modelData.id, (ev.modifiers & Qt.ShiftModifier) !== 0)
+                          }
                         }
-                      }
 
-                      RowLayout {
-                        id: infoRow
-                        anchors.fill: parent
-                        spacing: Style.space(8)
+                        RowLayout {
+                          id: infoRow
+                          anchors.fill: parent
+                          spacing: Style.space(9)
 
-                        // App icon (sanitized PNG/SVG from Capsule state dir)
-                        Item {
-                          Layout.preferredWidth: Style.space(28)
-                          Layout.preferredHeight: Style.space(28)
-
-                          Image {
-                            id: appIcon
-                            anchors.fill: parent
-                            visible: !!modelData.icon_path && status === Image.Ready
-                            source: modelData.icon_path ? ("file://" + modelData.icon_path) : ""
-                            fillMode: Image.PreserveAspectFit
-                            asynchronous: true
-                            smooth: true
-                            cache: false
-                            sourceSize.width: 64
-                            sourceSize.height: 64
-                          }
-
-                          Text {
-                            anchors.centerIn: parent
-                            visible: !appIcon.visible
-                            text: "\uf487"
-                            textFormat: Text.PlainText
-                            font.family: root.fontFam
-                            font.pixelSize: Style.font.icon * 1.1
-                            color: root.fgDim
-                          }
-
+                          // Subtle rounded icon backdrop so dark/transparent logos pop on any theme
                           Rectangle {
-                            visible: !!modelData.running
-                            width: Style.space(8)
-                            height: Style.space(8)
-                            radius: width / 2
-                            anchors.right: parent.right
-                            anchors.bottom: parent.bottom
-                            color: root.okCol
+                            Layout.preferredWidth: Style.space(34)
+                            Layout.preferredHeight: Style.space(34)
+                            radius: Style.cornerRadius
+                            color: Util.alpha(root.fg, 0.08)
                             border.width: 1
-                            border.color: Commons.Color.popups.background
-                          }
-                        }
+                            border.color: Util.alpha(root.fg, 0.10)
 
-                        ColumnLayout {
-                          Layout.fillWidth: true
-                          spacing: Style.space(1)
-
-                          RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Style.space(6)
-
-                            Text {
-                              Layout.maximumWidth: Style.space(175)
-                              text: modelData.name || modelData.id
-                              textFormat: Text.PlainText
-                              elide: Text.ElideRight
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.body
-                              font.weight: Font.Medium
-                              color: modelData.file_exists === false ? root.urgentCol : root.fg
+                            Image {
+                              id: appIcon
+                              anchors.fill: parent
+                              anchors.margins: Style.space(3)
+                              visible: !!modelData.icon_path && status === Image.Ready
+                              source: modelData.icon_path ? ("file://" + modelData.icon_path) : ""
+                              fillMode: Image.PreserveAspectFit
+                              asynchronous: true
+                              smooth: true
+                              cache: false
+                              sourceSize.width: 64
+                              sourceSize.height: 64
                             }
 
                             Text {
-                              visible: !!modelData.version
-                              text: modelData.version || ""
+                              anchors.centerIn: parent
+                              visible: !appIcon.visible
+                              text: "\uf487"
                               textFormat: Text.PlainText
                               font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
+                              font.pixelSize: Style.font.icon * 1.1
                               color: root.fgDim
                             }
 
+                            Rectangle {
+                              visible: !!modelData.running
+                              width: Style.space(8)
+                              height: Style.space(8)
+                              radius: width / 2
+                              anchors.right: parent.right
+                              anchors.bottom: parent.bottom
+                              anchors.margins: -Style.space(1)
+                              color: root.okCol
+                              border.width: 1
+                              border.color: Commons.Color.popups.background
+                            }
+                          }
+
+                          ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: Style.space(1)
+
+                            RowLayout {
+                              Layout.fillWidth: true
+                              spacing: Style.space(6)
+
+                              Text {
+                                Layout.maximumWidth: Style.space(195)
+                                text: modelData.name || modelData.id
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                font.family: root.fontFam
+                                font.pixelSize: Style.font.body
+                                font.weight: Font.Medium
+                                color: modelData.file_exists === false ? root.urgentCol : root.fg
+                              }
+
+                              Text {
+                                visible: !!modelData.version
+                                text: modelData.version || ""
+                                textFormat: Text.PlainText
+                                font.family: root.fontFam
+                                font.pixelSize: Style.font.caption
+                                color: root.fgDim
+                              }
+
+                              Text {
+                                visible: !!modelData.update_available
+                                text: "→ " + ((modelData.update_source && modelData.update_source.available_version) || "")
+                                textFormat: Text.PlainText
+                                font.family: root.fontFam
+                                font.pixelSize: Style.font.caption
+                                font.weight: Font.DemiBold
+                                color: root.urgentCol
+                              }
+                            }
+
                             Text {
-                              visible: !!modelData.update_available
-                              text: "→ " + ((modelData.update_source && modelData.update_source.available_version) || "")
+                              Layout.fillWidth: true
+                              text: {
+                                var parts = []
+                                if (modelData.running) parts.push(strings.t("row.running"))
+                                if (modelData.format) parts.push(modelData.format.replace("type2-", ""))
+                                var sz = Store.formatBytes(modelData.size_bytes)
+                                if (sz && sz !== "0 B") parts.push(sz)
+                                if (modelData.launch_profile && modelData.launch_profile.autostart) parts.push("autostart")
+                                if (modelData.file_exists === false) parts.push(strings.t("row.missingFile"))
+                                return parts.join(" · ")
+                              }
                               textFormat: Text.PlainText
+                              elide: Text.ElideRight
                               font.family: root.fontFam
                               font.pixelSize: Style.font.caption
-                              font.weight: Font.DemiBold
-                              color: root.urgentCol
+                              color: modelData.running ? root.okCol : root.fgDim
                             }
                           }
-
-                          Text {
-                            Layout.fillWidth: true
-                            text: {
-                              var parts = []
-                              if (modelData.running) parts.push(strings.t("row.running"))
-                              if (modelData.format) parts.push(modelData.format.replace("type2-", ""))
-                              var sz = Store.formatBytes(modelData.size_bytes)
-                              if (sz && sz !== "0 B") parts.push(sz)
-                              if (modelData.launch_profile && modelData.launch_profile.autostart) parts.push("autostart")
-                              if (modelData.file_exists === false) parts.push(strings.t("row.missingFile"))
-                              return parts.join(" · ")
-                            }
-                            textFormat: Text.PlainText
-                            elide: Text.ElideRight
-                            font.family: root.fontFam
-                            font.pixelSize: Style.font.caption
-                            color: modelData.running ? root.okCol : root.fgDim
-                          }
-                        }
-                      }
-                    }
-
-                    // Inline action buttons
-                    RowLayout {
-                      spacing: Style.space(2)
-
-                      PanelActionButton {
-                        iconText: modelData.favorite ? "\uf005" : "\uf006"
-                        tooltipText: strings.t("row.favorite")
-                        foreground: modelData.favorite ? root.accentCol : root.fgDim
-                        hoverColor: root.accentCol
-                        onClicked: {
-                          var svc = Store.service()
-                          if (svc) svc.toggleFavorite(modelData.id, modelData.name, !modelData.favorite)
                         }
                       }
 
-                      PanelActionButton {
-                        visible: !!modelData.running
-                        iconText: "\uf04d"
-                        tooltipText: strings.t("row.quit")
-                        foreground: root.fgDim
-                        hoverColor: root.urgentCol
-                        onClicked: {
-                          var svc = Store.service()
-                          if (svc) svc.quitApp(modelData.id, modelData.name)
-                        }
-                      }
+                      // Clean primary row buttons (secondary actions live in right-click / ⋮ menu)
+                      RowLayout {
+                        spacing: Style.space(2)
 
-                      PanelActionButton {
-                        visible: !!modelData.update_available && !rowCard.job
-                        iconText: "\uf019"
-                        tooltipText: strings.t("row.update")
-                        foreground: root.urgentCol
-                        hoverColor: root.urgentCol
-                        onClicked: {
-                          var svc = Store.service()
-                          var allowUnv = modelData.update_source ? !!modelData.update_source.allow_unverified : false
-                          if (svc) svc.queueUpdate(modelData.id, allowUnv)
-                        }
-                      }
-
-                      PanelActionButton {
-                        visible: !!modelData.can_rollback && !rowCard.job
-                        iconText: "\uf0e2"
-                        tooltipText: strings.t("row.rollback")
-                        foreground: root.fgDim
-                        hoverColor: root.accentCol
-                        onClicked: {
-                          var svc = Store.service()
-                          if (svc) svc.rollbackApp(modelData.id, modelData.name)
-                        }
-                      }
-
-                      PanelActionButton {
-                        iconText: "\uf07c"
-                        tooltipText: strings.t("row.openFolder")
-                        foreground: root.fgDim
-                        hoverColor: root.accentCol
-                        onClicked: {
-                          var svc = Store.service()
-                          if (svc) svc.openFolder(modelData.file_path)
-                        }
-                      }
-
-                      PanelActionButton {
-                        iconText: "\uf013"
-                        tooltipText: strings.t("row.settings")
-                        foreground: rowCard.isExpanded ? root.accentCol : root.fgDim
-                        hoverColor: root.accentCol
-                        onClicked: root.openEditorFor(modelData)
-                      }
-
-                      PanelActionButton {
-                        iconText: rowCard.confirmingRemove ? "\uf00c" : "\uf1f8"
-                        tooltipText: rowCard.confirmingRemove ? strings.t("row.confirmRemove") : strings.t("row.remove")
-                        foreground: rowCard.confirmingRemove ? root.urgentCol : root.fgDim
-                        hoverColor: root.urgentCol
-                        onClicked: {
-                          if (!rowCard.confirmingRemove) {
-                            root.confirmRemoveId = modelData.id
-                            confirmResetTimer.restart()
-                          } else {
-                            root.confirmRemoveId = ""
+                        PanelActionButton {
+                          iconText: modelData.favorite ? "󰓎" : "󰓒"
+                          tooltipText: strings.t("row.favorite")
+                          foreground: modelData.favorite ? root.accentCol : root.fgDim
+                          hoverColor: root.accentCol
+                          onClicked: {
                             var svc = Store.service()
-                            if (svc) svc.removeApp(modelData.id, modelData.name, true)
+                            if (svc) svc.toggleFavorite(modelData.id, modelData.name, !modelData.favorite)
+                          }
+                        }
+
+                        PanelActionButton {
+                          visible: !!modelData.update_available && !rowCard.job
+                          iconText: "󰇚"
+                          tooltipText: strings.t("row.update")
+                          foreground: root.urgentCol
+                          hoverColor: root.urgentCol
+                          onClicked: {
+                            var svc = Store.service()
+                            var allowUnv = modelData.update_source ? !!modelData.update_source.allow_unverified : false
+                            if (svc) svc.queueUpdate(modelData.id, allowUnv)
+                          }
+                        }
+
+                        PanelActionButton {
+                          iconText: "󰒓"
+                          tooltipText: strings.t("row.settings")
+                          foreground: rowCard.isExpanded ? root.accentCol : root.fgDim
+                          hoverColor: root.accentCol
+                          onClicked: root.openEditorFor(modelData, rowCard.index)
+                        }
+
+                        PanelActionButton {
+                          iconText: "󰇙"
+                          tooltipText: strings.t("menu.more")
+                          foreground: rowCard.isMenuOpen ? root.accentCol : root.fgDim
+                          hoverColor: root.accentCol
+                          onClicked: root.toggleMenuFor(modelData, rowCard.index)
+                        }
+                      }
+                    }
+
+                    // Inline Context Action Menu (right-click anywhere on row or click ⋮)
+                    ColumnLayout {
+                      Layout.fillWidth: true
+                      visible: rowCard.isMenuOpen
+                      spacing: Style.space(6)
+
+                      PanelSeparator { Layout.fillWidth: true }
+
+                      Flow {
+                        Layout.fillWidth: true
+                        spacing: Style.space(5)
+
+                        Button {
+                          iconText: "󰐊"
+                          iconSize: Style.font.caption
+                          text: strings.t("menu.newInstance")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          bordered: true
+                          onClicked: {
+                            var svc = Store.service()
+                            if (svc) svc.launchApp(modelData.id, true)
+                            root.menuAppId = ""
+                          }
+                        }
+
+                        // Desktop Actions parsed from [Desktop Action ...] inside the AppImage
+                        Repeater {
+                          model: modelData.actions || []
+                          delegate: Button {
+                            required property var modelData
+                            iconText: "󰐊"
+                            iconSize: Style.font.caption
+                            text: modelData.name || modelData.id
+                            fontSize: Style.font.caption
+                            horizontalPadding: Style.space(8)
+                            verticalPadding: Style.space(4)
+                            bordered: true
+                            accent: root.accentCol
+                            onClicked: {
+                              var svc = Store.service()
+                              if (svc) svc.launchAction(rowCard.modelData.id, modelData.id)
+                              root.menuAppId = ""
+                            }
+                          }
+                        }
+
+                        Button {
+                          visible: !!modelData.update_source
+                          iconText: "󰑐"
+                          iconSize: Style.font.caption
+                          text: strings.t("menu.checkUpdate")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          bordered: true
+                          onClicked: {
+                            var svc = Store.service()
+                            if (svc) svc.checkUpdates(modelData.id, false)
+                            root.menuAppId = ""
+                          }
+                        }
+
+                        Button {
+                          visible: rowCard.releaseUrl !== ""
+                          iconText: "󰌹"
+                          iconSize: Style.font.caption
+                          text: strings.t("menu.openRelease")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          bordered: true
+                          onClicked: {
+                            var svc = Store.service()
+                            if (svc) svc.openUrl(rowCard.releaseUrl)
+                            root.menuAppId = ""
+                          }
+                        }
+
+                        Button {
+                          iconText: "󰉋"
+                          iconSize: Style.font.caption
+                          text: strings.t("menu.openFolder")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          bordered: true
+                          onClicked: {
+                            var svc = Store.service()
+                            if (svc) svc.openFolder(modelData.file_path)
+                            root.menuAppId = ""
+                          }
+                        }
+
+                        Button {
+                          iconText: "󰝰"
+                          iconSize: Style.font.caption
+                          text: strings.t("menu.extract")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          bordered: true
+                          onClicked: {
+                            var svc = Store.service()
+                            if (svc) svc.extractApp(modelData.id, modelData.name)
+                            root.menuAppId = ""
+                          }
+                        }
+
+                        Button {
+                          iconText: "󰆏"
+                          iconSize: Style.font.caption
+                          text: strings.t("menu.copyCli")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          bordered: true
+                          onClicked: {
+                            var svc = Store.service()
+                            if (svc) svc.copyToClipboard("capsule launch " + modelData.id, "CLI command")
+                            root.menuAppId = ""
+                          }
+                        }
+
+                        Button {
+                          visible: !!modelData.sha256
+                          iconText: "󰆏"
+                          iconSize: Style.font.caption
+                          text: strings.t("menu.copySha")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          bordered: true
+                          onClicked: {
+                            var svc = Store.service()
+                            if (svc) svc.copyToClipboard(modelData.sha256, "SHA-256")
+                            root.menuAppId = ""
+                          }
+                        }
+
+                        Button {
+                          visible: !!modelData.can_rollback && !rowCard.job
+                          iconText: "󰕌"
+                          iconSize: Style.font.caption
+                          text: strings.t("menu.rollback")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          bordered: true
+                          onClicked: {
+                            var svc = Store.service()
+                            if (svc) svc.rollbackApp(modelData.id, modelData.name)
+                            root.menuAppId = ""
+                          }
+                        }
+
+                        Button {
+                          visible: !!modelData.running
+                          iconText: "󰓛"
+                          iconSize: Style.font.caption
+                          text: strings.t("menu.quit")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          foreground: root.urgentCol
+                          bordered: true
+                          onClicked: {
+                            var svc = Store.service()
+                            if (svc) svc.quitApp(modelData.id, modelData.name)
+                            root.menuAppId = ""
+                          }
+                        }
+
+                        Button {
+                          iconText: rowCard.confirmingRemove ? "󰄬" : "󰆴"
+                          iconSize: Style.font.caption
+                          text: rowCard.confirmingRemove ? strings.t("menu.confirmRemove") : strings.t("menu.remove")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          foreground: root.urgentCol
+                          accent: root.urgentCol
+                          bordered: true
+                          selected: rowCard.confirmingRemove
+                          onClicked: {
+                            if (!rowCard.confirmingRemove) {
+                              root.confirmCleanId = ""
+                              root.confirmRemoveId = modelData.id
+                              confirmResetTimer.restart()
+                            } else {
+                              root.confirmRemoveId = ""
+                              root.menuAppId = ""
+                              var svc = Store.service()
+                              if (svc) svc.removeApp(modelData.id, modelData.name, true, false)
+                            }
+                          }
+                        }
+
+                        Button {
+                          iconText: rowCard.confirmingClean ? "󰄬" : "󰆴"
+                          iconSize: Style.font.caption
+                          text: rowCard.confirmingClean ? strings.t("menu.confirmClean") : strings.t("menu.removeClean")
+                          fontSize: Style.font.caption
+                          horizontalPadding: Style.space(8)
+                          verticalPadding: Style.space(4)
+                          foreground: root.urgentCol
+                          accent: root.urgentCol
+                          bordered: true
+                          selected: rowCard.confirmingClean
+                          onClicked: {
+                            if (!rowCard.confirmingClean) {
+                              root.confirmRemoveId = ""
+                              root.confirmCleanId = modelData.id
+                              confirmResetTimer.restart()
+                            } else {
+                              root.confirmCleanId = ""
+                              root.menuAppId = ""
+                              var svc = Store.service()
+                              if (svc) svc.removeApp(modelData.id, modelData.name, true, true)
+                            }
                           }
                         }
                       }
                     }
-                  }
 
                   // Live NDJSON update progress bar
                   ColumnLayout {
@@ -1680,6 +2076,87 @@ Panel {
                 }
               }
             }
+          }
+        }
+
+          // Top & bottom Omarchy EdgeMist fades so scrolling is unmistakable
+          EdgeMist {
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: Style.space(22)
+            edge: "top"
+            tint: Commons.Color.popups.background
+            visible: listContainer.hasOverflow && listFlick.contentY > 2
+          }
+
+          EdgeMist {
+            anchors.bottom: parent.bottom
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: Style.space(26)
+            edge: "bottom"
+            tint: Commons.Color.popups.background
+            visible: listContainer.hasOverflow && (listFlick.contentY + listFlick.height) < (listFlick.contentHeight - 2)
+          }
+
+          // Subtle right-edge scrollbar indicator
+          Rectangle {
+            visible: listContainer.hasOverflow
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: parent.right
+            anchors.topMargin: Style.space(3)
+            anchors.bottomMargin: Style.space(3)
+            width: Style.space(3)
+            radius: width / 2
+            color: Util.alpha(root.fg, 0.08)
+
+            Rectangle {
+              width: parent.width
+              radius: width / 2
+              color: Util.alpha(root.accentCol, 0.55)
+              y: listFlick.contentHeight > 0
+                ? Math.max(0, Math.min(parent.height - height, (listFlick.contentY / listFlick.contentHeight) * parent.height))
+                : 0
+              height: listFlick.contentHeight > 0
+                ? Math.max(Style.space(24), (listFlick.height / listFlick.contentHeight) * parent.height)
+                : parent.height
+            }
+          }
+        }
+
+        // ---- Compact Footer Row -------------------------------------------
+        RowLayout {
+          Layout.fillWidth: true
+          visible: !root.cliMissing && root.items.length > 0
+          spacing: Style.space(8)
+
+          Text {
+            Layout.fillWidth: true
+            text: {
+              var base = strings.t("footer.summary")
+                .arg(String(root.items.length))
+                .arg(Store.formatBytes(root.appsTotalBytes))
+              var rel = Store.formatRelativeTime(root.lastCheckedAt)
+              if (rel !== "") {
+                return base + " · " + strings.t("footer.checkedAgo").arg(rel)
+              }
+              return base
+            }
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            font.family: root.fontFam
+            font.pixelSize: Style.font.caption
+            color: root.fgDim
+          }
+
+          Text {
+            text: strings.t("footer.hints")
+            textFormat: Text.PlainText
+            font.family: root.fontFam
+            font.pixelSize: Style.font.caption
+            color: Util.alpha(root.fg, 0.48)
           }
         }
       }

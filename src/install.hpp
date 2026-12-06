@@ -78,7 +78,8 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
                                                  Database& db,
                                                  std::string_view target,
                                                  bool delete_file,
-                                                 bool trash_file);
+                                                 bool trash_file,
+                                                 bool clean_data = false);
 std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& paths,
                                                                const fs::path& target);
 std::expected<SyncReport, std::string> sync_library(const Paths& paths,
@@ -106,6 +107,46 @@ std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
                                                           const fs::path& image_path);
 std::expected<BackupCleanupReport, std::string> cleanup_backups(const Paths& paths, Database& db);
 StorageStats compute_storage_stats(const Paths& paths, const std::vector<AppRecord>& apps);
+
+struct DoctorIssue {
+  std::string app_id;
+  std::string kind;
+  std::string message;
+  bool fixed = false;
+};
+
+struct DoctorReport {
+  std::vector<DoctorIssue> issues;
+  size_t fixed_count = 0;
+  size_t unfixable_count = 0;
+
+  Json to_json() const;
+};
+
+struct ExtractReport {
+  std::string target;
+  std::string output_dir;
+  std::string format;
+
+  Json to_json() const;
+};
+
+struct AppDataDir {
+  std::string path;
+  std::string kind; // "sandbox" | "config" | "cache"
+  uint64_t size_bytes = 0;
+};
+
+std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
+                                                    Database& db,
+                                                    bool fix,
+                                                    bool refresh_icons = false);
+std::expected<ExtractReport, std::string> extract_appimage_to_dir(
+    const Paths& paths,
+    const Database& db,
+    std::string_view target,
+    std::optional<fs::path> output_dir_override);
+std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppRecord& app);
 
 std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::string_view kind);
 std::expected<fs::path, std::string> register_mime_handler(const Paths& paths);

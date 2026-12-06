@@ -1,4 +1,5 @@
 #include "launch.hpp"
+#include "desktop.hpp"
 #include "hyprland.hpp"
 #include "procs.hpp"
 
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <unistd.h>
 
 namespace capsule {
@@ -82,7 +84,8 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
                                             const Database& db,
                                             std::string_view target,
                                             bool new_instance,
-                                            const std::vector<std::string>& extra_args) {
+                                            const std::vector<std::string>& extra_args,
+                                            std::optional<std::string_view> action_id) {
   auto found = db.find_app_by_target(target);
   if (!found) return std::unexpected(found.error());
   if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
@@ -98,7 +101,24 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
     return std::unexpected("AppImage file missing: " + app.file_path);
   }
 
-  if (!new_instance && extra_args.empty()) {
+  std::vector<std::string> action_args;
+  if (action_id && !action_id->empty()) {
+    new_instance = true;
+    std::ifstream din(app.desktop_path);
+    if (din) {
+      std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+      if (auto df = DesktopFile::parse(txt); df) {
+        for (const auto& act : df->list_actions()) {
+          if (act.id == *action_id) {
+            action_args = split_shell_words(act.extra_args);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (!new_instance && extra_args.empty() && action_args.empty()) {
     auto running = find_running_pids(app_path);
     std::optional<std::string_view> wm = app.wm_class ? std::optional<std::string_view>(*app.wm_class) : std::nullopt;
     if (!running.empty() && hyprland_focus_window(wm, running)) {
@@ -107,6 +127,7 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
   }
 
   auto args = split_shell_words(prof.args);
+  args.insert(args.end(), action_args.begin(), action_args.end());
   args.insert(args.end(), extra_args.begin(), extra_args.end());
 
   std::vector<std::string> argv;

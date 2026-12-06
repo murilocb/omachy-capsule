@@ -15,6 +15,14 @@ namespace capsule {
 
 namespace fs = std::filesystem;
 
+struct SuggestedSource {
+  std::string kind;
+  std::optional<std::string> repo;
+  std::optional<std::string> url;
+  std::optional<std::string> filename_glob;
+  std::string origin; // "upd_info" | "desktop_homepage" | "reverse_dns"
+};
+
 struct AppImagePreview {
   std::string file_path;
   AppImageFormat format = AppImageFormat::Unknown;
@@ -32,6 +40,7 @@ struct AppImagePreview {
   bool synthetic_fallback = false;
   std::optional<std::string> upd_info;
   std::optional<ParsedUpdInfo> parsed_upd_info;
+  std::optional<SuggestedSource> suggested_source;
   std::vector<std::string> warnings;
 
   Json to_json() const;
@@ -43,10 +52,16 @@ struct ExtractedAppImage {
   std::optional<std::string> desktop_filename;
   std::optional<SanitizedIcon> icon;
   bool synthetic_fallback = false;
+  std::optional<SuggestedSource> suggested_source;
   std::vector<std::string> warnings;
 
   AppImagePreview to_preview(const fs::path& path) const;
 };
+
+std::optional<SuggestedSource> detect_suggested_source(
+    const DesktopFile& desktop,
+    std::optional<std::string_view> desktop_filename,
+    const std::optional<ParsedUpdInfo>& upd_info);
 
 std::expected<ExtractedAppImage, std::string> extract_metadata(const fs::path& path);
 

@@ -26,5 +26,7 @@ struct SanitizedIcon {
 std::expected<SanitizedIcon, std::string> sanitize_icon(std::span<const uint8_t> raw);
 std::expected<std::vector<uint8_t>, std::string> sanitize_png(std::span<const uint8_t> raw);
 std::expected<std::vector<uint8_t>, std::string> sanitize_svg(std::string_view raw);
+std::pair<uint32_t, uint32_t> png_dimensions(std::span<const uint8_t> png_bytes);
+uint64_t icon_quality_score(const SanitizedIcon& icon);
 
 } // namespace capsule

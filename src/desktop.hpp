@@ -23,6 +23,12 @@ struct DesktopGroup {
   std::vector<DesktopLine> entries;
 };
 
+struct DesktopAction {
+  std::string id;
+  std::string name;
+  std::string extra_args;
+};
+
 class DesktopFile {
 public:
   std::vector<DesktopGroup> groups;
@@ -34,6 +40,7 @@ public:
   std::optional<std::string_view> get(std::string_view key) const;
   void set(std::string_view key, std::string_view value);
   void remove_key(std::string_view key);
+  std::vector<DesktopAction> list_actions() const;
 
   void rewrite_for_capsule(const fs::path& capsule_bin,
                            std::string_view app_id,

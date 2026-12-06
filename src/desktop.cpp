@@ -211,6 +211,32 @@ void DesktopFile::remove_key(std::string_view key) {
   }
 }
 
+std::vector<DesktopAction> DesktopFile::list_actions() const {
+  std::vector<DesktopAction> out;
+  constexpr std::string_view kPrefix = "Desktop Action ";
+  for (const auto& g : groups) {
+    if (!g.name.starts_with(kPrefix)) continue;
+    std::string id = trim_ascii(std::string_view(g.name).substr(kPrefix.size()));
+    if (id.empty()) continue;
+    std::string name = id;
+    std::string exec_val;
+    for (const auto& line : g.entries) {
+      if (line.kind != DesktopLine::Kind::KeyValue) continue;
+      if (line.key == "Name" && !line.value.empty()) name = line.value;
+      else if (line.key == "Exec") exec_val = line.value;
+    }
+    std::string extra;
+    size_t dd = exec_val.find(" -- ");
+    if (dd != std::string::npos) {
+      extra = trim_ascii(std::string_view(exec_val).substr(dd + 4));
+    } else {
+      extra = extract_action_args(exec_val);
+    }
+    out.push_back(DesktopAction{.id = std::move(id), .name = std::move(name), .extra_args = std::move(extra)});
+  }
+  return out;
+}
+
 void DesktopFile::rewrite_for_capsule(const fs::path& capsule_bin,
                                       std::string_view app_id,
                                       const fs::path& appimage_path,

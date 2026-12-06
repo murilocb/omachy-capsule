@@ -332,6 +332,19 @@ std::expected<std::vector<uint8_t>, std::string> sanitize_svg(std::string_view r
   return std::vector<uint8_t>(clean.begin(), clean.end());
 }
 
+std::pair<uint32_t, uint32_t> png_dimensions(std::span<const uint8_t> png_bytes) {
+  if (png_bytes.size() < 24 || std::memcmp(png_bytes.data(), kPngSig.data(), 8) != 0) {
+    return {0, 0};
+  }
+  return {read_be32(png_bytes.data() + 16), read_be32(png_bytes.data() + 20)};
+}
+
+uint64_t icon_quality_score(const SanitizedIcon& icon) {
+  if (icon.kind == IconKind::Svg) return 100000000ULL;
+  auto [w, h] = png_dimensions(icon.bytes);
+  return static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+}
+
 std::expected<SanitizedIcon, std::string> sanitize_icon(std::span<const uint8_t> raw) {
   if (raw.size() >= 8 && std::memcmp(raw.data(), kPngSig.data(), 8) == 0) {
     auto png = sanitize_png(raw);

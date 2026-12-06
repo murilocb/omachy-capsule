@@ -421,9 +421,19 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   }
 
   auto cur_src = db.get_update_source(app_id);
-  if (cur_src && !cur_src->has_value() && extracted->inspection.parsed_upd_info) {
-    if (auto src = source_from_upd_info(app_id, *extracted->inspection.parsed_upd_info); src) {
-      (void)db.upsert_update_source(*src);
+  if (cur_src && !cur_src->has_value()) {
+    if (extracted->suggested_source) {
+      UpdateSource src;
+      src.app_id = app_id;
+      src.kind = extracted->suggested_source->kind;
+      src.repo = extracted->suggested_source->repo;
+      src.url = extracted->suggested_source->url;
+      src.filename_glob = extracted->suggested_source->filename_glob;
+      (void)db.upsert_update_source(src);
+    } else if (extracted->inspection.parsed_upd_info) {
+      if (auto src = source_from_upd_info(app_id, *extracted->inspection.parsed_upd_info); src) {
+        (void)db.upsert_update_source(*src);
+      }
     }
   }
 
@@ -548,7 +558,8 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
                                                  Database& db,
                                                  std::string_view target,
                                                  bool delete_file,
-                                                 bool trash_file) {
+                                                 bool trash_file,
+                                                 bool clean_data) {
   auto found = db.find_app_by_target(target);
   if (!found) return std::unexpected(found.error());
   if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
@@ -575,6 +586,19 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
     fs::path sp(*app.symlink_path);
     if (sp.parent_path() == paths.bin_dir && fs::is_symlink(fs::symlink_status(sp, ec))) {
       if (fs::read_symlink(sp, ec) == file_path) fs::remove(sp, ec);
+    }
+  }
+
+  if (clean_data) {
+    for (const auto& d : discover_app_data_dirs(paths, app)) {
+      fs::path dp(d.path);
+      if (d.kind == "sandbox") {
+        if (auto c = ensure_contained(dp, paths.state_dir / "sandboxes"); c) {
+          fs::remove_all(*c, ec);
+        }
+      } else {
+        (void)move_to_freedesktop_trash(paths, dp);
+      }
     }
   }
 
@@ -868,6 +892,411 @@ StorageStats compute_storage_stats(const Paths& paths, const std::vector<AppReco
     }
   }
   return st;
+}
+
+Json DoctorReport::to_json() const {
+  Json j = Json::object();
+  Json arr = Json::array();
+  for (const auto& is : issues) {
+    Json o = Json::object();
+    o["app_id"] = is.app_id;
+    o["kind"] = is.kind;
+    o["message"] = is.message;
+    o["fixed"] = is.fixed;
+    arr.push_back(std::move(o));
+  }
+  j["issues"] = std::move(arr);
+  j["issues_count"] = static_cast<uint64_t>(issues.size());
+  j["fixed_count"] = static_cast<uint64_t>(fixed_count);
+  j["unfixable_count"] = static_cast<uint64_t>(unfixable_count);
+  return j;
+}
+
+Json ExtractReport::to_json() const {
+  Json j = Json::object();
+  j["target"] = target;
+  j["output_dir"] = output_dir;
+  j["format"] = format;
+  return j;
+}
+
+namespace {
+
+uint64_t dir_size_bytes(const fs::path& dir) {
+  uint64_t total = 0;
+  std::error_code ec;
+  for (const auto& entry : fs::recursive_directory_iterator(
+           dir, fs::directory_options::skip_permission_denied, ec)) {
+    if (entry.is_regular_file(ec)) {
+      uint64_t sz = entry.file_size(ec);
+      if (!ec) total += sz;
+    }
+  }
+  return total;
+}
+
+bool is_protected_dir_name(std::string_view low) {
+  if (low.size() < 4) return true;
+  static constexpr std::string_view kDeny[] = {
+      "app", "apps", "bin", "cache", "config", "data", "desktop", "etc",
+      "fontconfig", "git", "glib", "gnome", "gtk", "hypr", "kde", "local",
+      "mesa", "mesa_shader_cache", "nvidia", "omarchy", "pipewire", "pulse",
+      "qt5ct", "qt6ct", "share", "state", "systemd", "tmp", "trash", "xdg",
+  };
+  for (auto d : kDeny) {
+    if (low == d) return true;
+  }
+  return false;
+}
+
+} // namespace
+
+std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppRecord& app) {
+  std::vector<AppDataDir> out;
+  std::error_code ec;
+
+  // 1. Bubblewrap sandbox dir managed directly by Capsule
+  fs::path sandbox_dir = paths.state_dir / "sandboxes" / app.id;
+  if (fs::is_directory(sandbox_dir, ec)) {
+    out.push_back(AppDataDir{
+        .path = sandbox_dir.string(),
+        .kind = "sandbox",
+        .size_bytes = dir_size_bytes(sandbox_dir),
+    });
+  }
+
+  // 2. XDG config & cache directories matching app.id or StartupWMClass safely
+  std::vector<std::string> names;
+  names.push_back(app.id);
+  if (app.wm_class && !trim_ascii(*app.wm_class).empty()) {
+    std::string wm = trim_ascii(*app.wm_class);
+    if (validate_flat_id(wm)) names.push_back(wm);
+  }
+
+  fs::path xdg_config = paths.config_dir.parent_path();
+  fs::path xdg_cache = paths.home_dir / ".cache";
+  std::vector<fs::path> seen;
+
+  auto check_root = [&](const fs::path& root, std::string_view kind) {
+    if (!fs::is_directory(root, ec)) return;
+    for (const auto& n : names) {
+      std::string low = to_lower_ascii(n);
+      if (is_protected_dir_name(low)) continue;
+      for (const auto& cand_name : {n, low}) {
+        fs::path cand = root / cand_name;
+        if (!fs::is_directory(cand, ec)) continue;
+        auto contained = ensure_contained(cand, root);
+        if (!contained) continue;
+        if (std::find(seen.begin(), seen.end(), *contained) != seen.end()) continue;
+        seen.push_back(*contained);
+        out.push_back(AppDataDir{
+            .path = contained->string(),
+            .kind = std::string(kind),
+            .size_bytes = dir_size_bytes(*contained),
+        });
+      }
+    }
+  };
+
+  check_root(xdg_config, "config");
+  check_root(xdg_cache, "cache");
+  return out;
+}
+
+std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
+                                                    Database& db,
+                                                    bool fix,
+                                                    bool refresh_icons) {
+  if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
+  auto settings_res = db.get_settings(paths);
+  if (!settings_res) return std::unexpected(settings_res.error());
+  const Settings& settings = *settings_res;
+
+  auto apps_res = db.list_apps(true);
+  if (!apps_res) return std::unexpected(apps_res.error());
+
+  DoctorReport rep;
+  std::error_code ec;
+  std::vector<fs::path> referenced_icons;
+  std::vector<fs::path> referenced_backups;
+  bool touched_desktop = false;
+
+  for (auto& app : *apps_res) {
+    fs::path file_path(app.file_path);
+    if (!fs::is_regular_file(file_path, ec)) {
+      rep.issues.push_back({app.id, "missing_file", "AppImage binary missing: " + app.file_path, false});
+      ++rep.unfixable_count;
+      continue;
+    }
+
+    auto prof = db.get_launch_profile(app.id).value_or(LaunchProfile{.app_id = app.id});
+
+    // Check icon integrity, or upgrade missing/low-res icons when refresh_icons is requested
+    bool icon_broken = app.icon_path.has_value() && !fs::is_regular_file(*app.icon_path, ec);
+    bool icon_absent = !app.icon_path.has_value();
+    bool icon_needs_upgrade = false;
+    uint64_t cur_icon_score = 0;
+    if (!icon_broken && !icon_absent && refresh_icons && to_lower_ascii(*app.icon_path).ends_with(".png")) {
+      std::ifstream ic_in(*app.icon_path, std::ios::binary);
+      if (ic_in) {
+        std::vector<uint8_t> hdr(24);
+        ic_in.read(reinterpret_cast<char*>(hdr.data()), 24);
+        if (ic_in.gcount() == 24) {
+          auto [w, h] = png_dimensions(hdr);
+          cur_icon_score = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+          if (cur_icon_score < 64ULL * 64ULL) icon_needs_upgrade = true;
+        }
+      }
+    }
+
+    if (icon_broken || (refresh_icons && (icon_absent || icon_needs_upgrade))) {
+      bool fixed_icon = false;
+      if (fix) {
+        if (auto extracted = extract_metadata(file_path); extracted && extracted->icon) {
+          uint64_t new_score = icon_quality_score(*extracted->icon);
+          if (icon_broken || icon_absent || new_score > cur_icon_score) {
+            fs::path new_ic = paths.icons_dir() /
+                              (app.id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
+            if (atomic_write_bytes(new_ic, extracted->icon->bytes, 0644)) {
+              if (app.icon_path && *app.icon_path != new_ic.string()) {
+                if (auto c = ensure_contained(*app.icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
+              }
+              app.icon_path = new_ic.string();
+              app.updated_at = now_iso();
+              (void)db.upsert_app(app);
+              // Update Icon= in .desktop safely without touching custom wrappers
+              if (fs::is_regular_file(app.desktop_path, ec)) {
+                std::ifstream din(app.desktop_path);
+                if (din) {
+                  std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+                  if (auto df = DesktopFile::parse(dtxt); df && df->get("Icon").value_or("") != *app.icon_path) {
+                    df->set("Icon", *app.icon_path);
+                    std::string rendered = df->render();
+                    (void)atomic_write_bytes(
+                        app.desktop_path,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
+                        0644);
+                    touched_desktop = true;
+                  }
+                }
+              }
+              fixed_icon = true;
+            }
+          }
+        }
+      }
+      if (icon_broken || icon_needs_upgrade || fixed_icon) {
+        rep.issues.push_back({
+            app.id,
+            icon_broken ? "missing_icon" : "low_res_icon",
+            icon_broken ? "Icon file missing on disk"
+                        : (fixed_icon ? "Upgraded low-resolution icon" : "Low-resolution icon (<64px)"),
+            fixed_icon,
+        });
+        if (fixed_icon) ++rep.fixed_count;
+        else if (icon_broken) ++rep.unfixable_count;
+      }
+    }
+
+    if (app.icon_path && fs::is_regular_file(*app.icon_path, ec)) {
+      if (auto c = fs::canonical(*app.icon_path, ec); !ec) referenced_icons.push_back(c);
+    }
+    if (app.backup_path && fs::is_regular_file(*app.backup_path, ec)) {
+      if (auto c = fs::canonical(*app.backup_path, ec); !ec) referenced_backups.push_back(c);
+    }
+
+    // Check .desktop file integrity (skip Exec= hijacked check if app uses a custom wrapper)
+    bool desktop_bad = !fs::is_regular_file(app.desktop_path, ec);
+    if (!desktop_bad && trim_ascii(prof.custom_wrapper).empty()) {
+      std::ifstream din(app.desktop_path);
+      std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+      auto df = DesktopFile::parse(txt);
+      if (!df) {
+        desktop_bad = true;
+      } else {
+        auto ex = df->get("Exec").value_or("");
+        if (ex.find("capsule") == std::string_view::npos) desktop_bad = true;
+        if (app.icon_path && df->get("Icon").value_or("") != *app.icon_path) desktop_bad = true;
+      }
+    }
+    if (desktop_bad) {
+      bool fixed_desk = false;
+      if (fix) {
+        if (auto extracted = extract_metadata(file_path); extracted) {
+          DesktopFile df = extracted->desktop;
+          std::optional<fs::path> ic = app.icon_path ? std::optional<fs::path>(*app.icon_path) : std::nullopt;
+          df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, file_path, ic, app.name);
+          std::string rendered = df.render();
+          if (atomic_write_bytes(
+                  app.desktop_path,
+                  std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
+                  0644)) {
+            fixed_desk = true;
+            touched_desktop = true;
+          }
+        }
+      }
+      rep.issues.push_back({app.id, "desktop_entry", "Desktop entry missing or overwritten", fixed_desk});
+      if (fixed_desk) ++rep.fixed_count;
+    }
+
+    // Check CLI symlink in ~/.local/bin/<id>
+    if (settings.create_symlinks && prof.manage_symlink) {
+      auto lp = paths.symlink_path_for(app.id);
+      if (lp) {
+        auto st = fs::symlink_status(*lp, ec);
+        bool broken_sym = false;
+        if (ec || !fs::exists(st)) {
+          broken_sym = true;
+        } else if (fs::is_symlink(st)) {
+          fs::path target = fs::read_symlink(*lp, ec);
+          if (ec || target != file_path) broken_sym = true;
+        }
+        if (broken_sym) {
+          bool fixed_sym = false;
+          if (fix) {
+            if (auto sym = ensure_cli_symlink(paths, app.id, file_path); sym && sym->has_value()) {
+              app.symlink_path = **sym;
+              (void)db.upsert_app(app);
+              fixed_sym = true;
+            }
+          }
+          rep.issues.push_back({app.id, "symlink", "CLI symlink missing or pointing elsewhere", fixed_sym});
+          if (fixed_sym) ++rep.fixed_count;
+        }
+      }
+    }
+
+    // Check autostart entry when enabled
+    if (prof.autostart) {
+      if (auto as_p = paths.autostart_file_for(app.id); as_p && !fs::is_regular_file(*as_p, ec)) {
+        bool fixed_as = false;
+        if (fix && set_app_autostart(paths, app, true)) fixed_as = true;
+        rep.issues.push_back({app.id, "autostart", "Autostart desktop entry missing", fixed_as});
+        if (fixed_as) ++rep.fixed_count;
+      }
+    }
+  }
+
+  // Detect orphaned icons & backups in Capsule state directories
+  auto check_orphans = [&](const fs::path& dir, const std::vector<fs::path>& refs, std::string_view kind) {
+    if (!fs::is_directory(dir, ec)) return;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+      auto c = ensure_contained(entry.path(), dir);
+      if (!c || !fs::is_regular_file(*c, ec)) continue;
+      if (std::find(refs.begin(), refs.end(), *c) == refs.end()) {
+        bool removed = false;
+        if (fix) removed = fs::remove(*c, ec);
+        rep.issues.push_back({"_", std::string(kind), "Orphaned file: " + c->filename().string(), removed});
+        if (removed) ++rep.fixed_count;
+      }
+    }
+  };
+
+  check_orphans(paths.icons_dir(), referenced_icons, "orphan_icon");
+  check_orphans(paths.backups_dir(), referenced_backups, "orphan_backup");
+
+  if (touched_desktop) refresh_desktop_database(paths.applications_dir);
+  return rep;
+}
+
+std::expected<ExtractReport, std::string> extract_appimage_to_dir(
+    const Paths& paths,
+    const Database& db,
+    std::string_view target,
+    std::optional<fs::path> output_dir_override) {
+  fs::path app_path;
+  std::string label;
+
+  if (auto found = db.find_app_by_target(target); found && found->has_value()) {
+    app_path = fs::path((*found)->file_path);
+    label = (*found)->id;
+  } else {
+    app_path = expand_tilde(target, paths.home_dir);
+    label = slugify(app_path.stem().string());
+  }
+
+  std::error_code ec;
+  if (!fs::is_regular_file(app_path, ec)) {
+    return std::unexpected("AppImage file not found: " + app_path.string());
+  }
+
+  auto insp = inspect_appimage(app_path);
+  if (!insp) return std::unexpected(insp.error());
+  if (!format_is_valid(insp->format) || !insp->payload_offset) {
+    return std::unexpected("unsupported AppImage format for extraction");
+  }
+
+  fs::path out_dir;
+  if (output_dir_override) {
+    out_dir = *output_dir_override;
+  } else {
+    auto s = db.get_settings(paths);
+    fs::path base = s ? s->resolved_appimages_dir(paths) : paths.default_appimages_dir;
+    out_dir = base / "extracted" / label;
+  }
+  fs::create_directories(out_dir.parent_path(), ec);
+
+  auto run_sync_quiet = [](std::vector<std::string> argv) -> std::expected<void, std::string> {
+    pid_t pid = ::fork();
+    if (pid < 0) return std::unexpected("fork failed");
+    if (pid == 0) {
+      int devnull = ::open("/dev/null", O_RDWR);
+      if (devnull >= 0) {
+        ::dup2(devnull, STDIN_FILENO);
+        ::dup2(devnull, STDOUT_FILENO);
+        ::dup2(devnull, STDERR_FILENO);
+        if (devnull > 2) ::close(devnull);
+      }
+      std::vector<char*> cargv;
+      for (auto& s : argv) cargv.push_back(s.data());
+      cargv.push_back(nullptr);
+      ::execv(cargv[0], cargv.data());
+      ::_exit(127);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      return std::unexpected("extraction command failed");
+    }
+    return {};
+  };
+
+  if (format_is_squashfs(insp->format)) {
+    auto bin = which_in_path("unsquashfs");
+    if (!bin) return std::unexpected("'unsquashfs' (squashfs-tools) is required for full extraction");
+    if (auto ok = run_sync_quiet({
+            bin->string(),
+            "-f", "-n", "-no-xattrs",
+            "-o", std::to_string(*insp->payload_offset),
+            "-d", out_dir.string(),
+            app_path.string(),
+        });
+        !ok) {
+      return std::unexpected("unsquashfs extraction failed");
+    }
+  } else if (format_is_dwarfs(insp->format)) {
+    auto dw = which_in_path("dwarfsextract");
+    if (!dw) return std::unexpected("'dwarfsextract' is required to extract DwarFS AppImages");
+    fs::create_directories(out_dir, ec);
+    if (auto ok = run_sync_quiet({
+            dw->string(),
+            "-i", app_path.string(),
+            "-o", out_dir.string(),
+            "-O", std::to_string(*insp->payload_offset),
+        });
+        !ok) {
+      return std::unexpected("dwarfsextract extraction failed");
+    }
+  } else {
+    return std::unexpected("extraction is supported for SquashFS and DwarFS AppImages");
+  }
+
+  return ExtractReport{
+      .target = label,
+      .output_dir = out_dir.string(),
+      .format = std::string(format_to_str(insp->format)),
+  };
 }
 
 std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::string_view kind) {

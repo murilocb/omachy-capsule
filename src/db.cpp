@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <fstream>
 
 namespace capsule {
 
@@ -220,6 +221,14 @@ Json AppView::to_json() const {
   j["update_available"] = update_available;
   j["can_rollback"] = can_rollback;
   j["file_exists"] = file_exists;
+  Json acts = Json::array();
+  for (const auto& a : actions) {
+    Json aj = Json::object();
+    aj["id"] = a.id;
+    aj["name"] = a.name;
+    acts.push_back(std::move(aj));
+  }
+  j["actions"] = std::move(acts);
   return j;
 }
 
@@ -799,12 +808,32 @@ std::expected<AppView, std::string> Database::build_app_view(AppRecord app,
   std::error_code ec;
   v.can_rollback = app.backup_path.has_value() && fs::is_regular_file(*app.backup_path, ec);
   v.file_exists = fs::is_regular_file(app.file_path, ec);
+  if (fs::is_regular_file(app.desktop_path, ec)) {
+    std::ifstream din(app.desktop_path);
+    if (din) {
+      std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+      if (auto df = DesktopFile::parse(txt); df) {
+        v.actions = df->list_actions();
+      }
+    }
+  }
   v.running = !running_pids.empty();
   v.pids = std::move(running_pids);
   v.app = std::move(app);
   v.update_source = std::move(*src);
   v.launch_profile = std::move(*prof);
   return v;
+}
+
+std::optional<std::string> Database::latest_checked_at() const {
+  StmtGuard g;
+  if (sqlite3_prepare_v2(conn_, "SELECT MAX(last_checked_at) FROM update_sources", -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::nullopt;
+  }
+  if (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    return col_opt_text(g.stmt, 0);
+  }
+  return std::nullopt;
 }
 
 std::vector<LegacyAppEntry> parse_legacy_glasschan_ini(std::string_view content) {

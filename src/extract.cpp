@@ -80,6 +80,7 @@ ExtractedAppImage make_synthetic_fallback(const fs::path& path,
   out.inspection = inspection;
   out.desktop = DesktopFile::synthetic(name, slug);
   out.synthetic_fallback = true;
+  out.suggested_source = detect_suggested_source(out.desktop, std::nullopt, inspection.parsed_upd_info);
   out.warnings = std::move(warnings);
   return out;
 }
@@ -182,13 +183,22 @@ extract_squashfs_in_process(const fs::path& path, uint64_t offset, const ElfInsp
   icon_cands.insert(icon_cands.end(), root_icons.begin(), root_icons.end());
 
   std::optional<SanitizedIcon> chosen_icon;
+  uint64_t best_score = 0;
+  std::vector<std::string> seen_icons;
   for (const auto& cand : icon_cands) {
+    if (std::find(seen_icons.begin(), seen_icons.end(), cand) != seen_icons.end()) continue;
+    seen_icons.push_back(cand);
     auto bytes = sq->read_file(cand, kMaxPngBytes);
     if (!bytes) continue;
     auto san = sanitize_icon(*bytes);
     if (san) {
-      chosen_icon = std::move(*san);
-      break;
+      uint64_t score = icon_quality_score(*san);
+      if (!chosen_icon || score > best_score) {
+        best_score = score;
+        chosen_icon = std::move(*san);
+        // Stop immediately on SVG or >= 256x256 PNG (plenty sharp for any HiDPI scale)
+        if (score >= 256ULL * 256ULL) break;
+      }
     } else {
       warnings.push_back("rejected icon " + cand + ": " + san.error());
     }
@@ -200,6 +210,10 @@ extract_squashfs_in_process(const fs::path& path, uint64_t offset, const ElfInsp
   out.desktop_filename = std::move(chosen_fname);
   out.icon = std::move(chosen_icon);
   out.synthetic_fallback = synthetic;
+  out.suggested_source = detect_suggested_source(
+      out.desktop,
+      out.desktop_filename ? std::optional<std::string_view>(*out.desktop_filename) : std::nullopt,
+      insp.parsed_upd_info);
   out.warnings = std::move(warnings);
   return out;
 }
@@ -261,11 +275,16 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
   }
 
   std::optional<SanitizedIcon> icon;
+  uint64_t best_score = 0;
   for (const auto& ic : icons) {
     if (auto bytes = read_bounded_file(ic, kMaxPngBytes); bytes) {
       if (auto san = sanitize_icon(*bytes); san) {
-        icon = std::move(*san);
-        break;
+        uint64_t score = icon_quality_score(*san);
+        if (!icon || score > best_score) {
+          best_score = score;
+          icon = std::move(*san);
+          if (score >= 256ULL * 256ULL) break;
+        }
       }
     }
   }
@@ -282,6 +301,10 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
     out.synthetic_fallback = true;
   }
   out.icon = std::move(icon);
+  out.suggested_source = detect_suggested_source(
+      out.desktop,
+      out.desktop_filename ? std::optional<std::string_view>(*out.desktop_filename) : std::nullopt,
+      insp.parsed_upd_info);
   return out;
 }
 
@@ -372,6 +395,119 @@ extract_dwarfs_sandboxed(const fs::path& path, uint64_t offset, const ElfInspect
 
 } // namespace
 
+std::optional<SuggestedSource> detect_suggested_source(
+    const DesktopFile& desktop,
+    std::optional<std::string_view> desktop_filename,
+    const std::optional<ParsedUpdInfo>& upd_info) {
+  auto from_upd = [](const ParsedUpdInfo& p, std::string origin) -> std::optional<SuggestedSource> {
+    if (p.transport == "gh-releases-zsync" && p.owner && p.repo) {
+      std::optional<std::string> glob = p.filename_glob;
+      if (glob && glob->ends_with(".zsync")) glob->resize(glob->size() - 6);
+      return SuggestedSource{
+          .kind = "github",
+          .repo = *p.owner + "/" + *p.repo,
+          .filename_glob = glob,
+          .origin = std::move(origin),
+      };
+    }
+    if (p.transport == "zsync" && p.zsync_url && p.zsync_url->starts_with("https://")) {
+      return SuggestedSource{
+          .kind = "zsync",
+          .url = *p.zsync_url,
+          .origin = std::move(origin),
+      };
+    }
+    return std::nullopt;
+  };
+
+  if (upd_info) {
+    if (auto s = from_upd(*upd_info, "upd_info"); s) return s;
+  }
+
+  if (auto desk_upd = desktop.get("X-AppImage-UpdateInformation"); desk_upd) {
+    if (auto parsed = parse_upd_info(*desk_upd); parsed) {
+      if (auto s = from_upd(*parsed, "desktop_upd_info"); s) return s;
+    }
+  }
+
+  // Check Homepage / URL / X-AppImage-Homepage pointing to GitHub/GitLab/Codeberg
+  auto extract_url_repo = [](std::string_view raw) -> std::optional<SuggestedSource> {
+    std::string s = trim_ascii(raw);
+    std::string low = to_lower_ascii(s);
+    for (auto [prefix, kind] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"https://github.com/", "github"},
+             {"https://www.github.com/", "github"},
+             {"https://gitlab.com/", "gitlab"},
+             {"https://codeberg.org/", "codeberg"},
+         }) {
+      if (!low.starts_with(prefix)) continue;
+      std::string_view rest = std::string_view(s).substr(prefix.size());
+      size_t q = rest.find_first_of("?#");
+      if (q != std::string_view::npos) rest = rest.substr(0, q);
+      size_t s1 = rest.find('/');
+      if (s1 == std::string_view::npos || s1 == 0) continue;
+      std::string_view owner = rest.substr(0, s1);
+      std::string_view rem = rest.substr(s1 + 1);
+      size_t s2 = rem.find('/');
+      std::string repo(s2 == std::string_view::npos ? rem : rem.substr(0, s2));
+      if (repo.ends_with(".git")) repo.resize(repo.size() - 4);
+      if (!repo.empty()) {
+        return SuggestedSource{
+            .kind = std::string(kind),
+            .repo = std::string(owner) + "/" + repo,
+            .origin = "desktop_homepage",
+        };
+      }
+    }
+    return std::nullopt;
+  };
+
+  for (std::string_view key : {"Homepage", "X-AppImage-Homepage", "URL"}) {
+    if (auto val = desktop.get(key); val) {
+      if (auto s = extract_url_repo(*val); s) return s;
+    }
+  }
+
+  // Reverse-DNS StartupWMClass or desktop filename (e.g. io.github.benjamimgois.goverlay)
+  auto parse_rdns = [](std::string_view id) -> std::optional<SuggestedSource> {
+    std::string clean = trim_ascii(id);
+    if (clean.ends_with(".desktop")) clean.resize(clean.size() - 8);
+    std::string low = to_lower_ascii(clean);
+    for (auto [prefix, kind] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"io.github.", "github"},
+             {"org.codeberg.", "codeberg"},
+             {"com.gitlab.", "gitlab"},
+         }) {
+      if (!low.starts_with(prefix)) continue;
+      std::string_view rest = std::string_view(clean).substr(prefix.size());
+      size_t dot = rest.find('.');
+      if (dot != std::string_view::npos && dot > 0 && dot + 1 < rest.size()) {
+        std::string owner(rest.substr(0, dot));
+        std::string repo(rest.substr(dot + 1));
+        if (repo.find('.') == std::string::npos) {
+          return SuggestedSource{
+              .kind = std::string(kind),
+              .repo = owner + "/" + repo,
+              .origin = "reverse_dns",
+          };
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  if (auto wm = desktop.get("StartupWMClass"); wm) {
+    if (auto s = parse_rdns(*wm); s) return s;
+  }
+  if (desktop_filename) {
+    if (auto s = parse_rdns(*desktop_filename); s) return s;
+  }
+  if (auto ic = desktop.get("Icon"); ic) {
+    if (auto s = parse_rdns(*ic); s) return s;
+  }
+  return std::nullopt;
+}
+
 Json AppImagePreview::to_json() const {
   Json j = Json::object();
   j["file_path"] = file_path;
@@ -402,6 +538,18 @@ Json AppImagePreview::to_json() const {
     j["parsed_upd_info"] = std::move(u);
   } else {
     j["parsed_upd_info"] = nullptr;
+  }
+
+  if (suggested_source) {
+    Json ss = Json::object();
+    ss["kind"] = suggested_source->kind;
+    ss["repo"] = Json::from_optional(suggested_source->repo);
+    ss["url"] = Json::from_optional(suggested_source->url);
+    ss["filename_glob"] = Json::from_optional(suggested_source->filename_glob);
+    ss["origin"] = suggested_source->origin;
+    j["suggested_source"] = std::move(ss);
+  } else {
+    j["suggested_source"] = nullptr;
   }
 
   Json w = Json::array();
@@ -444,6 +592,7 @@ AppImagePreview ExtractedAppImage::to_preview(const fs::path& path) const {
   p.synthetic_fallback = synthetic_fallback;
   p.upd_info = inspection.upd_info;
   p.parsed_upd_info = inspection.parsed_upd_info;
+  p.suggested_source = suggested_source;
   p.warnings = warnings;
   return p;
 }

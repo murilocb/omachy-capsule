@@ -40,12 +40,17 @@ Commands:
   status                            Show system and library status counts
   preview <FILE|REPO>               Inspect a local AppImage or GitHub/GitLab/Codeberg repo
   integrate <SOURCE> [opts]         Integrate a local .AppImage, https:// URL, or owner/repo
-  launch <TARGET> [--new-instance]  Launch app or focus its Hyprland window
+  launch <TARGET> [--new-instance] [--action <ID>]
+                                    Launch app, Desktop Action, or focus its Hyprland window
   quit <TARGET>                     Gracefully stop running processes for an AppImage
   check [TARGET] [--notify]         Check for updates in parallel with ETag caching
   update [TARGET | --all] [opts]    Download, verify, and atomically update
   rollback <TARGET>                 Restore previous version backup atomically
-  remove <TARGET> [--trash|--delete-file]
+  remove <TARGET> [--trash|--delete-file] [--clean-data]
+                                    Unintegrate app, optionally trashing binary and app data
+  inspect-data <TARGET>             Show sandbox and XDG config/cache directories for an app
+  extract <TARGET> [--output <DIR>] Extract AppImage contents to a directory without executing it
+  doctor [--fix] [--refresh-icons]  Verify and repair .desktop files, icons, symlinks, and orphans
   source <TARGET> [opts]            Inspect or edit update source
   config <TARGET> [opts]            Inspect or edit launch profile, wrapper, autostart, favorite
   set-icon <TARGET> <IMAGE>         Install a sanitized custom PNG/SVG icon for an app
@@ -212,6 +217,11 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
                 << "Icon:       " << (preview.has_icon ? "found (sanitized)" : "none") << "\n"
                 << "Fallback:   " << (preview.synthetic_fallback ? "true" : "false") << "\n";
       if (preview.upd_info) std::cout << "UpdInfo:    " << *preview.upd_info << "\n";
+      if (preview.suggested_source) {
+        std::cout << "Suggested:  " << preview.suggested_source->kind << ":"
+                  << preview.suggested_source->repo.value_or(preview.suggested_source->url.value_or(""))
+                  << " (" << preview.suggested_source->origin << ")\n";
+      }
       for (const auto& w : preview.warnings) std::cout << "Warning:    " << w << "\n";
     }
     return {};
@@ -290,6 +300,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     payload["apps_total_bytes"] = storage.apps_total_bytes;
     payload["backups_count"] = static_cast<uint64_t>(storage.backups_count);
     payload["backups_total_bytes"] = storage.backups_total_bytes;
+    payload["last_checked_at"] = Json::from_optional(db.latest_checked_at());
     payload["fuse2_available"] = has_fuse2();
     payload["bwrap_available"] = which_in_path("bwrap").has_value();
     payload["dwarfsextract_available"] = which_in_path("dwarfsextract").has_value();
@@ -411,13 +422,20 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   if (cmd == "launch") {
     std::string target;
     bool new_instance = false;
+    std::optional<std::string> action_id;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--new-instance") new_instance = true;
-      else if (target.empty()) target = args[i];
+      else if (args[i] == "--action") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        action_id = *v;
+      } else if (target.empty()) target = args[i];
       else passthrough.push_back(args[i]);
     }
-    if (target.empty()) return std::unexpected("usage: capsule launch <TARGET> [--new-instance] [-- args...]");
-    auto focused = launch_app(paths, db, target, new_instance, passthrough);
+    if (target.empty()) return std::unexpected("usage: capsule launch <TARGET> [--new-instance] [--action <ID>] [-- args...]");
+    auto focused = launch_app(
+        paths, db, target, new_instance, passthrough,
+        action_id ? std::optional<std::string_view>(*action_id) : std::nullopt);
     if (!focused) return std::unexpected(focused.error());
     if (*focused && json) {
       Json o = Json::object();
@@ -565,15 +583,16 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
 
   if (cmd == "remove") {
     std::string target;
-    bool trash = false, del = false;
+    bool trash = false, del = false, clean_data = false;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--trash") trash = true;
       else if (args[i] == "--delete-file") del = true;
+      else if (args[i] == "--clean-data") clean_data = true;
       else if (target.empty()) target = args[i];
     }
-    if (target.empty()) return std::unexpected("usage: capsule remove <TARGET> [--trash|--delete-file]");
+    if (target.empty()) return std::unexpected("usage: capsule remove <TARGET> [--trash|--delete-file] [--clean-data]");
     if (trash && del) return std::unexpected("--trash and --delete-file are mutually exclusive");
-    auto rec = remove_app(paths, db, target, del, trash);
+    auto rec = remove_app(paths, db, target, del, trash, clean_data);
     if (!rec) return std::unexpected(rec.error());
     if (json) {
       Json o = Json::object();
@@ -581,9 +600,91 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       o["name"] = rec->name;
       o["trashed"] = trash;
       o["deleted_file"] = del;
+      o["cleaned_data"] = clean_data;
       print_json_ok(o);
     } else {
-      std::cout << "Removed " << rec->name << " (" << rec->id << ")\n";
+      std::cout << "Removed " << rec->name << " (" << rec->id << ")"
+                << (clean_data ? " and cleaned app data" : "") << "\n";
+    }
+    return {};
+  }
+
+  if (cmd == "inspect-data") {
+    if (args.size() < 2) return std::unexpected("usage: capsule inspect-data <TARGET>");
+    auto app = db.find_app_by_target(args[1]);
+    if (!app) return std::unexpected(app.error());
+    if (!*app) return std::unexpected("AppImage '" + args[1] + "' not found");
+    auto dirs = discover_app_data_dirs(paths, **app);
+    uint64_t total = 0;
+    Json arr = Json::array();
+    for (const auto& d : dirs) {
+      total += d.size_bytes;
+      Json item = Json::object();
+      item["path"] = d.path;
+      item["kind"] = d.kind;
+      item["size_bytes"] = d.size_bytes;
+      arr.push_back(std::move(item));
+    }
+    if (json) {
+      Json o = Json::object();
+      o["app_id"] = (*app)->id;
+      o["dirs"] = std::move(arr);
+      o["total_bytes"] = total;
+      print_json_ok(o);
+    } else if (dirs.empty()) {
+      std::cout << "No app data or sandbox directories detected for " << (*app)->name << ".\n";
+    } else {
+      for (const auto& d : dirs) {
+        std::cout << "[" << d.kind << "] " << d.path << " (" << (d.size_bytes / 1024) << " KiB)\n";
+      }
+    }
+    return {};
+  }
+
+  if (cmd == "extract") {
+    std::string target;
+    std::optional<fs::path> output_dir;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--output" || args[i] == "-o") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        output_dir = expand_tilde(*v, paths.home_dir);
+      } else if (target.empty()) {
+        target = args[i];
+      }
+    }
+    if (target.empty()) return std::unexpected("usage: capsule extract <TARGET|FILE> [--output <DIR>]");
+    auto rep = extract_appimage_to_dir(paths, db, target, output_dir);
+    if (!rep) return std::unexpected(rep.error());
+    if (json) {
+      print_json_ok(rep->to_json());
+    } else {
+      std::cout << "Extracted " << rep->target << " (" << rep->format << ") -> " << rep->output_dir << "\n";
+    }
+    return {};
+  }
+
+  if (cmd == "doctor") {
+    bool fix = false;
+    bool refresh_icons = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--fix") fix = true;
+      else if (args[i] == "--refresh-icons") refresh_icons = true;
+      else return std::unexpected("unknown option for doctor: " + args[i]);
+    }
+    auto rep = run_doctor(paths, db, fix, refresh_icons);
+    if (!rep) return std::unexpected(rep.error());
+    if (json) {
+      print_json_ok(rep->to_json());
+    } else if (rep->issues.empty()) {
+      std::cout << "Library healthy: no issues found.\n";
+    } else {
+      for (const auto& iss : rep->issues) {
+        std::cout << (iss.fixed ? "[FIXED] " : "[ISSUE] ") << iss.app_id << " (" << iss.kind
+                  << "): " << iss.message << "\n";
+      }
+      std::cout << "Summary: " << rep->issues.size() << " issue(s), " << rep->fixed_count
+                << " fixed, " << rep->unfixable_count << " remaining.\n";
     }
     return {};
   }
