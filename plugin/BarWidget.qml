@@ -7,7 +7,8 @@ import qs.Ui
 import "lib/Store.js" as Store
 
 // Bar widget for Capsule: crisp package glyph + installed AppImage count,
-// urgent tint when updates are ready, and DropArea for .AppImage files.
+// urgent tint when updates are ready, drag-and-drop .AppImage preview,
+// and host for the bar-anchored KeyboardPanel (Panel.qml).
 BarWidget {
   id: root
   moduleName: "io.github.murilocb.capsule"
@@ -16,7 +17,6 @@ BarWidget {
   property int updateCount: 0
   property int runningCount: 0
   property bool hasActiveJob: false
-  property bool popoutSwitchClosing: false
   property var unsubscribe: null
   property string probeStdout: ""
 
@@ -29,36 +29,38 @@ BarWidget {
     directory: Qt.resolvedUrl("i18n")
   }
 
-  function shellHost() {
-    return bar && bar.shell ? bar.shell : null
-  }
+  // ---- Anchored KeyboardPanel host contract (matches omarchy.clock) -------
+  readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
+  readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
 
-  readonly property bool opened: {
-    var host = shellHost()
-    return host && typeof host.isPluginOpen === "function"
-      ? host.isPluginOpen(moduleName) === true
-      : false
-  }
-
-  function open() {
-    var host = shellHost()
-    if (host) host.summon(moduleName, "{}")
+  function open(payloadJson) {
+    if (panelLoader.item) panelLoader.item.open(payloadJson || "{}")
   }
 
   function close() {
-    var host = shellHost()
-    if (host) host.hide(moduleName)
+    if (panelLoader.item) panelLoader.item.close()
   }
 
   function togglePanel() {
-    var host = shellHost()
-    if (host) host.toggle(moduleName, "{}")
+    if (panelLoader.item) panelLoader.item.toggle()
   }
 
   function closeForPopoutSwitch() {
-    popoutSwitchClosing = true
-    close()
-    Qt.callLater(function() { root.popoutSwitchClosing = false })
+    if (panelLoader.item && panelLoader.item.closeForPopoutSwitch) {
+      panelLoader.item.closeForPopoutSwitch()
+    } else {
+      close()
+    }
+  }
+
+  function injectPanel() {
+    var target = panelLoader.item
+    if (!target) return
+    if ("bar" in target) target.bar = root.bar
+    if ("settings" in target) target.settings = root.settings
+    if ("anchorItem" in target) target.anchorItem = button
+    if ("hostWidget" in target) target.hostWidget = root
+    if ("manifest" in target && root.manifest) target.manifest = root.manifest
   }
 
   function syncFromStore() {
@@ -90,6 +92,39 @@ BarWidget {
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
+
+  onBarChanged: injectPanel()
+  onSettingsChanged: injectPanel()
+
+  Loader {
+    id: panelLoader
+    active: true
+    source: Qt.resolvedUrl("Panel.qml")
+    visible: false
+    onLoaded: {
+      root.injectPanel()
+      Qt.callLater(root.injectPanel)
+    }
+  }
+
+  ShellIpc {
+    target: "io.github.murilocb.capsule"
+
+    function open(): void { root.open("{}") }
+    function close(): void { root.close() }
+    function show(): void { root.open("{}") }
+    function hide(): void { root.close() }
+    function toggle(): void { root.togglePanel() }
+    function refresh(): string {
+      if (panelLoader.item && panelLoader.item.requestRefresh) panelLoader.item.requestRefresh()
+      else {
+        var svc = Store.service()
+        if (svc) { svc.refreshList(); svc.refreshStatus() }
+      }
+      return "ok"
+    }
+    function list(): string { return JSON.stringify(Store.data.items || []) }
+  }
 
   WidgetButton {
     id: button
@@ -148,10 +183,7 @@ BarWidget {
     onDropped: function(drop) {
       var candidate = Store.parseDropUrls(drop.urls)
       if (!candidate) return
-      var host = root.shellHost()
-      if (host) {
-        host.summon(root.moduleName, JSON.stringify({ dropPath: candidate }))
-      }
+      root.open(JSON.stringify({ dropPath: candidate }))
     }
   }
 

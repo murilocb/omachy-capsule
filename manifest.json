@@ -2,18 +2,16 @@
   "schemaVersion": 1,
   "id": "io.github.murilocb.capsule",
   "name": "Capsule",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "author": "Murilo Colussi",
   "license": "MIT",
   "description": "AppImage manager for Omarchy written in C++23: native SquashFS & DwarFS inspection, parallel ETag update checks, zsync delta updates, instant rollback, Hyprland window focus, Bubblewrap sandboxing, and live bar status.",
   "kinds": [
     "bar-widget",
-    "panel",
     "service"
   ],
   "entryPoints": {
     "barWidget": "plugin/BarWidget.qml",
-    "panel": "plugin/Panel.qml",
     "service": "plugin/Service.qml"
   },
   "barWidget": {

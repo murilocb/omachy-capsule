@@ -3,22 +3,23 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
-import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "lib/Store.js" as Store
 
 // Capsule AppImage manager panel for Omarchy 4.x.
-// Purpose-built 2-pane Master-Detail + Dedicated Views (Library, Add, Settings)
-// using native qs.Ui primitives (BorderSurface, CursorSurface, PanelSectionHeader,
-// Toggle, Button, TextField, EdgeMist). Long-running work lives in Service.qml.
+// Hosted by BarWidget.qml inside Omarchy's native bar-anchored KeyboardPanel
+// so it grows right out of the Capsule bar icon and morphs with sibling panels.
 Panel {
   id: root
   moduleName: "io.github.murilocb.capsule"
   ipcTarget: "io.github.murilocb.capsule"
   manageIpc: false
 
+  property var anchorItem: null
+  property var hostWidget: null
+  readonly property var barIdentity: hostWidget || root
   property var shell: null
   property var manifest: null
   property string omarchyPath: Quickshell.env("OMARCHY_PATH") || ""
@@ -40,7 +41,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.3.1"
+  property string expectedVersion: "0.3.2"
   property string noticeText: ""
   property string errorText: ""
 
@@ -247,7 +248,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.3.1"
+    expectedVersion = Store.data.expectedVersion || "0.3.2"
     noticeText = Store.data.notice || ""
     errorText = Store.data.error || ""
     if (noticeText !== "") noticeClearTimer.restart()
@@ -405,17 +406,6 @@ Panel {
     }
   }
 
-  ShellIpc {
-    target: root.moduleName
-    function open(): void { root.open("{}") }
-    function close(): void { root.close() }
-    function show(): void { root.open("{}") }
-    function hide(): void { root.close() }
-    function toggle(): void { root.toggle() }
-    function refresh(): string { root.requestRefresh(); return "ok" }
-    function list(): string { return JSON.stringify(root.items) }
-  }
-
   Process {
     id: pickProc
     stdout: SplitParser {
@@ -495,72 +485,23 @@ Panel {
     }
   }
 
-  PanelWindow {
-    id: panelWin
-    visible: root.opened && !root.pickingFile
-    anchors {
-      top: !root.pinned
-      bottom: !root.pinned
-      left: !root.pinned
-      right: !root.pinned
-    }
-    implicitWidth: root.pinned ? card.width + Style.gapsOut * 2 : 0
-    implicitHeight: root.pinned ? card.height + Style.gapsOut * 2 : 0
-    color: "transparent"
-    exclusionMode: ExclusionMode.Ignore
+  KeyboardPanel {
+    id: panel
+    anchorItem: root.anchorItem
+    owner: root.barIdentity
+    bar: root.bar
+    open: root.opened && !root.pickingFile
+    yielding: root.pinned
+    centerOnBar: false
+    padding: Style.spacing.panelPadding
+    focusTarget: root.activeView === "add" ? addInputField : searchField
+    contentWidth: panel.fittedContentWidth(Style.space(780))
+    contentHeight: panel.fittedContentHeight(Style.space(550))
 
-    WlrLayershell.namespace: "io.github.murilocb.capsule"
-    WlrLayershell.layer: root.pinned ? WlrLayer.Top : WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: (root.opened && !root.pickingFile)
-      ? (root.pinned ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.Exclusive)
-      : WlrKeyboardFocus.None
-
-    // Scrim backdrop when unpinned
-    Rectangle {
+    Item {
+      id: contentRoot
       anchors.fill: parent
-      visible: !root.pinned
-      color: Util.alpha(Commons.Color.background, 0.48)
-    }
-
-    MouseArea {
-      anchors.fill: parent
-      visible: !root.pinned
-      acceptedButtons: Qt.AllButtons
-      onClicked: root.close()
-    }
-
-    BorderSurface {
-      id: card
-      anchors.centerIn: parent
       clip: true
-      readonly property real availW: (root.pinned || panelWin.width <= 0)
-        ? ((panelWin.screen ? panelWin.screen.width : 1920) - Style.gapsOut * 2)
-        : (panelWin.width - Style.gapsOut * 2)
-      readonly property real availH: (root.pinned || panelWin.height <= 0)
-        ? ((panelWin.screen ? panelWin.screen.height : 1080) - Style.gapsOut * 4)
-        : (panelWin.height - Style.gapsOut * 4)
-
-      width: Math.min(Style.space(840), Math.max(Style.space(520), availW))
-      height: Math.min(Style.space(600), Math.max(Style.space(380), availH))
-      color: Commons.Color.popups.background
-      borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
-      radius: Style.cornerRadius
-      padding: Style.spacing.panelPadding
-
-      scale: (root.opened && !root.pickingFile) ? 1.0 : 0.97
-      Behavior on scale {
-        NumberAnimation {
-          duration: Style.duration(160)
-          easing.type: Easing.Bezier
-          easing.bezierCurve: Style.easeOut
-        }
-      }
-
-      MouseArea {
-        anchors.fill: parent
-        acceptedButtons: Qt.AllButtons
-        onClicked: {}
-      }
 
       DropArea {
         anchors.fill: parent
@@ -603,7 +544,6 @@ Panel {
       ColumnLayout {
         id: mainColumn
         anchors.fill: parent
-        anchors.margins: card.padding
         spacing: Style.space(10)
 
         // ==== TOP NAVIGATION BAR ===========================================
