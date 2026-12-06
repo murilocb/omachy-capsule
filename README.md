@@ -45,15 +45,15 @@ ctest --test-dir build-asan --output-on-failure
 ### Option 1 — Via `omarchy plugin add`
 
 ```bash
-omarchy plugin add https://github.com/murilocb/capsule.git --enable
+omarchy plugin add https://github.com/murilocb/omachy-capsule.git --enable
 ~/.config/omarchy/plugins/io.github.murilocb.capsule/install.sh --import-legacy --register-mime
 ```
 
 ### Option 2 — From a local clone
 
 ```bash
-git clone https://github.com/murilocb/capsule.git
-cd capsule
+git clone https://github.com/murilocb/omachy-capsule.git
+cd omachy-capsule
 ./install.sh
 # Optional flags:
 #   --dev-link        symlink plugin for development

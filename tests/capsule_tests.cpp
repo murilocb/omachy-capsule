@@ -399,6 +399,7 @@ TEST_CASE(updater_arch_and_sha256sums) {
       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *MyApp-x86_64.AppImage\n";
   EXPECT(parse_sha256sums_for_file(sums, "MyApp-x86_64.AppImage") ==
          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+  EXPECT(normalize_version("auth-v4.4.27", "auth-v") == normalize_version("4.4.27", "auth-v"));
 }
 
 TEST_CASE(sqlite_cli_lifecycle_rollback_trash_and_symlink_safety) {

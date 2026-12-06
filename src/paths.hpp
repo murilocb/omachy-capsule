@@ -56,6 +56,7 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path);
 std::string sha256_bytes(std::span<const uint8_t> data);
 std::string sha1_bytes(std::span<const uint8_t> data);
 std::string now_iso();
-std::string normalize_version(std::string_view v);
+std::string normalize_version(std::string_view v,
+                              std::optional<std::string_view> tag_prefix = std::nullopt);
 
 } // namespace capsule

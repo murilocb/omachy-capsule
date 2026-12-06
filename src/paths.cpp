@@ -313,8 +313,15 @@ std::string now_iso() {
   return buf;
 }
 
-std::string normalize_version(std::string_view v) {
+std::string normalize_version(std::string_view v, std::optional<std::string_view> tag_prefix) {
   std::string s = trim_ascii(v);
+  if (tag_prefix && !tag_prefix->empty()) {
+    std::string sl = to_lower_ascii(s);
+    std::string pl = to_lower_ascii(*tag_prefix);
+    if (sl.starts_with(pl)) {
+      s.erase(0, tag_prefix->size());
+    }
+  }
   if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(s.begin());
   return to_lower_ascii(s);
 }

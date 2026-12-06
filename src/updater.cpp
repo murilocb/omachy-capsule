@@ -35,9 +35,13 @@ bool is_valid_sha256_hex(std::string_view s) {
   return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
 }
 
-bool is_newer_or_different(const std::optional<std::string>& current, std::string_view available) {
+bool is_newer_or_different(const std::optional<std::string>& current,
+                           std::string_view available,
+                           const std::optional<std::string>& tag_prefix) {
   if (!current || trim_ascii(*current).empty()) return true;
-  return normalize_version(*current) != normalize_version(available);
+  std::optional<std::string_view> tp =
+      tag_prefix ? std::optional<std::string_view>(*tag_prefix) : std::nullopt;
+  return normalize_version(*current, tp) != normalize_version(available, tp);
 }
 
 bool matches_arch(std::string_view low, AppImageArch arch) {
@@ -402,7 +406,7 @@ CheckItemResult check_single_app(const HttpClient& client,
     // HTTP 304 Not Modified
     src.last_error.reset();
     bool avail = src.available_version.has_value() &&
-                 is_newer_or_different(app.version, *src.available_version);
+                 is_newer_or_different(app.version, *src.available_version, src.tag_prefix);
     item.status = avail ? "update_available" : "not_modified";
     item.available_version = src.available_version;
     item.available_url = src.available_url;
@@ -415,7 +419,7 @@ CheckItemResult check_single_app(const HttpClient& client,
   const auto& r = **resolved;
   src.last_error.reset();
   if (r.etag) src.etag = r.etag;
-  bool has_update = is_newer_or_different(app.version, r.version);
+  bool has_update = is_newer_or_different(app.version, r.version, src.tag_prefix);
   if (has_update) {
     src.available_version = r.version;
     src.available_url = r.download_url;

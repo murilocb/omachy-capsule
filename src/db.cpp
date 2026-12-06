@@ -732,10 +732,14 @@ std::expected<AppView, std::string> Database::build_app_view(AppRecord app,
   if (!prof) return std::unexpected(prof.error());
 
   AppView v;
+  std::optional<std::string_view> tp =
+      (src->has_value() && (*src)->tag_prefix)
+          ? std::optional<std::string_view>(*(*src)->tag_prefix)
+          : std::nullopt;
   v.update_available =
       src->has_value() && (*src)->available_version.has_value() &&
       (!app.version.has_value() ||
-       normalize_version(*app.version) != normalize_version(*(*src)->available_version));
+       normalize_version(*app.version, tp) != normalize_version(*(*src)->available_version, tp));
 
   std::error_code ec;
   v.can_rollback = app.backup_path.has_value() && fs::is_regular_file(*app.backup_path, ec);
