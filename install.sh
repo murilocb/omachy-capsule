@@ -16,21 +16,31 @@ _BIN_STAGE=""
 _PLUGIN_STAGE=""
 _PLUGIN_BACKUP_ROOT=""
 _PLUGIN_HAD_EXISTING=false
+_PLUGIN_INSTALL_VERIFIED=false
 
 cleanup_on_exit() {
   if [ -n "${_BIN_STAGE}" ] && [ -e "${_BIN_STAGE}" ]; then
     rm -f "${_BIN_STAGE}" || true
   fi
+
   if [ -n "${_PLUGIN_STAGE}" ] && [ -e "${_PLUGIN_STAGE}" ]; then
     rm -rf "${_PLUGIN_STAGE}" || true
   fi
+
   if [ -n "${_PLUGIN_BACKUP_ROOT}" ] && [ -d "${_PLUGIN_BACKUP_ROOT}" ]; then
-    if [ "${_PLUGIN_HAD_EXISTING}" = true ] && [ ! -e "${PLUGIN_DIR}" ] && [ ! -L "${PLUGIN_DIR}" ]; then
-      if [ -e "${_PLUGIN_BACKUP_ROOT}/prev" ] || [ -L "${_PLUGIN_BACKUP_ROOT}/prev" ]; then
-        mv "${_PLUGIN_BACKUP_ROOT}/prev" "${PLUGIN_DIR}" || true
+    if [ "${_PLUGIN_INSTALL_VERIFIED}" = true ]; then
+      rm -rf "${_PLUGIN_BACKUP_ROOT}" || true
+    elif [ "${_PLUGIN_HAD_EXISTING}" = true ] && { [ -e "${_PLUGIN_BACKUP_ROOT}/prev" ] || [ -L "${_PLUGIN_BACKUP_ROOT}/prev" ]; }; then
+      if [ ! -e "${PLUGIN_DIR}" ] && [ ! -L "${PLUGIN_DIR}" ] && \
+         mv -T --update=none-fail "${_PLUGIN_BACKUP_ROOT}/prev" "${PLUGIN_DIR}" 2>/dev/null; then
+        rmdir "${_PLUGIN_BACKUP_ROOT}" 2>/dev/null || true
+      else
+        echo "Warning: plugin install failed and ${PLUGIN_DIR} could not be restored automatically." >&2
+        echo "Your previous plugin backup is preserved at: ${_PLUGIN_BACKUP_ROOT}/prev" >&2
       fi
+    else
+      rmdir "${_PLUGIN_BACKUP_ROOT}" 2>/dev/null || true
     fi
-    rm -rf "${_PLUGIN_BACKUP_ROOT}" || true
   fi
 }
 trap cleanup_on_exit EXIT
@@ -66,7 +76,7 @@ done
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
-    echo "Missing required build tool: $1 (install with: sudo pacman -S --needed cmake ninja gcc pkgconf)" >&2
+    echo "Missing required build tool: $1 (please install cmake, ninja, gcc, and pkgconf)" >&2
     exit 1
   fi
 }
@@ -107,27 +117,41 @@ install_plugin_dir() {
     cp "${REPO_DIR}/CMakeLists.txt" "${_PLUGIN_STAGE}/CMakeLists.txt"
     cp -r "${REPO_DIR}/plugin" "${_PLUGIN_STAGE}/plugin"
     cp -r "${REPO_DIR}/src" "${_PLUGIN_STAGE}/src"
+    if [ ! -f "${_PLUGIN_STAGE}/manifest.json" ] || [ ! -d "${_PLUGIN_STAGE}/plugin" ]; then
+      echo "Error: staged plugin verification failed" >&2
+      return 1
+    fi
   fi
 
-  # Back up any existing installation before replacing it; cleanup_on_exit restores on failure.
+  # Back up any existing installation using collision-refusing move before replacing it.
   if [ -e "${PLUGIN_DIR}" ] || [ -L "${PLUGIN_DIR}" ]; then
     _PLUGIN_HAD_EXISTING=true
     _PLUGIN_BACKUP_ROOT="$(mktemp -d "${plugins_parent}/.capsule-backup-XXXXXX")"
-    mv "${PLUGIN_DIR}" "${_PLUGIN_BACKUP_ROOT}/prev"
+    mv -T --update=none-fail "${PLUGIN_DIR}" "${_PLUGIN_BACKUP_ROOT}/prev"
   fi
 
+  # Place the new installation without clobbering any concurrent collision.
   if [ "${SYMLINK_PLUGIN}" = true ]; then
-    ln -s "${REPO_DIR}" "${PLUGIN_DIR}"
+    ln -s -T "${REPO_DIR}" "${PLUGIN_DIR}"
+    if [ ! -L "${PLUGIN_DIR}" ] || [ ! -f "${PLUGIN_DIR}/manifest.json" ] || [ ! -d "${PLUGIN_DIR}/plugin" ]; then
+      echo "Error: symlink verification failed at ${PLUGIN_DIR}" >&2
+      return 1
+    fi
   else
-    mv "${_PLUGIN_STAGE}" "${PLUGIN_DIR}"
+    mv -T --update=none-fail "${_PLUGIN_STAGE}" "${PLUGIN_DIR}"
     _PLUGIN_STAGE=""
+    if [ ! -f "${PLUGIN_DIR}/manifest.json" ] || [ ! -d "${PLUGIN_DIR}/plugin" ]; then
+      echo "Error: installed plugin verification failed at ${PLUGIN_DIR}" >&2
+      return 1
+    fi
   fi
 
-  # Replacement succeeded; remove temporary backup.
+  _PLUGIN_INSTALL_VERIFIED=true
+
+  # Replacement verified; remove temporary backup.
   if [ -n "${_PLUGIN_BACKUP_ROOT}" ] && [ -d "${_PLUGIN_BACKUP_ROOT}" ]; then
     rm -rf "${_PLUGIN_BACKUP_ROOT}"
     _PLUGIN_BACKUP_ROOT=""
-    _PLUGIN_HAD_EXISTING=false
   fi
 }
 
