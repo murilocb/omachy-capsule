@@ -38,7 +38,7 @@ Fast, hardened **AppImage manager** and **Omarchy 4.x Quickshell plugin** (`io.g
   - `wl-clipboard` (`wl-copy`) — copy CLI / SHA-256 buttons
   - `libnotify` (`notify-send`) — desktop update notifications
 
-### Building from source (fallback if prebuilt release binary is not used)
+### Building from source (used by `install.sh` and 1-click CLI setup)
 - `cmake`, `ninja`, `gcc` (C++23), `pkgconf`
 
 ## Installation
@@ -56,7 +56,7 @@ Then either click **Build & install CLI** inside the Capsule panel, or run:
 ~/.config/omarchy/plugins/io.github.murilocb.capsule/install.sh --binary-only
 ```
 
-On `x86_64` Linux, `install.sh` automatically downloads the SHA-256 verified release binary from GitHub Releases and falls back to compiling locally from source if needed (pass `--from-source` to force local compilation).
+`install.sh` compiles the C++23 CLI directly from the reviewed local checkout using CMake + Ninja and installs `~/.local/bin/capsule` atomically (without downloading remote executables). Prebuilt `x86_64` binaries with `SHA256SUMS` are also published on [GitHub Releases](https://github.com/murilocb/omachy-capsule/releases) for optional manual inspection and installation.
 
 ### From a Local Clone
 
@@ -65,7 +65,7 @@ git clone https://github.com/murilocb/omachy-capsule.git
 cd omachy-capsule
 ./install.sh
 # Useful flags:
-#   --from-source     compile locally with CMake + Ninja instead of downloading a release binary
+#   --binary-only     build and install ~/.local/bin/capsule only
 #   --dev-link        symlink plugin directory for local development
 #   --import-legacy   sync ~/AppImages and import legacy apps.ini update sources
 #   --register-mime   register Capsule as default desktop handler for .AppImage files
