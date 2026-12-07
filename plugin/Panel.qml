@@ -112,6 +112,7 @@ Panel {
   readonly property color fgDim: Util.alpha(Commons.Color.popups.text, 0.65)
   readonly property color fgFaint: Util.alpha(Commons.Color.popups.text, 0.45)
   readonly property color accentCol: Commons.Color.accent
+  readonly property color warningCol: Commons.Color.warning
   readonly property color urgentCol: Commons.Color.urgent
   readonly property color okCol: Commons.Color.accent
   readonly property color borderHairline: Util.alpha(Commons.Color.popups.text, 0.12)
@@ -651,7 +652,7 @@ Panel {
 
           Item { Layout.fillWidth: true }
 
-          // Urgent Update-All button when updates exist
+          // Update-All button when updates exist
           Button {
             visible: !root.cliMissing && root.updateCount > 0
             iconText: "󰇚"
@@ -660,8 +661,8 @@ Panel {
             fontSize: Style.font.caption
             horizontalPadding: Style.space(9)
             verticalPadding: Style.space(4)
-            foreground: root.urgentCol
-            accent: root.urgentCol
+            foreground: root.warningCol
+            accent: root.warningCol
             bordered: true
             onClicked: {
               var svc = Store.service()
@@ -683,9 +684,9 @@ Panel {
           }
 
           PanelActionButton {
-            iconText: "󰇚"
+            iconText: "󰔪"
             tooltipText: root.checking ? strings.t("panel.checking") : strings.t("panel.checkUpdates")
-            foreground: root.checking ? root.accentCol : (root.updateCount > 0 ? root.urgentCol : root.fg)
+            foreground: root.checking ? root.accentCol : (root.updateCount > 0 ? root.warningCol : root.fg)
             hoverColor: root.accentCol
             enabled: !root.checking && !root.cliMissing
             onClicked: {
@@ -1022,8 +1023,8 @@ Panel {
                   verticalPadding: Style.space(3)
                   bordered: true
                   selected: root.activeFilter === "updates"
-                  foreground: root.urgentCol
-                  accent: root.urgentCol
+                  foreground: root.warningCol
+                  accent: root.warningCol
                   onClicked: {
                     root.activeFilter = root.activeFilter === "updates" ? "all" : "updates"
                     root.selectedIndex = 0
@@ -1225,7 +1226,7 @@ Panel {
                                 textFormat: Text.PlainText
                                 font.family: root.fontFam
                                 font.pixelSize: Style.font.bodySmall
-                                color: root.urgentCol
+                                color: root.warningCol
                               }
                             }
 
@@ -1459,7 +1460,7 @@ Panel {
                       font.family: root.fontFam
                       font.pixelSize: Style.font.caption
                       font.weight: Font.DemiBold
-                      color: root.urgentCol
+                      color: root.warningCol
                     }
                   }
                 }
@@ -1554,8 +1555,8 @@ Panel {
                     horizontalPadding: Style.space(10)
                     verticalPadding: Style.space(5)
                     bordered: true
-                    foreground: root.urgentCol
-                    accent: root.urgentCol
+                    foreground: root.warningCol
+                    accent: root.warningCol
                     onClicked: {
                       var svc = Store.service()
                       if (svc && root.selectedApp) {
@@ -1649,11 +1650,16 @@ Panel {
                           foreground: root.fg
                         }
 
-                        Flow {
+                        GridLayout {
                           Layout.fillWidth: true
-                          spacing: Style.space(6)
+                          columns: 2
+                          columnSpacing: Style.space(6)
+                          rowSpacing: Style.space(6)
 
                           Button {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: "󰐊"
                             iconSize: Style.font.caption
                             text: strings.t("menu.newInstance")
@@ -1673,6 +1679,9 @@ Panel {
                             model: (root.selectedApp && root.selectedApp.actions) ? root.selectedApp.actions : []
                             delegate: Button {
                               required property var modelData
+                              Layout.fillWidth: true
+                              Layout.preferredWidth: 1
+                              leftAlign: true
                               iconText: "󰐊"
                               iconSize: Style.font.caption
                               text: modelData.name || modelData.id
@@ -1691,7 +1700,10 @@ Panel {
 
                           Button {
                             visible: root.selectedApp && !!root.selectedApp.update_source
-                            iconText: "󰑐"
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
+                            iconText: "󰔪"
                             iconSize: Style.font.caption
                             text: strings.t("menu.checkUpdate")
                             fontSize: Style.font.caption
@@ -1706,6 +1718,9 @@ Panel {
 
                           Button {
                             visible: root.selectedReleaseUrl !== ""
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: "󰌹"
                             iconSize: Style.font.caption
                             text: strings.t("menu.openRelease")
@@ -1721,6 +1736,9 @@ Panel {
                           }
 
                           Button {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: "󰉋"
                             iconSize: Style.font.caption
                             text: strings.t("menu.openFolder")
@@ -1736,6 +1754,9 @@ Panel {
                           }
 
                           Button {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: "󰝰"
                             iconSize: Style.font.caption
                             text: strings.t("menu.extract")
@@ -1751,6 +1772,9 @@ Panel {
                           }
 
                           Button {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: "󰆏"
                             iconSize: Style.font.caption
                             text: strings.t("menu.copyCli")
@@ -1766,6 +1790,9 @@ Panel {
 
                           Button {
                             visible: root.selectedApp && !!root.selectedApp.sha256
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: "󰆏"
                             iconSize: Style.font.caption
                             text: strings.t("menu.copySha")
@@ -1781,6 +1808,9 @@ Panel {
 
                           Button {
                             visible: root.selectedApp && !!root.selectedApp.can_rollback && !root.selectedJob
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: "󰕌"
                             iconSize: Style.font.caption
                             text: strings.t("menu.rollback")
@@ -1795,6 +1825,9 @@ Panel {
                           }
 
                           Button {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: (root.selectedApp && root.selectedApp.hidden) ? "󰈈" : "󰈉"
                             iconSize: Style.font.caption
                             text: (root.selectedApp && root.selectedApp.hidden) ? strings.t("menu.unhide") : strings.t("menu.hide")
@@ -1910,17 +1943,22 @@ Panel {
                           foreground: root.fg
                         }
 
-                        Flow {
+                        GridLayout {
                           Layout.fillWidth: true
-                          spacing: Style.space(6)
+                          columns: 2
+                          columnSpacing: Style.space(6)
+                          rowSpacing: Style.space(6)
 
                           Button {
                             readonly property bool armed: root.selectedApp && root.confirmRemoveId === root.selectedApp.id
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: armed ? "󰄬" : "󰆴"
                             iconSize: Style.font.caption
                             text: armed ? strings.t("menu.confirmRemove") : strings.t("menu.remove")
                             fontSize: Style.font.caption
-                            horizontalPadding: Style.space(10)
+                            horizontalPadding: Style.space(9)
                             verticalPadding: Style.space(5)
                             foreground: root.urgentCol
                             accent: root.urgentCol
@@ -1942,11 +1980,14 @@ Panel {
 
                           Button {
                             readonly property bool armed: root.selectedApp && root.confirmCleanId === root.selectedApp.id
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftAlign: true
                             iconText: armed ? "󰄬" : "󰆴"
                             iconSize: Style.font.caption
                             text: armed ? strings.t("menu.confirmClean") : strings.t("menu.removeClean")
                             fontSize: Style.font.caption
-                            horizontalPadding: Style.space(10)
+                            horizontalPadding: Style.space(9)
                             verticalPadding: Style.space(5)
                             foreground: root.urgentCol
                             accent: root.urgentCol

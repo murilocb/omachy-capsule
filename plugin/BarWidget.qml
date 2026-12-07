@@ -7,7 +7,7 @@ import qs.Ui
 import "lib/Store.js" as Store
 
 // Bar widget for Capsule: crisp package glyph + installed AppImage count,
-// urgent tint when updates are ready, drag-and-drop .AppImage preview,
+// warning tint when updates are ready, drag-and-drop .AppImage preview,
 // and host for the bar-anchored KeyboardPanel (Panel.qml).
 BarWidget {
   id: root
@@ -72,12 +72,12 @@ BarWidget {
   }
 
   readonly property color baseFg: bar && bar.barForeground ? bar.barForeground : Commons.Color.foreground
-  readonly property color baseUrgent: bar && bar.urgent ? bar.urgent : Commons.Color.urgent
+  readonly property color baseWarning: Commons.Color.warning
   readonly property string barFontFamily: bar && bar.fontFamily ? bar.fontFamily : Style.font.family
 
   readonly property color glyphColor: dropHover
     ? Commons.Color.accent
-    : (updateCount > 0 ? baseUrgent : (hasActiveJob ? Commons.Color.accent : baseFg))
+    : (updateCount > 0 ? baseWarning : (hasActiveJob ? Commons.Color.accent : baseFg))
 
   readonly property string tooltipLabel: {
     if (dropHover) return strings.t("bar.dropHint")
@@ -132,7 +132,7 @@ BarWidget {
     bar: root.bar
     fixedWidth: root.vertical ? -1 : Math.max(Style.bar.iconSlot, contentRow.implicitWidth + Style.space(12))
     active: root.opened || root.updateCount > 0
-    activeColor: root.updateCount > 0 ? root.baseUrgent : Commons.Color.accent
+    activeColor: root.updateCount > 0 ? root.baseWarning : Commons.Color.accent
     useActiveColor: root.updateCount > 0
     hasVisualContent: true
     tooltipText: root.tooltipLabel
