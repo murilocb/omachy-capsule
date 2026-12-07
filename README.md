@@ -68,13 +68,10 @@ Then either click **Build & install CLI** inside the Capsule panel, or run:
 
 `install.sh` compiles the C++23 CLI directly from the reviewed local checkout using CMake + Ninja and installs `~/.local/bin/capsule` atomically (without downloading remote executables). Prebuilt `x86_64` binaries with `SHA256SUMS` are also published on [GitHub Releases](https://github.com/murilocb/omachy-capsule/releases) for optional manual inspection and installation.
 
-### From a Local Clone
+### Optional Installer Flags
 
 ```bash
-git clone https://github.com/murilocb/omachy-capsule.git
-cd omachy-capsule
-./install.sh
-# Useful flags:
+~/.config/omarchy/plugins/io.github.murilocb.capsule/install.sh [OPTIONS]
 #   --binary-only     build and install ~/.local/bin/capsule only
 #   --dev-link        symlink plugin directory for local development
 #   --import-legacy   sync ~/AppImages and import legacy apps.ini update sources
