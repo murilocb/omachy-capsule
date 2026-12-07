@@ -4,6 +4,16 @@
 
 Fast, hardened **AppImage manager** and **Omarchy 4.x Quickshell plugin** (`io.github.murilocb.capsule`), written in **C++23 + CMake + QML** using native Arch/Linux system libraries.
 
+## Quick Install (Omarchy)
+
+```bash
+omarchy plugin add https://github.com/murilocb/omachy-capsule --enable && \
+~/.config/omarchy/plugins/io.github.murilocb.capsule/install.sh --binary-only && \
+omarchy bar put io.github.murilocb.capsule --section right
+```
+
+> Prefer the UI? Run `omarchy plugin add https://github.com/murilocb/omachy-capsule --enable`, place Capsule on your bar, and click **Build & install CLI** directly inside the panel.
+
 ## Highlights
 
 - **Anchored Omarchy Bar Widget & 2-Pane Panel**:
