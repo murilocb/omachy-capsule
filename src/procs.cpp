@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <charconv>
 #include <csignal>
+#include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -62,7 +64,8 @@ bool path_starts_with(const fs::path& p, const fs::path& prefix) {
 std::optional<std::string> match_pid_to_app(
     const fs::path& proc_dir,
     const std::map<fs::path, std::string>& by_canonical,
-    const std::vector<std::pair<fs::path, std::string>>& mount_to_app) {
+    const std::vector<std::pair<fs::path, std::string>>& mount_to_app,
+    std::string& env_buf) {
   std::error_code ec;
   fs::path exe = fs::read_symlink(proc_dir / "exe", ec);
   if (!ec) {
@@ -79,27 +82,55 @@ std::optional<std::string> match_pid_to_app(
     }
   }
 
-  std::ifstream env_in(proc_dir / "environ", std::ios::binary);
-  if (env_in) {
-    std::string buf((std::istreambuf_iterator<char>(env_in)), std::istreambuf_iterator<char>());
-    size_t pos = 0;
-    while (pos < buf.size()) {
-      size_t end = buf.find('\0', pos);
-      std::string_view entry = (end == std::string::npos) ? std::string_view(buf).substr(pos)
-                                                          : std::string_view(buf).substr(pos, end - pos);
-      if (entry.starts_with("APPIMAGE=")) {
-        fs::path ap(std::string(entry.substr(9)));
-        if (auto it = by_canonical.find(ap); it != by_canonical.end()) return it->second;
-        fs::path canon = fs::canonical(ap, ec);
-        if (!ec) {
-          if (auto it = by_canonical.find(canon); it != by_canonical.end()) return it->second;
+  // Fast bounded POSIX read of /proc/<pid>/environ (avoids stream overhead across hundreds of PIDs).
+  constexpr size_t kMaxEnvironBytes = 128 * 1024;
+  int fd = ::open((proc_dir / "environ").c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    env_buf.clear();
+    char chunk[16384];
+    ssize_t n = 0;
+    while (env_buf.size() < kMaxEnvironBytes && (n = ::read(fd, chunk, sizeof(chunk))) > 0) {
+      size_t take = std::min(static_cast<size_t>(n), kMaxEnvironBytes - env_buf.size());
+      env_buf.append(chunk, take);
+    }
+    ::close(fd);
+    if (env_buf.find("APPIMAGE=") != std::string::npos) {
+      size_t pos = 0;
+      while (pos < env_buf.size()) {
+        size_t end = env_buf.find('\0', pos);
+        std::string_view entry = (end == std::string::npos) ? std::string_view(env_buf).substr(pos)
+                                                            : std::string_view(env_buf).substr(pos, end - pos);
+        if (entry.starts_with("APPIMAGE=")) {
+          fs::path ap(std::string(entry.substr(9)));
+          if (auto it = by_canonical.find(ap); it != by_canonical.end()) return it->second;
+          fs::path canon = fs::canonical(ap, ec);
+          if (!ec) {
+            if (auto it = by_canonical.find(canon); it != by_canonical.end()) return it->second;
+          }
         }
+        if (end == std::string::npos) break;
+        pos = end + 1;
       }
-      if (end == std::string::npos) break;
-      pos = end + 1;
     }
   }
   return std::nullopt;
+}
+
+bool pid_still_matches_app(uint32_t pid, const fs::path& appimage_path) {
+  std::error_code ec;
+  fs::path canon = fs::canonical(appimage_path, ec);
+  if (ec) canon = appimage_path;
+  std::map<fs::path, std::string> by_canonical;
+  by_canonical[canon] = "target";
+  std::string base = canon.filename().string();
+  std::vector<std::pair<fs::path, std::string>> mount_to_app;
+  if (!base.empty()) {
+    for (const auto& m : read_fuse_mounts()) {
+      if (m.source_name == base) mount_to_app.emplace_back(m.mount_point, "target");
+    }
+  }
+  std::string env_buf;
+  return match_pid_to_app(fs::path("/proc") / std::to_string(pid), by_canonical, mount_to_app, env_buf).has_value();
 }
 
 } // namespace
@@ -130,12 +161,14 @@ find_running_for_apps(const std::vector<AppRecord>& apps) {
   }
 
   uint32_t my_pid = static_cast<uint32_t>(::getpid());
+  std::string env_buf;
+  env_buf.reserve(8192);
   for (const auto& entry : fs::directory_iterator("/proc", ec)) {
     std::string name = entry.path().filename().string();
     uint32_t pid = 0;
     auto r = std::from_chars(name.data(), name.data() + name.size(), pid);
     if (r.ec != std::errc{} || r.ptr != name.data() + name.size() || pid == my_pid) continue;
-    if (auto app_id = match_pid_to_app(entry.path(), by_canonical, mount_to_app); app_id) {
+    if (auto app_id = match_pid_to_app(entry.path(), by_canonical, mount_to_app, env_buf); app_id) {
       result[*app_id].push_back(pid);
     }
   }
@@ -161,8 +194,7 @@ bool quit_app(const fs::path& appimage_path, std::chrono::milliseconds grace) {
   if (initial.empty()) return false;
 
   for (uint32_t pid : initial) {
-    auto verify = find_running_pids(appimage_path);
-    if (std::find(verify.begin(), verify.end(), pid) != verify.end()) {
+    if (pid_still_matches_app(pid, appimage_path)) {
       ::kill(static_cast<pid_t>(pid), SIGTERM);
     }
   }
@@ -175,8 +207,7 @@ bool quit_app(const fs::path& appimage_path, std::chrono::milliseconds grace) {
 
   auto survivors = find_running_pids(appimage_path);
   for (uint32_t pid : survivors) {
-    auto verify = find_running_pids(appimage_path);
-    if (std::find(verify.begin(), verify.end(), pid) != verify.end()) {
+    if (pid_still_matches_app(pid, appimage_path)) {
       ::kill(static_cast<pid_t>(pid), SIGKILL);
     }
   }

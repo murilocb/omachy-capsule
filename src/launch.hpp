@@ -11,6 +11,7 @@
 namespace capsule {
 
 bool has_fuse2();
+bool is_valid_env_key(std::string_view k);
 std::vector<std::string> split_shell_words(std::string_view input);
 
 /// Launches an integrated AppImage (or focuses its Hyprland window if already running).

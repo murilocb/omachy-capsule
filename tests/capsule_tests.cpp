@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <netinet/in.h>
+#include <sstream>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -276,6 +277,22 @@ TEST_CASE(icon_png_and_svg_sanitization) {
   std::string xxe = R"(<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>)";
   EXPECT(!sanitize_icon(std::span<const uint8_t>(
              reinterpret_cast<const uint8_t*>(xxe.data()), xxe.size())).has_value());
+
+  // Quoted '>' in an attribute must not terminate tag parsing before stripping event handlers
+  std::string quoted_gt =
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg"><rect title="a>b" onload="evil()" href = "https://evil.example/x.png" width="10" height="10"/></svg>)SVG";
+  auto san_gt = sanitize_icon(std::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(quoted_gt.data()), quoted_gt.size()));
+  EXPECT(san_gt.has_value());
+  std::string clean_gt(san_gt->bytes.begin(), san_gt->bytes.end());
+  EXPECT(clean_gt.find("onload") == std::string::npos);
+  EXPECT(clean_gt.find("evil.example") == std::string::npos);
+
+  // CSS @import in <style> must be rejected
+  std::string css_import =
+      R"SVG(<svg xmlns="http://www.w3.org/2000/svg"><style>@import url("https://evil.example/a.css");</style></svg>)SVG";
+  EXPECT(!sanitize_icon(std::span<const uint8_t>(
+             reinterpret_cast<const uint8_t*>(css_import.data()), css_import.size())).has_value());
 }
 
 TEST_CASE(squashfs_symlink_escape_blocked) {
@@ -293,6 +310,10 @@ TEST_CASE(ssrf_blocks_private_and_http) {
   EXPECT(!validate_url_policy("https://[::1]/a.AppImage", false).has_value());
   EXPECT(!validate_url_policy("https://user:pass@github.com/a", false).has_value());
   EXPECT(!validate_url_policy("https://localhost/a", false).has_value());
+  // IPv6 transition/embedded private IPv4 ranges (NAT64, 6to4, IPv4-compatible)
+  EXPECT(!validate_url_policy("https://[64:ff9b::127.0.0.1]/a.AppImage", false).has_value());
+  EXPECT(!validate_url_policy("https://[2002:7f00:0001::1]/a.AppImage", false).has_value());
+  EXPECT(!validate_url_policy("https://[::127.0.0.1]/a.AppImage", false).has_value());
   EXPECT(validate_url_policy("https://1.1.1.1/a.AppImage", false).has_value());
 }
 
@@ -513,10 +534,18 @@ TEST_CASE(repo_input_parser) {
   auto cb = parse_repo_input("https://codeberg.org/owner/repo");
   EXPECT(cb.has_value() && cb->kind == "codeberg" && cb->repo == "owner/repo");
 
-  // Direct AppImage download URLs & local paths must NOT match as repo specs
+  // Direct AppImage download URLs, local paths & malformed repo slugs must NOT match
   EXPECT(!parse_repo_input("https://github.com/a/b/releases/download/v1/app.AppImage").has_value());
   EXPECT(!parse_repo_input("/home/user/Downloads/app.AppImage").has_value());
   EXPECT(!parse_repo_input("./app.AppImage").has_value());
+  EXPECT(!parse_repo_input("github:../evil").has_value());
+  EXPECT(!parse_repo_input("github:owner/repo?foo=bar").has_value());
+  EXPECT(!parse_repo_input("gitlab:group/../escape").has_value());
+  EXPECT(is_valid_repo_slug("owner/repo", false));
+  EXPECT(is_valid_repo_slug("group/sub/repo", true));
+  EXPECT(!is_valid_repo_slug("group/sub/repo", false));
+  EXPECT(!is_valid_repo_slug("owner/..", false));
+  EXPECT(!is_valid_repo_slug("owner/repo#frag", false));
 }
 
 TEST_CASE(v02_favorites_autostart_icon_cleanup_and_export_import) {
@@ -970,17 +999,99 @@ TEST_CASE(profile_import_and_actions) {
   EXPECT(db.get_app(a.id)->value().custom_name == "changed" && db.get_update_source(a.id).value());
   run_cli({"import",bundle},p,json).value();
   EXPECT(!db.get_app(a.id)->value().custom_name && !db.get_update_source(a.id).value());
-  std::ofstream(bundle) << R"({"apps":[{"id":"sample","launch_profile":{"custom_wrapper":"/usr/bin/env","autostart":true},"update_source":{"kind":"github","repo":"a/b","allow_unverified":true}}]})";
+  std::ofstream(bundle) << R"({"apps":[{"id":"sample","launch_profile":{"custom_wrapper":"/usr/bin/env","autostart":true,"env":{"FOO":"visible-val","BAD=KEY":"drop"}},"update_source":{"kind":"github","repo":"a/b","allow_unverified":true}}]})";
+  {
+    std::ostringstream cap;
+    auto* old_buf = std::cout.rdbuf(cap.rdbuf());
+    bool j = false;
+    auto prev_ok = run_cli({"--json", "preview-import", bundle}, p, j);
+    std::cout.rdbuf(old_buf);
+    EXPECT(prev_ok.has_value());
+    auto env_json = Json::parse(cap.str());
+    EXPECT(env_json.has_value());
+    const Json* apps = env_json->find("data") ? env_json->find("data")->find("apps") : nullptr;
+    EXPECT(apps && apps->is_array() && apps->as_array().size() == 1);
+    const Json* prof = apps->as_array()[0].find("profile");
+    EXPECT(prof && prof->is_object());
+    const Json* env = prof->find("env");
+    EXPECT(env && env->is_object());
+    EXPECT(env->get_string("FOO") == "visible-val");
+    EXPECT(env->find("BAD=KEY") == nullptr);
+  }
   run_cli({"import",bundle},p,json).value();
   EXPECT(db.get_launch_profile(a.id)->custom_wrapper.empty());
+  EXPECT(db.get_launch_profile(a.id)->env.empty());
   EXPECT(!fs::exists(*p.autostart_file_for(a.id)));
   EXPECT(!db.get_update_source(a.id)->value().allow_unverified);
+  run_cli({"import",bundle,"--include-launch"},p,json).value();
+  EXPECT(db.get_launch_profile(a.id)->env.at("FOO") == "visible-val");
+  EXPECT(db.get_launch_profile(a.id)->env.count("BAD=KEY") == 0);
   auto df = DesktopFile::parse("[Desktop Entry]\nName=A\nX-AppImage-Version=1.0\n[Desktop Action Edit]\nExec=AppRun --edit \"two words\"\n").value();
   ExtractedAppImage image{.desktop=df};
   EXPECT(image.to_preview(file).version == "1.0");
   df.rewrite_for_capsule("/bin/capsule","demo",file,std::nullopt,std::nullopt);
   auto words = split_shell_words(df.list_actions()[0].extra_args);
   EXPECT(words.size()==2 && words[1]=="two words");
+}
+
+TEST_CASE(security_hardening_and_batch_queries) {
+  // Desktop Exec quoting must escape literal '%' as '%%'
+  EXPECT(quote_exec_arg("100%safe") == "\"100%%safe\"");
+
+  // SquashFS reader must reject crafted header with uint64 offset overflow without crashing
+  {
+    TempDir tmp;
+    fs::path bad_sq = tmp.path / "bad.sqfs";
+    std::vector<uint8_t> hdr(128, 0);
+    // magic 'hsqs'
+    hdr[0] = 'h'; hdr[1] = 's'; hdr[2] = 'q'; hdr[3] = 's';
+    uint32_t inodes = 1, bsize = 131072;
+    uint16_t comp = 1, blog = 17, ver_maj = 4, ver_min = 0;
+    uint64_t bytes_used = 128;
+    uint64_t huge = UINT64_MAX - 8;
+    std::memcpy(hdr.data() + 4, &inodes, 4);
+    std::memcpy(hdr.data() + 12, &bsize, 4);
+    std::memcpy(hdr.data() + 20, &comp, 2);
+    std::memcpy(hdr.data() + 22, &blog, 2);
+    std::memcpy(hdr.data() + 28, &ver_maj, 2);
+    std::memcpy(hdr.data() + 30, &ver_min, 2);
+    std::memcpy(hdr.data() + 40, &bytes_used, 8);
+    std::memcpy(hdr.data() + 64, &huge, 8); // inode_table_start near UINT64_MAX
+    std::ofstream f(bad_sq, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    f.close();
+    auto reader = SquashfsReader::open(bad_sq, 16);
+    EXPECT(!reader.has_value());
+  }
+
+  // CLI source/import validation rejects non-https URLs and path-traversal repo slugs,
+  // and batch DB loaders match per-app queries
+  {
+    TempDir tmp;
+    Paths p = Paths::in_dir(tmp.path);
+    auto db = Database::open(p.db_path()).value();
+    p.ensure_dirs().value();
+    fs::create_directories(p.default_appimages_dir);
+    auto file = p.default_appimages_dir / "demo.AppImage";
+    write_synthetic_elf64(file, {65, 73, 2}, "DWARFS01", std::nullopt);
+    auto a = integrate_appimage(p, db, file, {}).value();
+    bool json = false;
+    EXPECT(!run_cli({"source", "demo", "--repo", "../escape"}, p, json).has_value());
+    EXPECT(!run_cli({"source", "demo", "--kind", "static", "--url", "http://example.com/a.AppImage"}, p, json).has_value());
+    EXPECT(run_cli({"source", "demo", "--repo", "owner/demo"}, p, json).has_value());
+    EXPECT(run_cli({"config", "demo", "--gamemode", "true"}, p, json).has_value());
+
+    auto all_src = db.get_all_update_sources().value();
+    auto all_prof = db.get_all_launch_profiles().value();
+    EXPECT(all_src.size() == 1 && all_src.at("demo").repo == "owner/demo");
+    EXPECT(all_prof.size() == 1 && all_prof.at("demo").gamemode);
+
+    // Import bundle with invalid http:// source URL or bad repo slug must record error, not store it
+    auto bad_bundle = tmp.path / "bad_bundle.json";
+    std::ofstream(bad_bundle) << R"({"apps":[{"id":"demo","update_source":{"kind":"static","url":"http://insecure.example/a.AppImage"}}]})";
+    EXPECT(run_cli({"import", bad_bundle.string()}, p, json).has_value());
+    EXPECT(db.get_update_source("demo")->value().kind == "github");
+  }
 }
 
 } // namespace
@@ -1009,6 +1120,7 @@ int main() {
   Reg_static_metadata t19;
   Reg_concurrent_initialization_and_versions t20;
   Reg_selective_cleanup_and_autostart_ownership t21;
+  Reg_security_hardening_and_batch_queries t22;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

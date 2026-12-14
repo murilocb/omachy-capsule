@@ -5,7 +5,10 @@ REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ID="io.github.murilocb.capsule"
 BIN_DIR="${HOME}/.local/bin"
 PLUGIN_DIR="${HOME}/.config/omarchy/plugins/${PLUGIN_ID}"
-BUILD_DIR="${REPO_DIR}/build"
+CACHE_ROOT="${XDG_CACHE_HOME:-${HOME}/.cache}/capsule"
+PLUGINS_ROOT="$(realpath -m "${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/plugins")"
+REAL_REPO_DIR="$(realpath -m "${REPO_DIR}")"
+BUILD_DIR=""
 
 REGISTER_MIME=false
 IMPORT_LEGACY=false
@@ -84,6 +87,37 @@ require_cmd() {
 build_from_source() {
   require_cmd cmake
   require_cmd ninja
+
+  if [ -n "${CAPSULE_BUILD_DIR:-}" ]; then
+    BUILD_DIR="${CAPSULE_BUILD_DIR}"
+  elif [ "${BINARY_ONLY}" = true ] || \
+       [ "${REAL_REPO_DIR}" = "$(realpath -m "${PLUGIN_DIR}")" ] || \
+       [[ "${REAL_REPO_DIR}" == "${PLUGINS_ROOT}/"* ]]; then
+    BUILD_DIR="${CACHE_ROOT}/build"
+  else
+    BUILD_DIR="${REPO_DIR}/build"
+  fi
+
+  if [ "${BUILD_DIR}" = "${CACHE_ROOT}/build" ]; then
+    mkdir -p "${CACHE_ROOT}"
+    chmod 700 "${CACHE_ROOT}" 2>/dev/null || true
+    if command -v flock >/dev/null 2>&1; then
+      exec 9>"${CACHE_ROOT}/build.lock"
+      flock 9
+    fi
+    if [ -L "${BUILD_DIR}" ]; then
+      echo "Error: refusing to build into symlink ${BUILD_DIR}" >&2
+      exit 1
+    fi
+    if [ -f "${BUILD_DIR}/CMakeCache.txt" ]; then
+      local cached_src
+      cached_src="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "${BUILD_DIR}/CMakeCache.txt" | head -n 1)"
+      if [ ! -f "${BUILD_DIR}/build.ninja" ] || \
+         { [ -n "${cached_src}" ] && [ "$(realpath -m "${cached_src}")" != "${REAL_REPO_DIR}" ]; }; then
+        rm -rf "${BUILD_DIR}"
+      fi
+    fi
+  fi
 
   echo "[1/2] Configuring & building capsule (C++23 Release) from local checkout..."
   cmake -S "${REPO_DIR}" -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCAPSULE_BUILD_TESTS=OFF

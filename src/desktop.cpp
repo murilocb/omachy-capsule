@@ -89,7 +89,7 @@ std::string quote_exec_arg(std::string_view arg) {
       switch (c) {
         case ' ': case '\t': case '\n': case '"': case '\'': case '\\':
         case '>': case '<': case '~': case '|': case '&': case ';':
-        case '$': case '*': case '?': case '#': case '(': case ')': case '`':
+        case '$': case '*': case '?': case '#': case '(': case ')': case '`': case '%':
           needs_quote = true;
           break;
         default: break;

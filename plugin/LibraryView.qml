@@ -1192,7 +1192,7 @@ Item {
                       } else {
                         host.confirmRemoveId = ""
                         var svc = Store.service()
-                        if (svc) svc.removeApp(host.selectedApp.id, host.selectedApp.name, true, false)
+                        if (svc) svc.removeApp(host.selectedApp.id, host.selectedApp.name, true, null)
                       }
                     }
                   }

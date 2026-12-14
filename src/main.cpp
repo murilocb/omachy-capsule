@@ -26,9 +26,13 @@ int main(int argc, char** argv) {
   std::vector<std::string> args;
   args.reserve(static_cast<size_t>(argc > 0 ? argc - 1 : 0));
   bool json_mode = false;
+  bool after_dd = false;
   for (int i = 1; i < argc; ++i) {
     std::string a(argv[i]);
-    if (a == "--json") json_mode = true;
+    if (!after_dd) {
+      if (a == "--") after_dd = true;
+      else if (a == "--json") json_mode = true;
+    }
     args.push_back(std::move(a));
   }
 

@@ -86,12 +86,18 @@ std::optional<ZsyncDownloadReport> try_delta_download(
   seed.clear();
   EVP_MD_CTX* sha1_ctx = EVP_MD_CTX_new();
   EVP_MD_CTX* sha256_ctx = EVP_MD_CTX_new();
+  if (!sha1_ctx || !sha256_ctx) {
+    if (sha1_ctx) EVP_MD_CTX_free(sha1_ctx);
+    if (sha256_ctx) EVP_MD_CTX_free(sha256_ctx);
+    return std::nullopt;
+  }
   EVP_DigestInit_ex(sha1_ctx, EVP_sha1(), nullptr);
   EVP_DigestInit_ex(sha256_ctx, EVP_sha256(), nullptr);
 
   uint64_t written = 0;
   size_t blk = 0;
   bool ok = true;
+  uint64_t seed_pos = UINT64_MAX;
 
   while (blk < num_blocks) {
     if (!matched_seed_off[blk]) {
@@ -110,15 +116,19 @@ std::optional<ZsyncDownloadReport> try_delta_download(
       blk = end;
     } else {
       size_t blk_len = static_cast<size_t>(std::min<uint64_t>(bs, control.length - written));
-      std::vector<uint8_t> bbuf(blk_len);
-      seed.seekg(static_cast<std::streamoff>(*matched_seed_off[blk]));
-      if (!seed.read(reinterpret_cast<char*>(bbuf.data()), static_cast<std::streamsize>(blk_len))) {
+      uint64_t target_off = *matched_seed_off[blk];
+      if (seed_pos != target_off) {
+        seed.seekg(static_cast<std::streamoff>(target_off));
+        seed_pos = target_off;
+      }
+      if (!seed.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(blk_len))) {
         ok = false;
         break;
       }
-      dest.write(reinterpret_cast<const char*>(bbuf.data()), static_cast<std::streamsize>(blk_len));
-      EVP_DigestUpdate(sha1_ctx, bbuf.data(), blk_len);
-      EVP_DigestUpdate(sha256_ctx, bbuf.data(), blk_len);
+      seed_pos += blk_len;
+      dest.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(blk_len));
+      EVP_DigestUpdate(sha1_ctx, buf.data(), blk_len);
+      EVP_DigestUpdate(sha256_ctx, buf.data(), blk_len);
       written += blk_len;
       reused_bytes += blk_len;
       ++blk;

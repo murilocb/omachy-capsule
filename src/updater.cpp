@@ -225,8 +225,8 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_github(
     const UpdateSource& src,
     AppImageArch arch,
     std::optional<std::string_view> github_token) {
-  if (!src.repo || src.repo->find('/') == std::string::npos) {
-    return std::unexpected("GitHub update source missing owner/repo");
+  if (!src.repo || !is_valid_repo_slug(*src.repo, false)) {
+    return std::unexpected("invalid GitHub repository (expected owner/repo)");
   }
   bool use_list = src.allow_prereleases || (src.tag_prefix && !src.tag_prefix->empty());
   std::string api_url = use_list
@@ -248,8 +248,8 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_github(
 
 std::expected<std::optional<ResolvedRelease>, std::string> resolve_forgejo(
     const HttpClient& client, const UpdateSource& src, AppImageArch arch) {
-  if (!src.repo || src.repo->find('/') == std::string::npos) {
-    return std::unexpected("Codeberg/Forgejo source missing owner/repo");
+  if (!src.repo || !is_valid_repo_slug(*src.repo, false)) {
+    return std::unexpected("invalid Codeberg/Forgejo repository (expected owner/repo)");
   }
   std::string base = (src.url && !src.url->empty()) ? *src.url : "https://codeberg.org";
   while (!base.empty() && base.back() == '/') base.pop_back();
@@ -269,7 +269,9 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_forgejo(
 
 std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
     const HttpClient& client, const UpdateSource& src, AppImageArch arch) {
-  if (!src.repo || src.repo->empty()) return std::unexpected("GitLab source missing group/project");
+  if (!src.repo || !is_valid_repo_slug(*src.repo, true)) {
+    return std::unexpected("invalid GitLab repository (expected group/project)");
+  }
   std::string base = (src.url && !src.url->empty()) ? *src.url : "https://gitlab.com";
   while (!base.empty() && base.back() == '/') base.pop_back();
   std::string encoded;
@@ -482,7 +484,7 @@ void send_update_summary_notification(
       if (devnull > 2) ::close(devnull);
     }
     std::vector<std::string> args = {
-        ns->string(), "-a", "Capsule", "-i", "software-update-available", summary, body,
+        ns->string(), "-a", "Capsule", "-i", "software-update-available", "--", summary, body,
     };
     std::vector<char*> cargv;
     for (auto& s : args) cargv.push_back(s.data());
@@ -986,6 +988,26 @@ Json RepoResolvePreview::to_json() const {
   return j;
 }
 
+bool is_valid_repo_slug(std::string_view repo, bool allow_subgroups) {
+  if (repo.empty() || repo.size() > 256) return false;
+  if (repo.front() == '/' || repo.back() == '/') return false;
+  size_t segments = 0;
+  size_t i = 0;
+  while (i < repo.size()) {
+    size_t slash = repo.find('/', i);
+    std::string_view seg = (slash == std::string_view::npos) ? repo.substr(i) : repo.substr(i, slash - i);
+    if (seg.empty() || seg == "." || seg == "..") return false;
+    for (char raw_c : seg) {
+      unsigned char c = static_cast<unsigned char>(raw_c);
+      if (!(std::isalnum(c) || c == '-' || c == '_' || c == '.')) return false;
+    }
+    ++segments;
+    if (slash == std::string_view::npos) break;
+    i = slash + 1;
+  }
+  return allow_subgroups ? (segments >= 2) : (segments == 2);
+}
+
 std::optional<RepoSpec> parse_repo_input(std::string_view raw) {
   std::string s = trim_ascii(raw);
   if (s.empty()) return std::nullopt;
@@ -1014,8 +1036,7 @@ std::optional<RepoSpec> parse_repo_input(std::string_view raw) {
     if (low.starts_with(pfx)) {
       std::string kind(pfx.substr(0, pfx.size() - 1));
       std::string rest = strip_git_slash(trim_ascii(std::string_view(s).substr(pfx.size())));
-      size_t sl = rest.find('/');
-      if (sl != std::string::npos && sl > 0 && sl + 1 < rest.size()) {
+      if (is_valid_repo_slug(rest, kind == "gitlab")) {
         return RepoSpec{.kind = kind, .repo = rest};
       }
       return std::nullopt;

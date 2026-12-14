@@ -24,7 +24,7 @@ ColumnLayout {
 
   function begin(mode, value, name) {
     if (inspect.running) return
-    if (host.cliVersion !== host.expectedVersion) return Store.setError(catalog.t("service.requireCli"))
+    if (host.cliMissing || host.cliOutdated) return Store.setError(catalog.t("service.requireCli"))
     importing = mode === "import"
     target = value
     displayName = name
@@ -42,7 +42,21 @@ ColumnLayout {
   function formatValue(value) {
     if (typeof value === "boolean") return catalog.t(value ? "review.yes" : "review.no")
     if (Array.isArray(value)) return value.join(", ") || "—"
-    return value === "" || value === null ? "—" : String(value)
+    if (value && typeof value === "object") {
+      var envLines = Store.formatReviewEnvLines(value)
+      return envLines.length ? envLines.join(", ") : "—"
+    }
+    if (value === "" || value === null) return "—"
+    var text = String(value)
+    return /[\r\n\t\x00-\x1f]/.test(text) ? JSON.stringify(text) : text
+  }
+
+  function hasLaunchProfiles() {
+    if (!page.report || !page.importing || !Array.isArray(page.report.apps)) return false
+    for (var i = 0; i < page.report.apps.length; i++) {
+      if (page.report.apps[i].installed && page.report.apps[i].profile) return true
+    }
+    return false
   }
 
   function fields(data, labels) {
@@ -76,12 +90,22 @@ ColumnLayout {
       lines.push(catalog.t("review.source") + " — " + source)
     }
     if (entry.profile) {
-      lines.push(catalog.t("review.profile") + " — " + fields(entry.profile, {
+      var profFields = fields(entry.profile, {
         autostart: "editor.autostart", custom_wrapper: "review.wrapper", args: "editor.args",
-        env: "review.env", sandbox: "editor.sandbox", manage_symlink: "review.symlink",
+        sandbox: "editor.sandbox", manage_symlink: "review.symlink",
         extract_and_run: "editor.extractAndRun", gamemode: "editor.gamemode",
         mangohud: "editor.mangohud", wayland_hint: "review.wayland", hidpi_scale: "review.hidpi"
-      }))
+      })
+      if (profFields) lines.push(catalog.t("review.profile") + " — " + profFields)
+      if (entry.profile.env !== undefined) {
+        var envLines = Store.formatReviewEnvLines(entry.profile.env)
+        if (envLines.length > 0) {
+          lines.push(catalog.t("review.env") + ":")
+          for (var j = 0; j < envLines.length; j++) lines.push("  " + envLines[j])
+        } else {
+          lines.push(catalog.t("review.env") + " = —")
+        }
+      }
     }
     return lines.join("\n")
   }
@@ -96,7 +120,10 @@ ColumnLayout {
       if (code === 0 && env.ok && env.data &&
           (page.importing ? !!env.data.sha256 : env.data.app_id === page.target)) {
         page.report = env.data
-      } else Store.setError(env.error || page.catalog.t("service.failed"))
+      } else {
+        Store.setError(env.error || page.catalog.t("service.failed"))
+        page.host.openView(page.importing ? "settings" : "library")
+      }
     }
   }
 
@@ -182,7 +209,7 @@ ColumnLayout {
 
   Toggle {
     Layout.fillWidth: true
-    visible: page.importing && !!page.report
+    visible: page.hasLaunchProfiles()
     label: catalog.t("review.launch")
     description: catalog.t("review.warning")
     checked: page.includeLaunch

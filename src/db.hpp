@@ -182,12 +182,14 @@ public:
 
   std::expected<void, std::string> upsert_update_source(const UpdateSource& src);
   std::expected<std::optional<UpdateSource>, std::string> get_update_source(std::string_view app_id) const;
+  std::expected<std::map<std::string, UpdateSource>, std::string> get_all_update_sources() const;
   std::expected<bool, std::string> delete_update_source(std::string_view app_id);
   std::expected<void, std::string> mark_notified(std::string_view app_id, std::string_view version);
   std::expected<void, std::string> clear_available_update(std::string_view app_id);
 
   std::expected<void, std::string> upsert_launch_profile(const LaunchProfile& prof);
   std::expected<LaunchProfile, std::string> get_launch_profile(std::string_view app_id) const;
+  std::expected<std::map<std::string, LaunchProfile>, std::string> get_all_launch_profiles() const;
 
   std::expected<Settings, std::string> get_settings(const Paths& paths) const;
   std::expected<void, std::string> set_setting(std::string_view key, std::string_view value);
@@ -195,6 +197,10 @@ public:
 
   std::expected<AppView, std::string> build_app_view(AppRecord app,
                                                      std::vector<uint32_t> running_pids) const;
+  AppView build_app_view(AppRecord app,
+                         std::vector<uint32_t> running_pids,
+                         std::optional<UpdateSource> src,
+                         LaunchProfile prof) const;
   std::optional<std::string> latest_checked_at() const;
 
 private:

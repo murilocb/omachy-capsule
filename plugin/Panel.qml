@@ -22,6 +22,9 @@ Panel {
   readonly property var barIdentity: hostWidget || root
   property var shell: null
   property var manifest: null
+  onManifestChanged: {
+    if (manifest && manifest.version) Store.setExpectedVersion(String(manifest.version))
+  }
   property string omarchyPath: Quickshell.env("OMARCHY_PATH") || ""
 
   readonly property string homeDir: Quickshell.env("HOME") || ""
@@ -46,11 +49,13 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.5.0"
+  property string expectedVersion: "0.5.1"
   property string noticeText: ""
   property string errorText: ""
 
-  readonly property bool cliOutdated: !cliMissing && cliVersion !== "" && expectedVersion !== "" && cliVersion !== expectedVersion
+  readonly property bool cliOutdated: !cliMissing && (typeof Store.isCliOutdated === "function"
+    ? Store.isCliOutdated(cliVersion, expectedVersion)
+    : (cliVersion !== "" && expectedVersion !== "" && cliVersion !== expectedVersion))
 
   // Navigation & interaction state (never named state/visible/enabled/width/opacity)
   property bool pinned: false
@@ -235,10 +240,19 @@ Panel {
     }
   }
 
+  function canPreviewInput(raw) {
+    if (typeof Store.canPreview === "function") return Store.canPreview(raw)
+    var input = String(raw || "").trim()
+    if (!/^https?:\/\//i.test(input)) return input.length > 0
+    return /^https:\/\/((?:www\.)?github\.com|gitlab\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+(?:\/releases)?\/?(?:[?#].*)?$/i.test(input)
+      && !/\.(appimage|zsync)(?:[?#]|$)/i.test(input)
+  }
+
   function syncFromStore() {
-    if (itemsRevision !== Store.data.itemsRevision) {
-      itemsRevision = Store.data.itemsRevision
-      libraryLoaded = itemsRevision > 0
+    var rev = typeof Store.data.itemsRevision === "number" ? Store.data.itemsRevision : Store.data.revision
+    if (itemsRevision !== rev) {
+      itemsRevision = rev
+      libraryLoaded = typeof Store.data.itemsRevision === "number" ? rev > 0 : true
       refreshingItems = true
       items = Store.data.items
       restoreSelectionById()
@@ -259,7 +273,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.5.0"
+    expectedVersion = Store.data.expectedVersion || "0.5.1"
     if (noticeText !== Store.data.notice) {
       noticeText = Store.data.notice || ""
       if (noticeText) noticeClearTimer.restart()
@@ -315,11 +329,15 @@ Panel {
     if (trimmedName !== editOrigCustomName) {
       svc.renameApp(item.id, trimmedName)
     }
-    if (editRepo.trim() !== "" || editUrl.trim() !== "") {
+    var usesRepo = editKind === "github" || editKind === "gitlab" || editKind === "codeberg" || editKind === "forgejo"
+    var usesUrl = editKind === "zsync" || editKind === "static" || editKind === "gitlab" || editKind === "forgejo"
+    var nextRepo = usesRepo ? editRepo.trim() : ""
+    var nextUrl = usesUrl ? editUrl.trim() : ""
+    if (nextRepo !== "" || nextUrl !== "") {
       svc.saveSource(item.id, item.name, {
         kind: editKind,
-        repo: editRepo.trim(),
-        url: editUrl.trim(),
+        repo: nextRepo,
+        url: nextUrl,
         glob: editGlob.trim(),
         tagPrefix: editTagPrefix.trim(),
         prereleases: editPrereleases,
@@ -411,7 +429,7 @@ Panel {
 
   function runPreview(pathOrUrl) {
     var trimmed = String(pathOrUrl || "").trim()
-    if (cliMissing || cliOutdated || !Store.canPreview(trimmed)) return
+    if (cliMissing || cliOutdated || !canPreviewInput(trimmed)) return
     if (previewLoading) {
       pendingPreview = trimmed
       return
@@ -764,7 +782,8 @@ Panel {
             Text {
               Layout.fillWidth: true
               Layout.minimumWidth: 0
-              text: strings.t("panel.outdatedBinaryHint").arg(root.cliVersion).arg(root.expectedVersion)
+              text: strings.t(root.cliBuilding ? "panel.updatingBinaryHint" : "panel.outdatedBinaryHint")
+                .arg(root.cliVersion).arg(root.expectedVersion)
               textFormat: Text.PlainText
               wrapMode: Text.WordWrap
               font.family: root.fontFam

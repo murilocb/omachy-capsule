@@ -154,8 +154,8 @@ std::expected<void, std::string> atomic_write_bytes(const fs::path& dest,
   if (ec) return std::unexpected("failed to create parent dir: " + ec.message());
 
   std::string tmpl = (dest.parent_path() / ".capsule-tmp-XXXXXX").string();
-  int fd = ::mkstemp(tmpl.data());
-  if (fd < 0) return std::unexpected("mkstemp failed: " + std::string(std::strerror(errno)));
+  int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
+  if (fd < 0) return std::unexpected("mkostemp failed: " + std::string(std::strerror(errno)));
 
   size_t off = 0;
   while (off < data.size()) {
@@ -191,14 +191,19 @@ std::expected<void, std::string> atomic_install_file(
   fs::create_directories(dest.parent_path(), ec);
   if (ec) return std::unexpected("failed to create parent dir: " + ec.message());
 
-  int src_fd = ::open(src.c_str(), O_RDONLY | O_NOFOLLOW);
+  int src_fd = ::open(src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (src_fd < 0) return std::unexpected("failed to open source " + src.string());
+  struct stat src_st{};
+  if (::fstat(src_fd, &src_st) != 0 || !S_ISREG(src_st.st_mode)) {
+    ::close(src_fd);
+    return std::unexpected("source is not a regular file: " + src.string());
+  }
 
   std::string tmpl = (dest.parent_path() / ".capsule-inst-XXXXXX").string();
-  int dst_fd = ::mkstemp(tmpl.data());
+  int dst_fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
   if (dst_fd < 0) {
     ::close(src_fd);
-    return std::unexpected("mkstemp failed");
+    return std::unexpected("mkostemp failed");
   }
 
   std::vector<uint8_t> buf(64 * 1024);
@@ -1473,6 +1478,9 @@ std::expected<ExtractReport, std::string> extract_appimage_to_dir(
   if (!fs::is_regular_file(app_path, ec)) {
     return std::unexpected("AppImage file not found: " + app_path.string());
   }
+  fs::path canon_app = fs::canonical(app_path, ec);
+  if (ec) return std::unexpected("failed to resolve AppImage path: " + app_path.string());
+  app_path = canon_app;
 
   auto insp = inspect_appimage(app_path);
   if (!insp) return std::unexpected(insp.error());
@@ -1487,6 +1495,9 @@ std::expected<ExtractReport, std::string> extract_appimage_to_dir(
     auto s = db.get_settings(paths);
     fs::path base = s ? s->resolved_appimages_dir(paths) : paths.default_appimages_dir;
     out_dir = base / "extracted" / label;
+  }
+  if (fs::is_symlink(fs::symlink_status(out_dir, ec))) {
+    return std::unexpected("refusing to extract into symlink destination: " + out_dir.string());
   }
   fs::create_directories(out_dir.parent_path(), ec);
 

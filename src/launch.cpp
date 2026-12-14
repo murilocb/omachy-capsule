@@ -13,8 +13,6 @@
 
 namespace capsule {
 
-namespace {
-
 bool is_valid_env_key(std::string_view k) {
   if (k.empty()) return false;
   for (char raw_b : k) {
@@ -23,8 +21,6 @@ bool is_valid_env_key(std::string_view k) {
   }
   return true;
 }
-
-} // namespace
 
 bool has_fuse2() {
   static constexpr const char* kCandidates[] = {
@@ -147,6 +143,7 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
     }
     argv.push_back(wrapper.string());
   } else if (prof.sandbox) {
+    if (auto ok = validate_flat_id(app.id); !ok) return std::unexpected(ok.error());
     auto bwrap = which_in_path("bwrap");
     if (!bwrap) return std::unexpected("sandbox mode requested but 'bwrap' is not installed");
     fs::path sandbox_home = paths.state_dir / "sandboxes" / app.id;

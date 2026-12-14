@@ -100,9 +100,9 @@ capsule export [--output <FILE>] [--omit-env]
 capsule import <FILE> [--dry-run] [--merge] [--include-launch] [--install] [--allow-unverified]
 ```
 
-### Upgrading to 0.5.0
+### Upgrading to 0.5.x
 
-Rebuild the CLI alongside the plugin. The panel waits for the matching CLI before starting automation. Run `capsule check` to refresh cached release information. Use `capsule doctor` to inspect legacy shortcuts and duplicate paths. After reviewing the report, `capsule doctor --fix` can migrate managed launchers to `capsule-<id>.desktop`. To unregister a duplicate without deleting the executable, use `capsule remove <ID>` without file or data flags.
+When you update Capsule through the Omarchy plugin manager, an already-installed CLI is rebuilt automatically in `~/.cache/capsule/build` from the updated plugin checkout while keeping your library accessible. If build tools are missing, the panel keeps your library usable and shows a **Rebuild CLI** button. Run `capsule check` to refresh cached release information. Use `capsule doctor` to inspect legacy shortcuts and duplicate paths. After reviewing the report, `capsule doctor --fix` can migrate managed launchers to `capsule-<id>.desktop`. To unregister a duplicate without deleting the executable, use `capsule remove <ID>` without file or data flags.
 
 - **Updates.** Bulk updates skip hidden apps and versions that cannot be ordered numerically. Review those versions individually. Direct HTTPS downloads have no trusted checksum and require `--allow-unverified`. Use this only for a source you trust.
 - **Removal.** Repeat `--data-dir` for each path selected from `inspect-data`. The broader `--clean-data` moves all matching folders to the trash. Name matches can include another application's files.

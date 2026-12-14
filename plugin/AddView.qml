@@ -82,7 +82,7 @@ Flickable {
         text: catalog.t("integrate.preview")
         fontSize: Style.font.bodySmall
         bordered: true
-        enabled: Store.canPreview(host.addSourceInput) && !host.previewLoading
+        enabled: host.canPreviewInput(host.addSourceInput) && !host.previewLoading
         onClicked: host.runPreview(host.addSourceInput)
       }
     }
@@ -179,7 +179,7 @@ Flickable {
           color: host.fgDim
         }
         Text {
-          text: catalog.t(host.addSourceInput.trim() && !Store.canPreview(host.addSourceInput) ? "integrate.direct" : "integrate.dropHint")
+          text: catalog.t(host.addSourceInput.trim() && !host.canPreviewInput(host.addSourceInput) ? "integrate.direct" : "integrate.dropHint")
           textFormat: Text.PlainText
           font.family: host.fontFam
           font.pixelSize: Style.font.bodySmall
@@ -236,7 +236,7 @@ Flickable {
         selected: true
         accent: host.accentCol
         foreground: host.accentCol
-        enabled: host.addSourceInput.trim().length > 0 && (Store.canPreview(host.addSourceInput) || host.addAllowUnverified)
+        enabled: host.addSourceInput.trim().length > 0 && (host.canPreviewInput(host.addSourceInput) || host.addAllowUnverified)
         onClicked: {
           var svc = Store.service()
           if (svc) {

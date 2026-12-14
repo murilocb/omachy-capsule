@@ -8,6 +8,7 @@
 #include <fstream>
 #include <openssl/evp.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace capsule {
 
@@ -217,7 +218,7 @@ std::optional<fs::path> which_in_path(std::string_view bin) {
     if (!dir.empty()) {
       fs::path cand = fs::path(std::string(dir)) / std::string(bin);
       std::error_code ec;
-      if (fs::is_regular_file(cand, ec)) return cand;
+      if (fs::is_regular_file(cand, ec) && ::access(cand.c_str(), X_OK) == 0) return cand;
     }
     if (sep == std::string_view::npos) break;
     start = sep + 1;

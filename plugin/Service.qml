@@ -18,20 +18,29 @@ Item {
   }
 
   property bool ready: false
+  property bool cliCompatible: false
   property bool repeatList: false
   property int retryDelay: 500
   property string refreshError: ""
   property bool restartWatcher: false
   property string watchedFolder: ""
   property bool noBackup: false
+  property bool updateErrorSeen: false
+  property string updateStderrTail: ""
   property var shell: null
   property var manifest: null
+  onManifestChanged: {
+    if (manifest && manifest.version) Store.setExpectedVersion(String(manifest.version))
+  }
   property string omarchyPath: Quickshell.env("OMARCHY_PATH") || ""
 
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string capsuleBin: homeDir + "/.local/bin/capsule"
   readonly property string pluginDir: {
-    if (manifest && manifest.__sourceDir) return String(manifest.__sourceDir)
+    if (manifest && manifest.__sourceDir) {
+      var d = String(manifest.__sourceDir)
+      return d.indexOf("file://") === 0 ? d.slice(7) : d
+    }
     return homeDir + "/.config/omarchy/plugins/io.github.murilocb.capsule"
   }
 
@@ -50,9 +59,37 @@ Item {
   property string actionLabel: ""
   property string buildOutputTail: ""
 
+  function resetTransient() {
+    if (typeof Store.resetTransientState === "function") {
+      Store.resetTransientState()
+    } else {
+      Store.setCliBuilding(false)
+      Store.setChecking(false)
+      Store.setSyncing(false)
+      if (Store.data && Store.data.activeJobs) Store.data.activeJobs = {}
+    }
+  }
+
+  function cliIsOutdated(cliVer, expVer) {
+    if (typeof Store.isCliOutdated === "function") return Store.isCliOutdated(cliVer, expVer)
+    var c = String(cliVer || "").trim()
+    var e = String(expVer || "").trim()
+    return c !== "" && e !== "" && c !== e
+  }
+
+  function setAutoAttempt(key) {
+    if (typeof Store.setAutoBuildAttemptedFor === "function") Store.setAutoBuildAttemptedFor(key)
+    else if (Store.data) Store.data.autoBuildAttemptedFor = String(key || "")
+  }
+
   // Coalesce watcher, action and panel refreshes into one process and /proc scan.
   function refreshList() {
-    if (!ready) return
+    if (!ready) {
+      if (!Store.data.cliMissing && !executableProbe.running && !statusProc.running && !buildProc.running) {
+        initialize()
+      }
+      return
+    }
     if (listProc.running) { repeatList = true; return }
     if (!refreshTimer.running) refreshTimer.start()
   }
@@ -97,11 +134,15 @@ Item {
     settingsProc.running = true
   }
 
-  function buildAndInstallCli() {
+  function buildAndInstallCli(isAuto) {
     if (buildProc.running) return
     buildOutputTail = ""
     Store.setCliBuilding(true)
-    Store.setNotice(strings.t("service.building"))
+    if (isAuto && Store.data.cliVersion && Store.data.expectedVersion) {
+      Store.setNotice(strings.t("service.updatingCli").arg(Store.data.cliVersion).arg(Store.data.expectedVersion))
+    } else {
+      Store.setNotice(strings.t("service.building"))
+    }
     buildProc.command = [pluginDir + "/install.sh", "--binary-only"]
     buildProc.running = true
   }
@@ -149,7 +190,10 @@ Item {
   function updateAll() {
     var items = Store.data.items || []
     for (var i = 0; i < items.length; i++) {
-      if (Store.canBulkUpdate(items[i])) queueUpdate(items[i].id, false)
+      var ok = typeof Store.canBulkUpdate === "function"
+        ? Store.canBulkUpdate(items[i])
+        : (!items[i].hidden && !!items[i].update_available && !items[i].version_differs)
+      if (ok) queueUpdate(items[i].id, false)
     }
   }
 
@@ -157,6 +201,8 @@ Item {
     if (updateProc.running || updateQueue.length === 0) return
     var next = updateQueue.shift()
     noBackup = false
+    updateErrorSeen = false
+    updateStderrTail = ""
     currentUpdateId = next.id
     currentUpdateAllowUnverified = next.allowUnverified
 
@@ -194,7 +240,8 @@ Item {
   }
 
   function openUrl(url) {
-    if (url && String(url).length > 0) Quickshell.execDetached(["xdg-open", String(url)])
+    var u = String(url || "").trim()
+    if (/^https:\/\//i.test(u)) Quickshell.execDetached(["xdg-open", u])
   }
 
   function copyToClipboard(text, label) {
@@ -212,9 +259,11 @@ Item {
   }
 
   function removeApp(appId, appName, moveToTrash, dataDirs) {
+    var hasDirs = Array.isArray(dataDirs) && dataDirs.length > 0
+    if (hasDirs && !cliCompatible) return Store.setError(strings.t("service.requireCli"))
     var args = [capsuleBin, "--json", "remove", appId]
     if (moveToTrash) args.push("--trash")
-    if (dataDirs) dataDirs.forEach(function(path) { args.push("--data-dir", path) })
+    if (hasDirs) dataDirs.forEach(function(path) { args.push("--data-dir", path) })
     runAction("remove", appName || appId, args)
   }
 
@@ -326,6 +375,7 @@ Item {
   }
 
   function exportLibrary(outputPath, omitEnv) {
+    if (omitEnv && !cliCompatible) return Store.setError(strings.t("service.requireCli"))
     var dest = outputPath && outputPath.length > 0 ? outputPath : (homeDir + "/capsule-library.json")
     var args = [capsuleBin, "--json", "export", "--output", dest]
     if (omitEnv) args.push("--omit-env")
@@ -333,6 +383,7 @@ Item {
   }
 
   function importLibrary(inputPath, includeLaunch, digest) {
+    if (!cliCompatible) return Store.setError(strings.t("service.requireCli"))
     if (!inputPath || !digest) return
     var args = [capsuleBin, "--json", "import", inputPath, "--expect-sha256", digest]
     if (includeLaunch) args.push("--include-launch")
@@ -358,7 +409,7 @@ Item {
   function armCheckTimer(initialDelay) {
     checkTimer.stop()
     var s = Store.data.settings
-    if (!s || !s.auto_check_enabled) return
+    if (!ready || !cliCompatible || !s || !s.auto_check_enabled) return
     var mins = initialDelay ? 2 : Math.max(5, Number(s.check_interval_minutes || 360))
     checkTimer.interval = mins * 60000
     checkTimer.restart()
@@ -368,7 +419,7 @@ Item {
     watcherRetry.stop()
     Store.setSettings(settings)
     armCheckTimer(initial)
-    restartWatcher = !!settings.watch_folder && ready
+    restartWatcher = !!settings.watch_folder && ready && cliCompatible
     if (watchProc.running) {
       if (!restartWatcher || watchedFolder !== settings.appimages_dir) watchProc.running = false
       else restartWatcher = false
@@ -391,6 +442,7 @@ Item {
 
   function initialize() {
     ready = false
+    cliCompatible = false
     retryTimer.stop()
     refreshTimer.stop()
     checkTimer.stop()
@@ -417,19 +469,26 @@ Item {
   Process {
     id: buildProc
     stdout: SplitParser {
-      onRead: function(line) { root.buildOutputTail = line }
+      onRead: function(line) {
+        var t = String(line || "").trim()
+        if (t) root.buildOutputTail = t
+      }
     }
     stderr: SplitParser {
-      onRead: function(line) { root.buildOutputTail = line }
+      onRead: function(line) {
+        var t = String(line || "").trim()
+        if (t) root.buildOutputTail = t
+      }
     }
     onExited: function(code) {
       Store.setCliBuilding(false)
       if (code === 0) {
+        root.setAutoAttempt("")
         Store.setCliMissing(false)
         Store.setNotice(strings.t("service.built"))
         root.initialize()
       } else {
-        Store.setError(strings.t("service.buildFailed").arg(root.buildOutputTail || String(code)))
+        Store.setError(strings.t("service.buildFailed").arg(root.buildOutputTail || ("exit " + String(code))))
       }
     }
   }
@@ -443,9 +502,16 @@ Item {
     onExited: function(code) {
       var env = Store.parseEnvelope(root.listStdout)
       root.listStdout = ""
-      if (code === 0 && env.ok && env.data && Array.isArray(env.data.items)) {
-        Store.setItems(env.data.items, env.data)
-        root.refreshSucceeded()
+      if (code === 0 && env.ok && env.data) {
+        if (Array.isArray(env.data.items)) {
+          Store.setItems(env.data.items, env.data)
+          root.refreshSucceeded()
+        } else if (Array.isArray(env.data)) {
+          Store.setItems(env.data)
+          root.refreshSucceeded()
+        } else {
+          root.retryRefresh(env.error)
+        }
       } else root.retryRefresh(env.error)
       if (root.repeatList) {
         root.repeatList = false
@@ -462,13 +528,28 @@ Item {
     }
     onExited: function(code) {
       var env = Store.parseEnvelope(root.statusStdout)
+      root.statusStdout = ""
       if (code !== 0 || !env.ok || !env.data || !Number.isInteger(env.data.total)) {
         root.retryRefresh(env.error)
         return
       }
       Store.setStatusMeta(env.data)
-      if (Store.data.cliVersion !== Store.data.expectedVersion) return
+      if (root.cliIsOutdated(Store.data.cliVersion, Store.data.expectedVersion)) {
+        root.cliCompatible = false
+        root.ready = true
+        root.refreshSucceeded()
+        if (env.data.settings) root.applySettings(env.data.settings, true)
+        else root.loadSettings()
+        root.refreshList()
+        var transition = Store.data.cliVersion + "->" + Store.data.expectedVersion
+        if (!buildProc.running && String(Store.data.autoBuildAttemptedFor || "") !== transition) {
+          root.setAutoAttempt(transition)
+          root.buildAndInstallCli(true)
+        }
+        return
+      }
       if (!env.data.settings) return root.retryRefresh(strings.t("service.failed"))
+      root.cliCompatible = true
       root.refreshSucceeded()
       root.ready = true
       root.applySettings(env.data.settings, true)
@@ -483,6 +564,7 @@ Item {
     }
     onExited: function(code) {
       var env = Store.parseEnvelope(root.settingsStdout)
+      root.settingsStdout = ""
       if (code === 0 && env.ok && env.data) root.applySettings(env.data, false)
       else Store.setError(env.error || strings.t("service.failed"))
     }
@@ -496,6 +578,7 @@ Item {
     onExited: function(code) {
       Store.setSyncing(false)
       var env = Store.parseEnvelope(root.syncStdout)
+      root.syncStdout = ""
       if (env.ok && env.data) {
         var added = env.data.added ? env.data.added.length : 0
         var imported = env.data.imported_legacy_sources || 0
@@ -514,6 +597,7 @@ Item {
     onExited: function(code) {
       Store.setChecking(false)
       var env = Store.parseEnvelope(root.checkStdout)
+      root.checkStdout = ""
       if (env.ok && Array.isArray(env.data)) {
         var checked = env.data.filter(function(r) { return r.status !== "no_source" })
         var errors = checked.filter(function(r) { return r.status === "error" })
@@ -533,6 +617,12 @@ Item {
   // Streaming NDJSON updater process (survives Panel close!)
   Process {
     id: updateProc
+    stderr: SplitParser {
+      onRead: function(line) {
+        var t = String(line || "").trim()
+        if (t) root.updateStderrTail = t
+      }
+    }
     stdout: SplitParser {
       onRead: function(line) {
         var trimmed = line.trim()
@@ -549,10 +639,12 @@ Item {
               message: ev.message || ""
             })
           } else if (ev.event === "error" && ev.message) {
+            root.updateErrorSeen = true
             Store.setError(ev.message)
           } else if (ev.ok && ev.data && ev.data.updated && ev.data.updated.length) {
             root.noBackup = ev.data.updated[0].backup_saved === false
           } else if (ev.ok === false && ev.error) {
+            root.updateErrorSeen = true
             Store.setError(ev.error)
           }
         } catch (e) {}
@@ -564,6 +656,8 @@ Item {
       Store.setJobProgress(doneId, null)
       if (code === 0) {
         Store.setNotice(strings.t(root.noBackup ? "service.noBackup" : "service.updated").arg(doneId))
+      } else if (!root.updateErrorSeen) {
+        Store.setError(root.updateStderrTail || strings.t("service.failed"))
       }
       root.refreshList()
       root.pumpUpdateQueue()
@@ -577,6 +671,7 @@ Item {
     }
     onExited: function(code) {
       var env = Store.parseEnvelope(root.actionStdout)
+      root.actionStdout = ""
       if (code === 0 && env.ok) {
         if (root.actionKind === "rollback") Store.setNotice(strings.t("service.reverted").arg(root.actionLabel))
         else if (root.actionKind === "remove") {
@@ -634,7 +729,7 @@ Item {
     id: watcherRetry
     interval: 3000
     onTriggered: {
-      if (root.ready && Store.data.settings.watch_folder && !watchProc.running) {
+      if (root.ready && root.cliCompatible && Store.data.settings.watch_folder && !watchProc.running) {
         interval = Math.min(interval * 2, 60000)
         root.startWatcher()
       }
@@ -647,7 +742,7 @@ Item {
     command: [root.capsuleBin, "--json", "sync", "--watch"]
     onExited: function(code) {
       if (root.restartWatcher) root.startWatcher()
-      else if (root.ready && Store.data.settings.watch_folder) {
+      else if (root.ready && root.cliCompatible && Store.data.settings.watch_folder) {
         Store.setError(strings.t("service.watchFailed"))
         watcherRetry.restart()
       }
@@ -685,6 +780,7 @@ Item {
   }
 
   Component.onCompleted: {
+    resetTransient()
     if (manifest && manifest.version) Store.setExpectedVersion(String(manifest.version))
     Store.registerService(root)
     initialize()
@@ -692,8 +788,11 @@ Item {
 
   Component.onDestruction: {
     ready = false
+    cliCompatible = false
     restartWatcher = false
     watchProc.running = false
+    buildProc.running = false
+    resetTransient()
     Store.unregisterService(root)
   }
 }

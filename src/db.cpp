@@ -302,6 +302,10 @@ std::expected<void, std::string> Database::migrate() {
     if (sqlite3_column_int(g.stmt, 0) >= 1) return {};
   }
   if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
+  auto fail_rollback = [this](std::string err) -> std::expected<void, std::string> {
+    (void)exec_sql("ROLLBACK");
+    return std::unexpected(std::move(err));
+  };
   if (auto ok = exec_sql(R"SQL(
     CREATE TABLE IF NOT EXISTS apps (
       id TEXT PRIMARY KEY,
@@ -368,7 +372,7 @@ std::expected<void, std::string> Database::migrate() {
     CREATE INDEX IF NOT EXISTS idx_apps_file_path ON apps(file_path);
   )SQL");
       !ok) {
-    return ok;
+    return fail_rollback(ok.error());
   }
 
   for (auto [table, column, type] : std::initializer_list<std::tuple<const char*, const char*, const char*>>{
@@ -378,20 +382,24 @@ std::expected<void, std::string> Database::migrate() {
            {"launch_profiles","autostart","INTEGER NOT NULL DEFAULT 0"}}) {
     if (sqlite3_table_column_metadata(conn_, nullptr, table, column, nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK) continue;
     auto sql = std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " + type;
-    if (auto ok = exec_sql(sql.c_str()); !ok) return ok;
+    if (auto ok = exec_sql(sql.c_str()); !ok) return fail_rollback(ok.error());
   }
   // Leave old conflicting records accessible for repair. Never drop a user's data.
   StmtGuard dup;
   if (sqlite3_prepare_v2(conn_, "SELECT 1 FROM apps GROUP BY file_path HAVING COUNT(*)>1 LIMIT 1",
-                         -1, &dup.stmt, nullptr) != SQLITE_OK) return std::unexpected(sqlite3_errmsg(conn_));
+                         -1, &dup.stmt, nullptr) != SQLITE_OK) return fail_rollback(sqlite3_errmsg(conn_));
   int rc = sqlite3_step(dup.stmt);
   if (rc == SQLITE_DONE) {
-    if (auto ok = exec_sql("CREATE UNIQUE INDEX IF NOT EXISTS unique_app_file ON apps(file_path)"); !ok) return ok;
-  } else if (rc != SQLITE_ROW) return std::unexpected(sqlite3_errmsg(conn_));
+    if (auto ok = exec_sql("CREATE UNIQUE INDEX IF NOT EXISTS unique_app_file ON apps(file_path)"); !ok) return fail_rollback(ok.error());
+  } else if (rc != SQLITE_ROW) return fail_rollback(sqlite3_errmsg(conn_));
   // Older releases could cache an asset from a different source.
-  return exec_sql("UPDATE update_sources SET etag=NULL,available_version=NULL,available_url=NULL,"
-                  "available_size=NULL,available_digest=NULL,verification=NULL,notified_version=NULL,last_error=NULL,last_checked_at=NULL;"
-                  "PRAGMA user_version=1; COMMIT;");
+  if (auto ok = exec_sql("UPDATE update_sources SET etag=NULL,available_version=NULL,available_url=NULL,"
+                         "available_size=NULL,available_digest=NULL,verification=NULL,notified_version=NULL,last_error=NULL,last_checked_at=NULL;"
+                         "PRAGMA user_version=1; COMMIT;");
+      !ok) {
+    return fail_rollback(ok.error());
+  }
+  return {};
 }
 
 std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
@@ -697,6 +705,29 @@ Database::get_update_source(std::string_view app_id) const {
   return std::unexpected(sqlite3_errmsg(conn_));
 }
 
+std::expected<std::map<std::string, UpdateSource>, std::string>
+Database::get_all_update_sources() const {
+  static constexpr const char* kSql =
+      "SELECT app_id, kind, repo, url, filename_glob, tag_prefix,"
+      " allow_prereleases, allow_unverified, etag, last_checked_at, last_error,"
+      " available_version, available_url, available_size, available_digest,"
+      " verification, notified_version"
+      " FROM update_sources";
+  StmtGuard g;
+  if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  std::map<std::string, UpdateSource> out;
+  int rc = SQLITE_OK;
+  while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) {
+    UpdateSource src = row_to_source(g.stmt);
+    std::string id = src.app_id;
+    out.emplace(std::move(id), std::move(src));
+  }
+  if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  return out;
+}
+
 std::expected<bool, std::string> Database::delete_update_source(std::string_view app_id) {
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, "DELETE FROM update_sources WHERE app_id = ?1", -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -821,6 +852,44 @@ Database::get_launch_profile(std::string_view app_id) const {
   return std::unexpected(sqlite3_errmsg(conn_));
 }
 
+std::expected<std::map<std::string, LaunchProfile>, std::string>
+Database::get_all_launch_profiles() const {
+  static constexpr const char* kSql =
+      "SELECT app_id, args, env_json, hidpi_scale, wayland_hint,"
+      " gamemode, mangohud, sandbox, extract_and_run, manage_symlink,"
+      " custom_wrapper, autostart"
+      " FROM launch_profiles";
+  StmtGuard g;
+  if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  std::map<std::string, LaunchProfile> out;
+  int rc = SQLITE_OK;
+  while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) {
+    LaunchProfile p;
+    p.app_id = col_text(g.stmt, 0);
+    p.args = col_text(g.stmt, 1);
+    if (auto parsed = Json::parse(col_text(g.stmt, 2)); parsed && parsed->is_object()) {
+      for (const auto& [k, v] : parsed->as_object()) {
+        if (v.is_string()) p.env[k] = v.as_string();
+      }
+    }
+    p.hidpi_scale = col_text(g.stmt, 3);
+    p.wayland_hint = col_text(g.stmt, 4);
+    p.gamemode = sqlite3_column_int64(g.stmt, 5) != 0;
+    p.mangohud = sqlite3_column_int64(g.stmt, 6) != 0;
+    p.sandbox = sqlite3_column_int64(g.stmt, 7) != 0;
+    p.extract_and_run = sqlite3_column_int64(g.stmt, 8) != 0;
+    p.manage_symlink = sqlite3_column_int64(g.stmt, 9) != 0;
+    p.custom_wrapper = col_text(g.stmt, 10);
+    p.autostart = sqlite3_column_int64(g.stmt, 11) != 0;
+    std::string id = p.app_id;
+    out.emplace(std::move(id), std::move(p));
+  }
+  if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  return out;
+}
+
 std::expected<Settings, std::string> Database::get_settings(const Paths& paths) const {
   Settings s = Settings::defaults(paths);
   StmtGuard g;
@@ -864,6 +933,7 @@ std::expected<void, std::string> Database::set_setting(std::string_view key,
 
 std::expected<void, std::string> Database::save_settings(const Settings& s) {
   auto bstr = [](bool b) -> std::string_view { return b ? "true" : "false"; };
+  if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
   for (auto [k, v] : std::vector<std::pair<std::string_view, std::string>>{
            {"appimages_dir", s.appimages_dir},
            {"auto_check_enabled", std::string(bstr(s.auto_check_enabled))},
@@ -874,25 +944,25 @@ std::expected<void, std::string> Database::save_settings(const Settings& s) {
            {"watch_folder", std::string(bstr(s.watch_folder))},
            {"notify_updates", std::string(bstr(s.notify_updates))},
        }) {
-    if (auto ok = set_setting(k, v); !ok) return ok;
+    if (auto ok = set_setting(k, v); !ok) {
+      (void)exec_sql("ROLLBACK");
+      return ok;
+    }
   }
-  return {};
+  return exec_sql("COMMIT");
 }
 
-std::expected<AppView, std::string> Database::build_app_view(AppRecord app,
-                                                             std::vector<uint32_t> running_pids) const {
-  auto src = get_update_source(app.id);
-  if (!src) return std::unexpected(src.error());
-  auto prof = get_launch_profile(app.id);
-  if (!prof) return std::unexpected(prof.error());
-
+AppView Database::build_app_view(AppRecord app,
+                                 std::vector<uint32_t> running_pids,
+                                 std::optional<UpdateSource> src,
+                                 LaunchProfile prof) const {
   AppView v;
   std::optional<std::string_view> tp =
-      (src->has_value() && (*src)->tag_prefix)
-          ? std::optional<std::string_view>(*(*src)->tag_prefix)
+      (src.has_value() && src->tag_prefix)
+          ? std::optional<std::string_view>(*src->tag_prefix)
           : std::nullopt;
-  if (*src && (*src)->available_version) {
-    auto change = compare_versions(app.version.value_or(""), *(*src)->available_version, tp);
+  if (src && src->available_version) {
+    auto change = compare_versions(app.version.value_or(""), *src->available_version, tp);
     v.update_available = change == VersionChange::Newer || change == VersionChange::Different;
     v.version_differs = change == VersionChange::Different;
   }
@@ -901,20 +971,35 @@ std::expected<AppView, std::string> Database::build_app_view(AppRecord app,
   v.can_rollback = app.backup_path.has_value() && fs::is_regular_file(*app.backup_path, ec);
   v.file_exists = fs::is_regular_file(app.file_path, ec);
   if (fs::is_regular_file(app.desktop_path, ec)) {
-    std::ifstream din(app.desktop_path);
+    std::ifstream din(app.desktop_path, std::ios::binary | std::ios::ate);
     if (din) {
-      std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
-      if (auto df = DesktopFile::parse(txt); df) {
-        v.actions = df->list_actions();
+      std::streampos sz = din.tellg();
+      if (sz > 0 && sz <= 512 * 1024) {
+        std::string txt(static_cast<size_t>(sz), '\0');
+        din.seekg(0);
+        if (din.read(txt.data(), sz) && txt.find("[Desktop Action ") != std::string::npos) {
+          if (auto df = DesktopFile::parse(txt); df) {
+            v.actions = df->list_actions();
+          }
+        }
       }
     }
   }
   v.running = !running_pids.empty();
   v.pids = std::move(running_pids);
   v.app = std::move(app);
-  v.update_source = std::move(*src);
-  v.launch_profile = std::move(*prof);
+  v.update_source = std::move(src);
+  v.launch_profile = std::move(prof);
   return v;
+}
+
+std::expected<AppView, std::string> Database::build_app_view(AppRecord app,
+                                                             std::vector<uint32_t> running_pids) const {
+  auto src = get_update_source(app.id);
+  if (!src) return std::unexpected(src.error());
+  auto prof = get_launch_profile(app.id);
+  if (!prof) return std::unexpected(prof.error());
+  return build_app_view(std::move(app), std::move(running_pids), std::move(*src), std::move(*prof));
 }
 
 std::optional<std::string> Database::latest_checked_at() const {

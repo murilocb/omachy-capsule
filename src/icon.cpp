@@ -37,18 +37,17 @@ uint32_t png_crc32(const uint8_t* chunk_type_and_data, size_t len) {
 std::string strip_element_block(std::string_view input, std::string_view tag) {
   std::string open_pat = "<" + std::string(tag);
   std::string close_pat = "</" + std::string(tag);
+  std::string low = to_lower_ascii(input);
   std::string out;
   out.reserve(input.size());
   size_t cursor = 0;
 
   while (cursor < input.size()) {
-    std::string rest_low = to_lower_ascii(input.substr(cursor));
-    size_t rel = rest_low.find(open_pat);
-    if (rel == std::string::npos) {
+    size_t abs_start = low.find(open_pat, cursor);
+    if (abs_start == std::string::npos) {
       out.append(input.substr(cursor));
       break;
     }
-    size_t abs_start = cursor + rel;
     size_t after_tag = abs_start + open_pat.size();
     bool boundary = after_tag < input.size() &&
                     (input[after_tag] == ' ' || input[after_tag] == '>' ||
@@ -70,10 +69,8 @@ std::string strip_element_block(std::string_view input, std::string_view tag) {
       continue;
     }
 
-    std::string after_low = to_lower_ascii(input.substr(open_end));
-    size_t close_rel = after_low.find(close_pat);
-    if (close_rel == std::string::npos) break;
-    size_t close_start = open_end + close_rel;
+    size_t close_start = low.find(close_pat, open_end);
+    if (close_start == std::string::npos) break;
     size_t close_gt = input.substr(close_start).find('>');
     if (close_gt == std::string_view::npos) break;
     cursor = close_start + close_gt + 1;
@@ -86,11 +83,24 @@ std::string strip_event_handlers(std::string_view input) {
   out.reserve(input.size());
   size_t i = 0;
   bool in_tag = false;
+  char in_quote = 0;
 
   while (i < input.size()) {
     unsigned char b = static_cast<unsigned char>(input[i]);
     if (!in_tag) {
       if (b == '<') in_tag = true;
+      out.push_back(static_cast<char>(b));
+      ++i;
+      continue;
+    }
+    if (in_quote != 0) {
+      if (input[i] == in_quote) in_quote = 0;
+      out.push_back(static_cast<char>(b));
+      ++i;
+      continue;
+    }
+    if (b == '"' || b == '\'') {
+      in_quote = static_cast<char>(b);
       out.push_back(static_cast<char>(b));
       ++i;
       continue;
@@ -143,31 +153,39 @@ std::string strip_event_handlers(std::string_view input) {
 }
 
 std::string strip_external_refs(std::string_view input) {
+  std::string low = to_lower_ascii(input);
   std::string out;
   out.reserve(input.size());
   size_t cursor = 0;
 
   while (cursor < input.size()) {
-    std::string rest_low = to_lower_ascii(input.substr(cursor));
-    size_t next_href = rest_low.find("href=");
-    size_t next_url = rest_low.find("url(");
+    size_t next_href = low.find("href", cursor);
+    while (next_href != std::string::npos) {
+      size_t eq = next_href + 4;
+      while (eq < input.size() && std::isspace(static_cast<unsigned char>(input[eq]))) ++eq;
+      if (eq < input.size() && input[eq] == '=') break;
+      next_href = low.find("href", next_href + 4);
+    }
+    size_t next_url = low.find("url(", cursor);
 
     bool is_href = false;
-    size_t rel = std::string::npos;
+    size_t abs = std::string::npos;
     if (next_href != std::string::npos && (next_url == std::string::npos || next_href < next_url)) {
-      rel = next_href;
+      abs = next_href;
       is_href = true;
     } else if (next_url != std::string::npos) {
-      rel = next_url;
+      abs = next_url;
       is_href = false;
     } else {
       out.append(input.substr(cursor));
       break;
     }
 
-    size_t abs = cursor + rel;
     if (is_href) {
-      size_t val_start = abs + 5;
+      size_t val_start = abs + 4;
+      while (val_start < input.size() && std::isspace(static_cast<unsigned char>(input[val_start]))) ++val_start;
+      if (val_start < input.size() && input[val_start] == '=') ++val_start;
+      while (val_start < input.size() && std::isspace(static_cast<unsigned char>(input[val_start]))) ++val_start;
       if (val_start < input.size() && (input[val_start] == '"' || input[val_start] == '\'')) {
         char q = input[val_start];
         size_t inner_start = val_start + 1;
@@ -189,8 +207,8 @@ std::string strip_external_refs(std::string_view input) {
           continue;
         }
       }
-      out.append(input.substr(cursor, (abs + 5) - cursor));
-      cursor = abs + 5;
+      out.append(input.substr(cursor, val_start - cursor));
+      cursor = val_start;
     } else {
       size_t inner_start = abs + 4;
       size_t end_rel = input.substr(inner_start).find(')');
@@ -326,8 +344,10 @@ std::expected<std::vector<uint8_t>, std::string> sanitize_svg(std::string_view r
   clean = strip_external_refs(clean);
 
   std::string clean_low = to_lower_ascii(clean);
-  if (clean_low.find("javascript:") != std::string::npos || clean_low.find("<script") != std::string::npos) {
-    return std::unexpected("SVG still contains active script content");
+  if (clean_low.find("javascript:") != std::string::npos ||
+      clean_low.find("<script") != std::string::npos ||
+      clean_low.find("@import") != std::string::npos) {
+    return std::unexpected("SVG still contains active script or external import content");
   }
   return std::vector<uint8_t>(clean.begin(), clean.end());
 }

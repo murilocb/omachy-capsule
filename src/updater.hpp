@@ -96,6 +96,7 @@ struct RepoResolvePreview {
   Json to_json() const;
 };
 
+bool is_valid_repo_slug(std::string_view repo, bool allow_subgroups = false);
 std::optional<RepoSpec> parse_repo_input(std::string_view input);
 
 std::expected<RepoResolvePreview, std::string> resolve_repo_for_install(

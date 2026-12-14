@@ -94,9 +94,14 @@ std::expected<UpdateSource, std::string> parse_source_spec(std::string_view app_
   src.app_id = std::string(app_id);
   src.kind = kind;
   if (kind == "github" || kind == "gitlab" || kind == "codeberg" || kind == "forgejo") {
-    if (val.find('/') == std::string::npos) return std::unexpected("expected owner/repo for " + kind);
+    if (!is_valid_repo_slug(val, kind == "gitlab")) {
+      return std::unexpected("invalid repository '" + val + "' for " + kind);
+    }
     src.repo = val;
   } else if (kind == "zsync" || kind == "static") {
+    if (!val.starts_with("https://")) {
+      return std::unexpected("URL for " + kind + " must use https://");
+    }
     src.url = val;
   } else {
     return std::unexpected("unsupported source kind '" + kind + "'");
@@ -245,6 +250,10 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     }
     auto apps = db.list_apps(all);
     if (!apps) return std::unexpected(apps.error());
+    auto all_sources = db.get_all_update_sources();
+    if (!all_sources) return std::unexpected(all_sources.error());
+    auto all_profiles = db.get_all_launch_profiles();
+    if (!all_profiles) return std::unexpected(all_profiles.error());
     auto running_map = find_running_for_apps(*apps);
 
     Json payload = Json::object();
@@ -260,10 +269,13 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     for (auto& app : *apps) {
       auto it = running_map.find(app.id);
       std::vector<uint32_t> pids = (it == running_map.end()) ? std::vector<uint32_t>{} : it->second;
-      auto v = db.build_app_view(std::move(app), std::move(pids));
-      if (!v) return std::unexpected(v.error());
-      if (json) arr.push_back(v->to_json());
-      else views.push_back(std::move(*v));
+      std::optional<UpdateSource> src;
+      if (auto sit = all_sources->find(app.id); sit != all_sources->end()) src = sit->second;
+      LaunchProfile prof{.app_id = app.id};
+      if (auto pit = all_profiles->find(app.id); pit != all_profiles->end()) prof = pit->second;
+      AppView v = db.build_app_view(std::move(app), std::move(pids), std::move(src), std::move(prof));
+      if (json) arr.push_back(v.to_json());
+      else views.push_back(std::move(v));
     }
 
     if (json) {
@@ -769,8 +781,18 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (!cur) return std::unexpected(cur.error());
       UpdateSource src = cur->value_or(UpdateSource{.app_id = (*app)->id, .kind = "github"});
       if (kind) src.kind = to_lower_ascii(*kind);
+      if (src.kind != "github" && src.kind != "gitlab" && src.kind != "codeberg" &&
+          src.kind != "forgejo" && src.kind != "zsync" && src.kind != "static") {
+        return std::unexpected("unsupported update source kind '" + src.kind + "'");
+      }
       if (repo) src.repo = repo->empty() ? std::nullopt : repo;
       if (url) src.url = url->empty() ? std::nullopt : url;
+      if (src.repo && !is_valid_repo_slug(*src.repo, src.kind == "gitlab")) {
+        return std::unexpected("invalid repository format (expected owner/repo): " + *src.repo);
+      }
+      if (src.url && !src.url->starts_with("https://")) {
+        return std::unexpected("source URL must use https://");
+      }
       if (glob) src.filename_glob = glob->empty() ? std::nullopt : glob;
       if (tag_prefix) src.tag_prefix = tag_prefix->empty() ? std::nullopt : tag_prefix;
       if (prereleases) src.allow_prereleases = *prereleases;
@@ -940,6 +962,10 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (!settings) return std::unexpected(settings.error());
     auto apps = db.list_apps(true);
     if (!apps) return std::unexpected(apps.error());
+    auto all_sources = db.get_all_update_sources();
+    if (!all_sources) return std::unexpected(all_sources.error());
+    auto all_profiles = db.get_all_launch_profiles();
+    if (!all_profiles) return std::unexpected(all_profiles.error());
 
     Json bundle = Json::object();
     bundle["schema_version"] = kSchemaVersion;
@@ -955,23 +981,28 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       item["custom_name"] = Json::from_optional(a.custom_name);
       item["favorite"] = a.favorite;
       item["hidden"] = a.hidden;
-      if (auto src = db.get_update_source(a.id); src && src->has_value()) {
+      if (auto sit = all_sources->find(a.id); sit != all_sources->end()) {
+        const auto& src = sit->second;
         Json sj = Json::object();
-        sj["kind"] = (*src)->kind;
-        sj["repo"] = Json::from_optional((*src)->repo);
-        sj["url"] = Json::from_optional((*src)->url);
-        sj["filename_glob"] = Json::from_optional((*src)->filename_glob);
-        sj["tag_prefix"] = Json::from_optional((*src)->tag_prefix);
-        sj["allow_prereleases"] = (*src)->allow_prereleases;
-        sj["allow_unverified"] = (*src)->allow_unverified;
+        sj["kind"] = src.kind;
+        sj["repo"] = Json::from_optional(src.repo);
+        sj["url"] = Json::from_optional(src.url);
+        sj["filename_glob"] = Json::from_optional(src.filename_glob);
+        sj["tag_prefix"] = Json::from_optional(src.tag_prefix);
+        sj["allow_prereleases"] = src.allow_prereleases;
+        sj["allow_unverified"] = src.allow_unverified;
         item["update_source"] = std::move(sj);
       } else {
         item["update_source"] = nullptr;
       }
-      if (auto prof = db.get_launch_profile(a.id); prof) {
-        item["launch_profile"] = prof->to_json();
-        if (omit_env) item["launch_profile"].as_object_mut().erase("env");
+      LaunchProfile prof;
+      if (auto pit = all_profiles->find(a.id); pit != all_profiles->end()) {
+        prof = pit->second;
+      } else {
+        prof.app_id = a.id;
       }
+      item["launch_profile"] = prof.to_json();
+      if (omit_env) item["launch_profile"].as_object_mut().erase("env");
       app_list.push_back(std::move(item));
     }
     bundle["apps"] = std::move(app_list);
@@ -1048,6 +1079,17 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         if (auto value = settings->find(key)) changes[key] = *value;
       review["settings"] = std::move(changes);
     }
+    auto extract_import_env = [](const Json& ej) {
+      std::map<std::string, std::string> out;
+      if (!ej.is_object()) return out;
+      for (const auto& [k, v] : ej.as_object()) {
+        if (is_valid_env_key(k) && v.is_string() && v.as_string().find('\0') == std::string::npos) {
+          out[k] = v.as_string();
+        }
+      }
+      return out;
+    };
+
     review["apps"] = Json::array();
     for (const auto& item : entries->as_array()) {
       auto id = item.get_string("id");
@@ -1062,13 +1104,19 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (auto fav = item.get_bool("favorite")) info["favorite"] = *fav;
       if (const auto* name = item.find("custom_name")) info["custom_name"] = *name;
       if (const auto* lp = item.find("launch_profile"); lp && lp->is_object()) {
-        info["profile"] = *lp;
-        auto& profile = info["profile"].as_object_mut();
-        if (auto it = profile.find("env"); it != profile.end()) {
-          Json keys = Json::array();
-          for (const auto& [key, _] : it->second.as_object()) keys.push_back(key);
-          it->second = std::move(keys);
+        Json preview_prof = Json::object();
+        for (const auto* key : {"args", "hidpi_scale", "wayland_hint", "custom_wrapper"}) {
+          if (auto v = lp->get_string(key)) preview_prof[key] = *v;
         }
+        for (const auto* key : {"gamemode", "mangohud", "sandbox", "extract_and_run", "manage_symlink", "autostart"}) {
+          if (auto b = lp->get_bool(key)) preview_prof[key] = *b;
+        }
+        if (const Json* ej = lp->find("env"); ej && ej->is_object()) {
+          Json env_obj = Json::object();
+          for (const auto& [k, v] : extract_import_env(*ej)) env_obj[k] = v;
+          preview_prof["env"] = std::move(env_obj);
+        }
+        info["profile"] = std::move(preview_prof);
         if (include_launch) {
           auto local = db.get_launch_profile(*id);
           if (!local) return std::unexpected(local.error());
@@ -1119,10 +1167,17 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
 
         if (!exists_now && do_install) {
           if (const Json* us = item.find("update_source"); us && us->is_object()) {
-            auto kind = us->get_string("kind");
+            auto kind_raw = us->get_string("kind");
             auto repo = us->get_string("repo");
-            if (kind && repo && (*kind == "github" || *kind == "gitlab" || *kind == "codeberg")) {
-              RepoSpec spec{.kind = *kind, .repo = *repo, .base_url = us->get_string("url")};
+            auto base_url = us->get_string("url");
+            std::string kind = kind_raw ? to_lower_ascii(*kind_raw) : "";
+            if (repo && (kind == "github" || kind == "gitlab" || kind == "codeberg" || kind == "forgejo")) {
+              if (!is_valid_repo_slug(*repo, kind == "gitlab")) {
+                errors_arr.push_back(id + ": invalid repository in import: " + *repo);
+              } else if (base_url && !base_url->empty() && !base_url->starts_with("https://")) {
+                errors_arr.push_back(id + ": update source URL in import must use https://");
+              } else {
+                RepoSpec spec{.kind = kind, .repo = *repo, .base_url = base_url};
               IntegrateOptions iopts;
               iopts.id_override = id;
               iopts.name_override = item.get_string("name");
@@ -1135,11 +1190,12 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
                   glob_opt ? std::optional<std::string_view>(*glob_opt) : std::nullopt,
                   tp_opt ? std::optional<std::string_view>(*tp_opt) : std::nullopt,
                   pre, unv, iopts, nullptr);
-              if (inst) {
-                exists_now = true;
-                installed_arr.push_back(id);
-              } else {
-                errors_arr.push_back(id + ": " + inst.error());
+                if (inst) {
+                  exists_now = true;
+                  installed_arr.push_back(id);
+                } else {
+                  errors_arr.push_back(id + ": " + inst.error());
+                }
               }
             }
           }
@@ -1168,9 +1224,19 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
             if (auto kind = us->get_string("kind")) {
               UpdateSource src;
               src.app_id = id;
-              src.kind = *kind;
+              src.kind = to_lower_ascii(*kind);
+              if (src.kind != "github" && src.kind != "gitlab" && src.kind != "codeberg" &&
+                  src.kind != "forgejo" && src.kind != "zsync" && src.kind != "static") {
+                return std::unexpected("unsupported update source kind: " + src.kind);
+              }
               src.repo = us->get_string("repo");
               src.url = us->get_string("url");
+              if (src.repo && !src.repo->empty() && !is_valid_repo_slug(*src.repo, src.kind == "gitlab")) {
+                return std::unexpected("invalid repository in import: " + *src.repo);
+              }
+              if (src.url && !src.url->empty() && !src.url->starts_with("https://")) {
+                return std::unexpected("update source URL in import must use https://");
+              }
               src.filename_glob = us->get_string("filename_glob");
               src.tag_prefix = us->get_string("tag_prefix");
               src.allow_prereleases = us->get_bool("allow_prereleases").value_or(false);
@@ -1199,11 +1265,10 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
             if (auto b = lp->get_bool("manage_symlink")) prof.manage_symlink = *b;
             if (auto b = lp->get_bool("autostart")) prof.autostart = *b;
             if (const Json* ej = lp->find("env"); ej && ej->is_object()) {
-              prof.env.clear();
-              for (const auto& [k, v] : ej->as_object()) {
-                if (v.is_string()) prof.env[k] = v.as_string();
-              }
+              prof.env = extract_import_env(*ej);
             }
+            if (prof.sandbox && !trim_ascii(prof.custom_wrapper).empty())
+              return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
             if (auto ok = db.upsert_launch_profile(prof); !ok) return ok;
             auto record = db.get_app(id);
             if (!record || !*record) return std::unexpected("app missing during import");

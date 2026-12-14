@@ -68,7 +68,9 @@ BarWidget {
   }
 
   function syncFromStore() {
-    countReady = Store.data.countReady
+    countReady = Store.data.countReady !== undefined
+      ? !!Store.data.countReady
+      : (Store.data.installedCount > 0 || (Store.data.items && Store.data.items.length > 0))
     cliMissing = Store.data.cliMissing
     if (Store.service()) fallbackTimer.stop()
     else if (!fallbackTimer.running && !probeProc.running && !probeExecutable.running) fallbackTimer.start()

@@ -59,12 +59,38 @@ bool is_disallowed_ipv6(const in6_addr& a) {
                    static_cast<uint32_t>(a.s6_addr[15]);
     return is_disallowed_ipv4(ip4);
   }
+  // Check deprecated IPv4-compatible ::a.b.c.d
+  if (v4_mapped && a.s6_addr[10] == 0 && a.s6_addr[11] == 0) {
+    uint32_t ip4 = (static_cast<uint32_t>(a.s6_addr[12]) << 24) |
+                   (static_cast<uint32_t>(a.s6_addr[13]) << 16) |
+                   (static_cast<uint32_t>(a.s6_addr[14]) << 8) |
+                   static_cast<uint32_t>(a.s6_addr[15]);
+    if (ip4 != 0 && ip4 != 1) return is_disallowed_ipv4(ip4);
+  }
 
   if (IN6_IS_ADDR_UNSPECIFIED(&a) || IN6_IS_ADDR_LOOPBACK(&a) || IN6_IS_ADDR_MULTICAST(&a)) {
     return true;
   }
   uint16_t s0 = static_cast<uint16_t>((static_cast<uint16_t>(a.s6_addr[0]) << 8) | a.s6_addr[1]);
   uint16_t s1 = static_cast<uint16_t>((static_cast<uint16_t>(a.s6_addr[2]) << 8) | a.s6_addr[3]);
+  // NAT64 well-known prefix 64:ff9b::/96 wrapping embedded IPv4
+  if (s0 == 0x0064u && s1 == 0xFF9Bu &&
+      a.s6_addr[4] == 0 && a.s6_addr[5] == 0 && a.s6_addr[6] == 0 && a.s6_addr[7] == 0 &&
+      a.s6_addr[8] == 0 && a.s6_addr[9] == 0 && a.s6_addr[10] == 0 && a.s6_addr[11] == 0) {
+    uint32_t ip4 = (static_cast<uint32_t>(a.s6_addr[12]) << 24) |
+                   (static_cast<uint32_t>(a.s6_addr[13]) << 16) |
+                   (static_cast<uint32_t>(a.s6_addr[14]) << 8) |
+                   static_cast<uint32_t>(a.s6_addr[15]);
+    return is_disallowed_ipv4(ip4);
+  }
+  // 6to4 prefix 2002::/16 wrapping embedded IPv4 in bytes 2..5
+  if (s0 == 0x2002u) {
+    uint32_t ip4 = (static_cast<uint32_t>(a.s6_addr[2]) << 24) |
+                   (static_cast<uint32_t>(a.s6_addr[3]) << 16) |
+                   (static_cast<uint32_t>(a.s6_addr[4]) << 8) |
+                   static_cast<uint32_t>(a.s6_addr[5]);
+    if (is_disallowed_ipv4(ip4)) return true;
+  }
   if ((s0 & 0xFE00u) == 0xFC00u) return true; // fc00::/7 unique local
   if ((s0 & 0xFFC0u) == 0xFE80u) return true; // fe80::/10 link-local
   if (s0 == 0x2001u && s1 == 0x0DB8u) return true; // documentation
@@ -362,6 +388,7 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
 
     bool allow_local = allow_local_http_;
     curl_easy_setopt(curl.h, CURLOPT_URL, current.c_str());
+    curl_easy_setopt(curl.h, CURLOPT_PROTOCOLS_STR, allow_local ? "http,https" : "https");
     curl_easy_setopt(curl.h, CURLOPT_USERAGENT, kUserAgent);
     curl_easy_setopt(curl.h, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl.h, CURLOPT_ACCEPT_ENCODING, "");
@@ -443,6 +470,7 @@ HttpClient::get_range(std::string_view raw_url, uint64_t start, uint64_t end_inc
 
     bool allow_local = allow_local_http_;
     curl_easy_setopt(curl.h, CURLOPT_URL, current.c_str());
+    curl_easy_setopt(curl.h, CURLOPT_PROTOCOLS_STR, allow_local ? "http,https" : "https");
     curl_easy_setopt(curl.h, CURLOPT_USERAGENT, kUserAgent);
     curl_easy_setopt(curl.h, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl.h, CURLOPT_CONNECTTIMEOUT, 15L);
@@ -498,6 +526,11 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
 
     EVP_MD_CTX* sha256_ctx = EVP_MD_CTX_new();
     EVP_MD_CTX* sha1_ctx = EVP_MD_CTX_new();
+    if (!sha256_ctx || !sha1_ctx) {
+      if (sha256_ctx) EVP_MD_CTX_free(sha256_ctx);
+      if (sha1_ctx) EVP_MD_CTX_free(sha1_ctx);
+      return std::unexpected("failed to initialize digest context");
+    }
     EVP_DigestInit_ex(sha256_ctx, EVP_sha256(), nullptr);
     EVP_DigestInit_ex(sha1_ctx, EVP_sha1(), nullptr);
 
@@ -506,6 +539,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
 
     bool allow_local = allow_local_http_;
     curl_easy_setopt(curl.h, CURLOPT_URL, current.c_str());
+    curl_easy_setopt(curl.h, CURLOPT_PROTOCOLS_STR, allow_local ? "http,https" : "https");
     curl_easy_setopt(curl.h, CURLOPT_USERAGENT, kUserAgent);
     curl_easy_setopt(curl.h, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl.h, CURLOPT_CONNECTTIMEOUT, 15L);

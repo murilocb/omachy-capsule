@@ -21,8 +21,9 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.5.0",
+  expectedVersion: "0.5.1",
   cliBuilding: false,
+  autoBuildAttemptedFor: "",
   checking: false,
   syncing: false,
   // Map appId -> { stage, percent, downloaded, total, usedDelta, message }
@@ -97,6 +98,55 @@ function setCliBuilding(v) {
     data.cliBuilding = !!v
     notify()
   }
+}
+
+function setAutoBuildAttemptedFor(key) {
+  var next = String(key || "")
+  if (data.autoBuildAttemptedFor !== next) {
+    data.autoBuildAttemptedFor = next
+  }
+}
+
+function resetTransientState() {
+  var changed = false
+  if (data.cliBuilding) { data.cliBuilding = false; changed = true }
+  if (data.checking) { data.checking = false; changed = true }
+  if (data.syncing) { data.syncing = false; changed = true }
+  if (Object.keys(data.activeJobs || {}).length > 0) { data.activeJobs = {}; changed = true }
+  if (changed) notify()
+}
+
+function compareVersions(a, b) {
+  var sa = String(a || "").trim().replace(/^v/i, "")
+  var sb = String(b || "").trim().replace(/^v/i, "")
+  if (sa === sb) return 0
+  var splitA = sa.split("-", 2)
+  var splitB = sb.split("-", 2)
+  var partsA = splitA[0].split(".")
+  var partsB = splitB[0].split(".")
+  var numericRe = /^\d+$/
+  if (partsA.every(function(p) { return numericRe.test(p) }) &&
+      partsB.every(function(p) { return numericRe.test(p) })) {
+    var len = Math.max(partsA.length, partsB.length)
+    for (var i = 0; i < len; i++) {
+      var na = i < partsA.length ? parseInt(partsA[i], 10) : 0
+      var nb = i < partsB.length ? parseInt(partsB[i], 10) : 0
+      if (na !== nb) return na < nb ? -1 : 1
+    }
+    var preA = splitA.length > 1 ? splitA[1] : ""
+    var preB = splitB.length > 1 ? splitB[1] : ""
+    if (preA === preB) return 0
+    if (!preA) return 1
+    if (!preB) return -1
+    return preA < preB ? -1 : 1
+  }
+  return sa < sb ? -1 : 1
+}
+
+function isCliOutdated(cliVer, expectedVer) {
+  var c = String(cliVer || "").trim()
+  var e = String(expectedVer || "").trim()
+  return c !== "" && e !== "" && compareVersions(c, e) < 0
 }
 
 function setItems(items, summary) {
@@ -217,7 +267,8 @@ function parseDropUrls(urls) {
   for (var i = 0; i < urls.length; i++) {
     var raw = String(urls[i] || "").trim()
     if (raw.indexOf("file://") === 0) {
-      var decoded = decodeURIComponent(raw.slice(7))
+      var decoded = raw.slice(7)
+      try { decoded = decodeURIComponent(decoded) } catch (e) {}
       if (/\.appimage$/i.test(decoded)) return decoded
     } else if (/\.appimage$/i.test(raw)) {
       return raw
@@ -250,6 +301,17 @@ function formatEnvMap(envObj) {
   return envObj && Object.keys(envObj).length ? JSON.stringify(envObj) : ""
 }
 
+function formatReviewEnvLines(envObj) {
+  if (!envObj || typeof envObj !== "object") return []
+  if (Array.isArray(envObj)) return envObj.map(function(k) { return String(k) })
+  var keys = Object.keys(envObj).sort()
+  var out = []
+  for (var i = 0; i < keys.length; i++) {
+    out.push(keys[i] + "=" + JSON.stringify(String(envObj[keys[i]])))
+  }
+  return out
+}
+
 function parseEnvText(raw) {
   var input = String(raw || "").trim()
   if (!input) return []
@@ -260,6 +322,7 @@ function parseEnvText(raw) {
   }
   var env
   try { env = JSON.parse(input) } catch (e) { return null }
+  if (!env || typeof env !== "object" || Array.isArray(env)) return null
   var keys = Object.keys(env)
   var out = []
   for (var i = 0; i < keys.length; i++) {
@@ -294,10 +357,16 @@ function releasePageUrl(src) {
   var kind = String(src.kind || "").toLowerCase()
   var repo = String(src.repo || "").trim()
   var url = String(src.url || "").trim().replace(/\/+$/, "")
-  if (kind === "github" && repo) return "https://github.com/" + repo + "/releases"
-  if (kind === "gitlab" && repo) return (url || "https://gitlab.com") + "/" + repo + "/-/releases"
-  if (kind === "codeberg" && repo) return "https://codeberg.org/" + repo + "/releases"
-  if (kind === "forgejo" && repo && url) return url + "/" + repo + "/releases"
-  if ((kind === "zsync" || kind === "static") && url) return url
+  var isHttps = /^https:\/\//i.test(url)
+  var parts = repo ? repo.split("/") : []
+  var validSegs = parts.length >= 2 && parts.every(function(s) {
+    return /^[A-Za-z0-9._-]+$/.test(s) && s !== "." && s !== ".."
+  })
+  var safeTwoPart = validSegs && parts.length === 2
+  if (kind === "github" && safeTwoPart) return "https://github.com/" + repo + "/releases"
+  if (kind === "gitlab" && validSegs) return (isHttps ? url : "https://gitlab.com") + "/" + repo + "/-/releases"
+  if (kind === "codeberg" && safeTwoPart) return "https://codeberg.org/" + repo + "/releases"
+  if (kind === "forgejo" && safeTwoPart && isHttps) return url + "/" + repo + "/releases"
+  if ((kind === "zsync" || kind === "static") && isHttps) return url
   return ""
 }
