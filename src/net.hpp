@@ -21,6 +21,7 @@ struct FetchResult {
   std::vector<uint8_t> body;
   std::optional<std::string> etag;
   std::string final_url;
+  std::optional<std::string> last_modified;
 };
 
 struct DownloadSummary {
@@ -44,7 +45,7 @@ public:
       std::optional<std::string_view> etag,
       std::optional<std::string_view> github_token,
       std::optional<std::string_view> accept,
-      size_t max_bytes) const;
+      size_t max_bytes, bool metadata_only = false) const;
 
   /// Returns std::nullopt if server returned HTTP 200 (no Range support) instead of 206.
   std::expected<std::optional<std::vector<uint8_t>>, std::string> get_range(

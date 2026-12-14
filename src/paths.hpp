@@ -58,6 +58,9 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path);
 std::string sha256_bytes(std::span<const uint8_t> data);
 std::string sha1_bytes(std::span<const uint8_t> data);
 std::string now_iso();
+enum class VersionChange { Same, Newer, Older, Different };
+VersionChange compare_versions(std::string_view current, std::string_view available,
+                               std::optional<std::string_view> prefix = std::nullopt);
 std::string normalize_version(std::string_view v,
                               std::optional<std::string_view> tag_prefix = std::nullopt);
 

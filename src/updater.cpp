@@ -39,10 +39,8 @@ bool is_valid_sha256_hex(std::string_view s) {
 bool is_newer_or_different(const std::optional<std::string>& current,
                            std::string_view available,
                            const std::optional<std::string>& tag_prefix) {
-  if (!current || trim_ascii(*current).empty()) return true;
-  std::optional<std::string_view> tp =
-      tag_prefix ? std::optional<std::string_view>(*tag_prefix) : std::nullopt;
-  return normalize_version(*current, tp) != normalize_version(available, tp);
+  auto change = compare_versions(current.value_or(""), available, tag_prefix);
+  return change == VersionChange::Newer || change == VersionChange::Different;
 }
 
 bool matches_arch(std::string_view low, AppImageArch arch) {
@@ -342,7 +340,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_zsync_src(
   if (!ctrl) return std::unexpected(ctrl.error());
   return ResolvedRelease{
       .version = "zsync-" + ctrl->sha1_hex.substr(0, 12),
-      .download_url = fetched->final_url,
+      .download_url = *src.url,
       .size = ctrl->length,
       .digest = "sha1:" + ctrl->sha1_hex,
       .verification = "zsync-sha1",
@@ -355,15 +353,17 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_static_src(
   if (!src.url || src.url->empty()) return std::unexpected("static source missing URL");
   auto fetched = client.get_bytes(*src.url,
                                   src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
-                                  std::nullopt, std::nullopt, 1024);
+                                  std::nullopt, std::nullopt, 0, true);
   if (!fetched) return std::unexpected(fetched.error());
   if (fetched->not_modified) return std::nullopt;
-  std::string ver = fetched->etag.value_or("latest");
+  if (!fetched->etag && !fetched->last_modified)
+    return std::unexpected("static source has no ETag or Last-Modified, cannot determine version");
+  std::string ver = fetched->etag.value_or(fetched->last_modified.value_or(""));
   while (!ver.empty() && ver.front() == '"') ver.erase(ver.begin());
   while (!ver.empty() && ver.back() == '"') ver.pop_back();
   return ResolvedRelease{
       .version = ver.empty() ? "latest" : ver,
-      .download_url = fetched->final_url,
+      .download_url = *src.url,
       .size = std::nullopt,
       .digest = std::nullopt,
       .verification = "none",
@@ -419,12 +419,14 @@ CheckItemResult check_single_app(const HttpClient& client,
     item.available_size = src.available_size;
     item.verification = src.verification;
     item.cached_304 = true;
+    item.version_differs = avail && compare_versions(app.version.value_or(""), *src.available_version,
+                                                      src.tag_prefix) == VersionChange::Different;
     return item;
   }
 
   const auto& r = **resolved;
   src.last_error.reset();
-  if (r.etag) src.etag = r.etag;
+  src.etag = r.etag;
   bool has_update = is_newer_or_different(app.version, r.version, src.tag_prefix);
   if (has_update) {
     src.available_version = r.version;
@@ -440,6 +442,7 @@ CheckItemResult check_single_app(const HttpClient& client,
     src.verification = r.verification;
   }
 
+  item.version_differs = compare_versions(app.version.value_or(""), r.version, src.tag_prefix) == VersionChange::Different;
   item.status = has_update ? "update_available" : "up_to_date";
   if (has_update) {
     item.available_version = r.version;
@@ -505,6 +508,7 @@ Json CheckItemResult::to_json() const {
   j["available_size"] = Json::from_optional(available_size);
   j["verification"] = Json::from_optional(verification);
   j["cached_304"] = cached_304;
+  j["version_differs"] = version_differs;
   j["error"] = Json::from_optional(error);
   return j;
 }
@@ -688,7 +692,21 @@ std::expected<std::vector<CheckItemResult>, std::string> check_updates(
 
   std::vector<std::tuple<std::string, std::string, std::string>> newly_notifiable;
   for (auto& [src, item] : collected) {
-    (void)db.upsert_update_source(src);
+    auto lock = AppLock::acquire(paths, src.app_id);
+    auto current = db.get_update_source(src.app_id);
+    auto app = db.get_app(src.app_id);
+    if (!lock || !current || !*current || !src.same_origin(**current) || !app || !*app ||
+        (*app)->version != item.current_version) {
+      item.status = "error";
+      item.error = "App or source changed during check, please retry";
+    } else {
+      src.allow_unverified = (*current)->allow_unverified;
+      src.notified_version = (*current)->notified_version;
+      if (auto ok = db.upsert_update_source(src); !ok) {
+        item.status = "error";
+        item.error = ok.error();
+      }
+    }
     if (item.status == "update_available" && item.available_version &&
         src.notified_version != item.available_version) {
       newly_notifiable.emplace_back(item.app_id, item.name, *item.available_version);
@@ -725,6 +743,7 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   auto lock = AppLock::acquire(paths, app.id);
   if (!lock) return std::unexpected(lock.error());
 
+  if (auto ok = check_app_destination(db, app); !ok) return std::unexpected(ok.error());
   auto src_res = db.get_update_source(app.id);
   if (!src_res) return std::unexpected(src_res.error());
   if (!*src_res) return std::unexpected("no update source configured for '" + app.name + "'");
@@ -751,7 +770,9 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   std::optional<std::string> expected_digest = src.available_digest;
   std::string verification = src.verification.value_or("none");
 
-  bool is_zsync_url = to_lower_ascii(download_url).ends_with(".zsync");
+  if (target_version && !is_newer_or_different(app.version, *target_version, src.tag_prefix))
+    return std::unexpected("available version is not newer");
+  bool is_zsync_url = verification == "zsync-sha1";
   bool has_crypto = is_zsync_url || expected_digest.has_value();
   if (!has_crypto && !(src.allow_unverified || allow_unverified_override)) {
     return std::unexpected(
@@ -844,19 +865,30 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   }
 
   auto settings = db.get_settings(paths);
+  if (!settings) return std::unexpected(settings.error());
+  if (auto ok = check_app_destination(db, app); !ok) return std::unexpected(ok.error());
+  auto previous_backup = app.backup_path;
   bool backup_saved = false;
-  if (settings && settings->keep_backup && fs::is_regular_file(app_path, ec)) {
-    if (auto bp = paths.backup_path_for(app.id); bp) {
-      std::optional<std::string> cur_sha = app.sha256;
-      if (!cur_sha) {
-        if (auto s = sha256_file(app_path); s) cur_sha = *s;
-      }
-      if (atomic_install_file(app_path, *bp, 0755, nullptr)) {
-        app.backup_path = bp->string();
-        app.backup_version = app.version;
-        app.backup_sha256 = cur_sha;
-        backup_saved = true;
-      }
+  ec.clear();
+  if (settings->keep_backup && fs::is_regular_file(app_path, ec)) {
+    auto bp = paths.backup_path_for(app.id);
+    if (!bp) return std::unexpected(bp.error());
+    // Keep the previous rollback file intact until the new record is committed.
+    if (previous_backup && *bp == *previous_backup) *bp += ".next";
+    auto saved = atomic_install_file(app_path, *bp, 0755, nullptr);
+    if (!saved) return std::unexpected("cannot save rollback backup: " + saved.error());
+    auto sha = sha256_file(*bp);
+    if (!sha) return std::unexpected(sha.error());
+    app.backup_path = bp->string();
+    app.backup_version = app.version;
+    app.backup_sha256 = *sha;
+    backup_saved = true;
+  } else {
+    if (ec && ec != std::errc::no_such_file_or_directory) return std::unexpected(ec.message());
+    if (!settings->keep_backup) {
+      app.backup_path.reset();
+      app.backup_version.reset();
+      app.backup_sha256.reset();
     }
   }
 
@@ -875,6 +907,7 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     return std::unexpected(ok.error());
   }
 
+  std::string desktop_error;
   std::optional<std::string> prev_ver = app.version;
   if (auto extracted = extract_metadata(app_path); extracted) {
     std::optional<fs::path> ic;
@@ -896,12 +929,7 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     }
     df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, app_path, ic, app.name);
     if (app.hidden) df.set("NoDisplay", "true");
-    std::string rendered = df.render();
-    (void)atomic_write_bytes(
-        app.desktop_path,
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
-        0644);
-    refresh_desktop_database(paths.applications_dir);
+    if (auto ok = write_desktop(app.desktop_path, df, app.id); !ok) desktop_error = ok.error();
     app.format = std::string(format_to_str(extracted->inspection.format));
     app.arch = std::string(arch_to_str(extracted->inspection.arch));
   }
@@ -913,7 +941,10 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   app.updated_at = now_iso();
 
   if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
-  (void)db.clear_available_update(app.id);
+  if (previous_backup && previous_backup != app.backup_path &&
+      fs::path(*previous_backup).parent_path() == paths.backups_dir()) fs::remove(*previous_backup, ec);
+  if (auto ok = db.clear_available_update(app.id); !ok) return std::unexpected(ok.error());
+  if (!desktop_error.empty()) return std::unexpected("updated, but desktop update failed: " + desktop_error);
 
   if (emit) {
     emit(UpdateProgressEvent{.event = "done", .app_id = app.id, .stage = "done",
@@ -1106,7 +1137,7 @@ std::expected<AppRecord, std::string> install_from_repo(
   auto resolved = resolve_repo_for_install(spec, filename_glob, tag_prefix, allow_prereleases);
   if (!resolved) return std::unexpected(resolved.error());
 
-  bool is_zsync_url = to_lower_ascii(resolved->download_url).ends_with(".zsync");
+  bool is_zsync_url = resolved->verification == "zsync-sha1";
   bool has_crypto = is_zsync_url || resolved->digest.has_value();
   if (!has_crypto && !allow_unverified) {
     return std::unexpected(
@@ -1181,20 +1212,12 @@ std::expected<AppRecord, std::string> install_from_repo(
   if (safe_fname.empty() || !to_lower_ascii(safe_fname).ends_with(".appimage")) {
     safe_fname = resolved->suggested_id + ".AppImage";
   }
-  fs::path final_path = appimages_dir / safe_fname;
-  if (auto ok = atomic_install_file(tmp_path, final_path, 0755, nullptr); !ok) {
-    return std::unexpected(ok.error());
-  }
-
   IntegrateOptions opts = integrate_opts;
-  opts.in_place = true;
+  opts.download_name = safe_fname;
   if (!opts.version_override) opts.version_override = resolved->version;
-  auto rec = integrate_appimage(paths, db, final_path, opts);
-  if (!rec) return std::unexpected(rec.error());
 
   // Automatically configure UpdateSource so updates work from day 1!
   UpdateSource src;
-  src.app_id = rec->id;
   src.kind = spec.kind;
   src.repo = spec.repo;
   src.url = spec.base_url;
@@ -1202,9 +1225,8 @@ std::expected<AppRecord, std::string> install_from_repo(
   if (tag_prefix && !tag_prefix->empty()) src.tag_prefix = std::string(*tag_prefix);
   src.allow_prereleases = allow_prereleases;
   src.allow_unverified = allow_unverified;
-  (void)db.upsert_update_source(src);
-
-  return *rec;
+  opts.source = src;
+  return integrate_appimage(paths, db, tmp_path, opts);
 }
 
 } // namespace capsule

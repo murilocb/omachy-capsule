@@ -29,7 +29,11 @@ Panel {
 
   // Reactive snapshots mirrored from Store.js
   property var items: []
+  property int itemsRevision: -1
+  property bool refreshingItems: false
+  property bool libraryLoaded: false
   property var activeJobs: ({})
+  property int bulkUpdateCount: 0
   property int updateCount: 0
   property int runningCount: 0
   property int hiddenCount: 0
@@ -42,7 +46,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.4.0"
+  property string expectedVersion: "0.5.0"
   property string noticeText: ""
   property string errorText: ""
 
@@ -51,14 +55,13 @@ Panel {
   // Navigation & interaction state (never named state/visible/enabled/width/opacity)
   property bool pinned: false
   property bool pickingFile: false
-  property string activeView: "library" // "library" | "add" | "settings"
+  property string activeView: "library" // "library" | "add" | "settings" | "review"
   property string inspectorTab: "overview" // "overview" | "config"
   property string filterQuery: ""
   property string activeFilter: "all" // "all" | "favorites" | "running" | "updates" | "no_source"
   property int selectedIndex: 0
   property string selectedAppId: ""
   property string confirmRemoveId: ""
-  property string confirmCleanId: ""
 
   // Add view state
   property string addSourceInput: ""
@@ -170,8 +173,12 @@ Panel {
   readonly property string selectedReleaseUrl: selectedApp ? Store.releasePageUrl(selectedApp.update_source) : ""
 
   onSelectedAppChanged: {
+    if (refreshingItems) return
+    updateSelection()
+  }
+
+  function updateSelection() {
     confirmRemoveId = ""
-    confirmCleanId = ""
     if (selectedApp) {
       selectedAppId = selectedApp.id
       if (inspectorTab === "config" && editAppId !== selectedApp.id) {
@@ -210,21 +217,6 @@ Panel {
     return parts.length > 0 ? parts.join(" · ") : strings.t("inspector.defaultProfile")
   }
 
-  function ensureSelectedVisible() {
-    var item = listRepeater.itemAt(selectedIndex)
-    if (!item || !listFlick) return
-    var top = item.y
-    var bot = item.y + item.height
-    if (top < listFlick.contentY) {
-      listFlick.contentY = Math.max(0, top - Style.space(6))
-    } else if (bot > listFlick.contentY + listFlick.height) {
-      listFlick.contentY = Math.min(
-        Math.max(0, listFlick.contentHeight - listFlick.height),
-        bot - listFlick.height + Style.space(6)
-      )
-    }
-  }
-
   function restoreSelectionById() {
     if (filteredItems.length === 0) {
       selectedIndex = 0
@@ -244,8 +236,17 @@ Panel {
   }
 
   function syncFromStore() {
-    items = Store.data.items || []
+    if (itemsRevision !== Store.data.itemsRevision) {
+      itemsRevision = Store.data.itemsRevision
+      libraryLoaded = itemsRevision > 0
+      refreshingItems = true
+      items = Store.data.items
+      restoreSelectionById()
+      refreshingItems = false
+      updateSelection()
+    }
     activeJobs = Store.data.activeJobs || {}
+    bulkUpdateCount = Store.data.bulkUpdateCount || 0
     updateCount = Store.data.updateCount || 0
     runningCount = Store.data.runningCount || 0
     hiddenCount = Store.data.hiddenCount || 0
@@ -258,11 +259,13 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.4.0"
-    noticeText = Store.data.notice || ""
+    expectedVersion = Store.data.expectedVersion || "0.5.0"
+    if (noticeText !== Store.data.notice) {
+      noticeText = Store.data.notice || ""
+      if (noticeText) noticeClearTimer.restart()
+      else noticeClearTimer.stop()
+    }
     errorText = Store.data.error || ""
-    if (noticeText !== "") noticeClearTimer.restart()
-    restoreSelectionById()
   }
 
   function loadSettingsForm() {
@@ -306,6 +309,8 @@ Panel {
   function saveEditor(item) {
     var svc = Store.service()
     if (!svc || !item) return
+    if (editSandbox && editWrapper.trim()) return Store.setError(strings.t("editor.conflict"))
+    if (!Store.parseEnvText(editEnvText)) return Store.setError(strings.t("editor.badEnv"))
     var trimmedName = editDisplayName.trim()
     if (trimmedName !== editOrigCustomName) {
       svc.renameApp(item.id, trimmedName)
@@ -336,14 +341,20 @@ Panel {
     inspectorTab = "overview"
   }
 
+  function armRemoval() { confirmResetTimer.restart() }
+
+  function reviewCleanup(app) {
+    if (app) review.begin("cleanup", app.id, app.name || app.id)
+  }
+
   function openView(viewName) {
     activeView = viewName
     if (viewName === "settings") {
       loadSettingsForm()
     } else if (viewName === "add") {
-      Qt.callLater(function() { if (addInputField) addInputField.forceActiveFocus() })
+      Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
     } else if (viewName === "library") {
-      Qt.callLater(function() { if (searchField) searchField.forceActiveFocus() })
+      Qt.callLater(function() { if (libraryView.searchInput) libraryView.searchInput.forceActiveFocus() })
     }
   }
 
@@ -363,10 +374,10 @@ Panel {
   }
 
   function requestRefresh() {
+    if (cliMissing) return
     var svc = Store.service()
     if (svc) {
       svc.refreshList()
-      svc.refreshStatus()
     } else if (!fallbackListProc.running) {
       fallbackListStdout = ""
       fallbackListProc.command = [capsuleBin, "--json", "list", "--all"]
@@ -389,10 +400,23 @@ Panel {
     pickProc.running = true
   }
 
+  property string previewTarget: ""
+  property string pendingPreview: ""
+
+  onAddSourceInputChanged: {
+    addAllowUnverified = false
+    previewData = null
+    pendingPreview = ""
+  }
+
   function runPreview(pathOrUrl) {
     var trimmed = String(pathOrUrl || "").trim()
-    if (!trimmed) return
-    if (previewProc.running) previewProc.running = false
+    if (cliMissing || cliOutdated || !Store.canPreview(trimmed)) return
+    if (previewLoading) {
+      pendingPreview = trimmed
+      return
+    }
+    previewTarget = trimmed
     previewStdout = ""
     previewLoading = true
     previewProc.command = [capsuleBin, "--json", "preview", trimmed]
@@ -405,16 +429,14 @@ Panel {
       syncFromStore()
       requestRefresh()
       confirmRemoveId = ""
-      confirmCleanId = ""
       if (activeView === "library") {
-        Qt.callLater(function() { if (searchField) searchField.forceActiveFocus() })
+        Qt.callLater(function() { if (libraryView.searchInput) libraryView.searchInput.forceActiveFocus() })
       } else if (activeView === "add") {
-        Qt.callLater(function() { if (addInputField) addInputField.forceActiveFocus() })
+        Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
       }
     } else {
       pickingFile = false
       confirmRemoveId = ""
-      confirmCleanId = ""
     }
   }
 
@@ -426,7 +448,7 @@ Panel {
     onExited: function(code) {
       root.pickingFile = false
       if (root.opened && root.activeView === "add") {
-        Qt.callLater(function() { if (addInputField) addInputField.forceActiveFocus() })
+        Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
       }
       if (code !== 0) return
       var env = Store.parseEnvelope(root.pickStdout)
@@ -440,8 +462,7 @@ Panel {
         var svc = Store.service()
         if (svc) svc.setCustomIcon(root.pickTargetAppId, root.pickTargetAppName, chosen)
       } else if (root.pickTargetMode === "import") {
-        var svc2 = Store.service()
-        if (svc2) svc2.importLibrary(chosen, false)
+        review.begin("import", chosen, chosen)
       }
     }
   }
@@ -453,12 +474,19 @@ Panel {
     }
     onExited: function(code) {
       root.previewLoading = false
+      if (root.pendingPreview) {
+        var next = root.pendingPreview
+        root.pendingPreview = ""
+        root.runPreview(next)
+        return
+      }
+      if (root.previewTarget !== root.addSourceInput.trim() || root.activeView !== "add") return
       var env = Store.parseEnvelope(root.previewStdout)
       if (code === 0 && env.ok && env.data) {
         root.previewData = env.data
       } else {
         root.previewData = null
-        Store.setError(env.error || "Failed to inspect source")
+        Store.setError(env.error || strings.t("integrate.failed"))
       }
     }
   }
@@ -493,7 +521,6 @@ Panel {
     repeat: false
     onTriggered: {
       root.confirmRemoveId = ""
-      root.confirmCleanId = ""
     }
   }
 
@@ -506,7 +533,7 @@ Panel {
     yielding: root.pinned
     centerOnBar: false
     padding: Style.spacing.panelPadding
-    focusTarget: root.activeView === "add" ? addInputField : searchField
+    focusTarget: root.activeView === "add" ? addView.sourceInput : (root.activeView === "library" ? libraryView.searchInput : contentRoot)
     contentWidth: panel.fittedContentWidth(Style.space(780))
     contentHeight: panel.fittedContentHeight(Style.space(550))
 
@@ -533,6 +560,12 @@ Panel {
 
       Keys.onPressed: function(ev) {
         if (ev.modifiers & Qt.ControlModifier) {
+          if (ev.key === Qt.Key_F) {
+            root.openView("library")
+            libraryView.searchInput.selectAll()
+            ev.accepted = true
+            return
+          }
           if (ev.key === Qt.Key_1) { root.openView("library"); ev.accepted = true; return }
           if (ev.key === Qt.Key_2) { root.openView("add"); ev.accepted = true; return }
           if (ev.key === Qt.Key_3) { root.openView("settings"); ev.accepted = true; return }
@@ -654,10 +687,10 @@ Panel {
 
           // Update-All button when updates exist
           Button {
-            visible: !root.cliMissing && root.updateCount > 0
+            visible: !root.cliMissing && root.bulkUpdateCount > 0
             iconText: "󰇚"
             iconSize: Style.font.bodySmall
-            text: strings.t("panel.updateAll").arg(String(root.updateCount))
+            text: strings.t("panel.updateAll").arg(String(root.bulkUpdateCount))
             fontSize: Style.font.caption
             horizontalPadding: Style.space(9)
             verticalPadding: Style.space(4)
@@ -847,2102 +880,10 @@ Panel {
           }
         }
 
-        // ===================================================================
-        // VIEW 1: LIBRARY (2-PANE MASTER-DETAIL)
-        // ===================================================================
-        Item {
-          Layout.fillWidth: true
-          Layout.fillHeight: true
-          visible: !root.cliMissing && root.activeView === "library"
-
-          // Empty library state
-          ColumnLayout {
-            anchors.centerIn: parent
-            width: Math.min(parent.width - Style.space(32), Style.space(420))
-            visible: root.items.length === 0
-            spacing: Style.space(10)
-
-            Text {
-              Layout.alignment: Qt.AlignHCenter
-              text: "\uf487"
-              textFormat: Text.PlainText
-              font.family: root.fontFam
-              font.pixelSize: Style.font.icon * 2.0
-              color: root.fgDim
-            }
-            Text {
-              Layout.fillWidth: true
-              horizontalAlignment: Text.AlignHCenter
-              text: strings.t("panel.emptyTitle")
-              textFormat: Text.PlainText
-              font.family: root.fontFam
-              font.pixelSize: Style.font.title
-              font.weight: Font.Medium
-              color: root.fg
-            }
-            Text {
-              Layout.fillWidth: true
-              horizontalAlignment: Text.AlignHCenter
-              wrapMode: Text.WordWrap
-              text: strings.t("panel.emptyHint")
-              textFormat: Text.PlainText
-              font.family: root.fontFam
-              font.pixelSize: Style.font.bodySmall
-              color: root.fgDim
-            }
-            RowLayout {
-              Layout.alignment: Qt.AlignHCenter
-              spacing: Style.space(8)
-              Button {
-                iconText: "󰐕"
-                text: strings.t("nav.add")
-                bordered: true
-                accent: root.accentCol
-                onClicked: root.openView("add")
-              }
-              Button {
-                iconText: "󰑐"
-                text: strings.t("panel.sync")
-                bordered: true
-                onClicked: {
-                  var svc = Store.service()
-                  if (svc) svc.syncFolder(false)
-                }
-              }
-            }
-          }
-
-          // Master-Detail split layout
-          RowLayout {
-            id: splitRow
-            anchors.fill: parent
-            visible: root.items.length > 0
-            spacing: Style.space(12)
-
-            // ---- LEFT PANE: Search + Filter Chips + App List --------------
-            ColumnLayout {
-              readonly property int paneW: Math.max(Style.space(240), Math.round(splitRow.width * 0.45))
-              Layout.preferredWidth: paneW
-              Layout.minimumWidth: paneW
-              Layout.maximumWidth: paneW
-              Layout.fillWidth: false
-              Layout.fillHeight: true
-              spacing: Style.space(8)
-
-              TextField {
-                id: searchField
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                placeholderText: strings.t("panel.searchPlaceholder")
-                text: root.filterQuery
-                foreground: root.fg
-                accent: root.accentCol
-                onTextChanged: {
-                  root.filterQuery = text
-                  root.selectedIndex = 0
-                }
-                Keys.onDownPressed: {
-                  if (root.filteredItems.length > 0) {
-                    root.selectedIndex = Math.min(root.filteredItems.length - 1, root.selectedIndex + 1)
-                    root.ensureSelectedVisible()
-                  }
-                }
-                Keys.onUpPressed: {
-                  root.selectedIndex = Math.max(0, root.selectedIndex - 1)
-                  root.ensureSelectedVisible()
-                }
-                Keys.onReturnPressed: function(ev) {
-                  if (root.selectedApp) {
-                    var svc = Store.service()
-                    if (svc) svc.launchApp(root.selectedApp.id, (ev.modifiers & Qt.ShiftModifier) !== 0)
-                    root.dismissIfUnpinned()
-                  }
-                }
-              }
-
-              Flow {
-                Layout.fillWidth: true
-                spacing: Style.space(4)
-
-                Button {
-                  text: strings.t("filter.all") + " (" + String(Math.max(0, root.items.length - root.hiddenCount)) + ")"
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(7)
-                  verticalPadding: Style.space(3)
-                  bordered: true
-                  selected: root.activeFilter === "all"
-                  foreground: root.activeFilter === "all" ? root.accentCol : root.fgDim
-                  accent: root.accentCol
-                  onClicked: { root.activeFilter = "all"; root.selectedIndex = 0 }
-                }
-
-                Button {
-                  visible: root.favoritesCount > 0 || root.activeFilter === "favorites"
-                  iconText: "󰓎"
-                  iconSize: Style.font.caption
-                  text: String(root.favoritesCount)
-                  tooltipText: strings.t("filter.favorites")
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(7)
-                  verticalPadding: Style.space(3)
-                  bordered: true
-                  selected: root.activeFilter === "favorites"
-                  foreground: root.activeFilter === "favorites" ? root.accentCol : root.fgDim
-                  accent: root.accentCol
-                  onClicked: {
-                    root.activeFilter = root.activeFilter === "favorites" ? "all" : "favorites"
-                    root.selectedIndex = 0
-                  }
-                }
-
-                Button {
-                  visible: root.runningCount > 0 || root.activeFilter === "running"
-                  iconText: "󰐊"
-                  iconSize: Style.font.caption
-                  text: strings.t("filter.running") + " (" + String(root.runningCount) + ")"
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(7)
-                  verticalPadding: Style.space(3)
-                  bordered: true
-                  selected: root.activeFilter === "running"
-                  foreground: root.activeFilter === "running" ? root.okCol : root.fgDim
-                  accent: root.okCol
-                  onClicked: {
-                    root.activeFilter = root.activeFilter === "running" ? "all" : "running"
-                    root.selectedIndex = 0
-                  }
-                }
-
-                Button {
-                  visible: root.updateCount > 0 || root.activeFilter === "updates"
-                  iconText: "󰇚"
-                  iconSize: Style.font.caption
-                  text: strings.t("filter.updates") + " (" + String(root.updateCount) + ")"
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(7)
-                  verticalPadding: Style.space(3)
-                  bordered: true
-                  selected: root.activeFilter === "updates"
-                  foreground: root.warningCol
-                  accent: root.warningCol
-                  onClicked: {
-                    root.activeFilter = root.activeFilter === "updates" ? "all" : "updates"
-                    root.selectedIndex = 0
-                  }
-                }
-
-                Button {
-                  visible: root.noSourceCount > 0 || root.activeFilter === "no_source"
-                  text: strings.t("filter.noSource") + " (" + String(root.noSourceCount) + ")"
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(7)
-                  verticalPadding: Style.space(3)
-                  bordered: true
-                  selected: root.activeFilter === "no_source"
-                  foreground: root.activeFilter === "no_source" ? root.accentCol : root.fgDim
-                  accent: root.accentCol
-                  onClicked: {
-                    root.activeFilter = root.activeFilter === "no_source" ? "all" : "no_source"
-                    root.selectedIndex = 0
-                  }
-                }
-
-                Button {
-                  visible: root.hiddenCount > 0 || root.activeFilter === "hidden"
-                  iconText: "󰈉"
-                  iconSize: Style.font.caption
-                  text: strings.t("filter.hidden") + " (" + String(root.hiddenCount) + ")"
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(7)
-                  verticalPadding: Style.space(3)
-                  bordered: true
-                  selected: root.activeFilter === "hidden"
-                  foreground: root.activeFilter === "hidden" ? root.accentCol : root.fgDim
-                  accent: root.accentCol
-                  onClicked: {
-                    root.activeFilter = root.activeFilter === "hidden" ? "all" : "hidden"
-                    root.selectedIndex = 0
-                  }
-                }
-              }
-
-              // No filter matches
-              Item {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                visible: root.filteredItems.length === 0
-
-                Text {
-                  anchors.centerIn: parent
-                  text: strings.t("panel.noMatches")
-                  textFormat: Text.PlainText
-                  font.family: root.fontFam
-                  font.pixelSize: Style.font.bodySmall
-                  color: root.fgDim
-                }
-              }
-
-              // Scrollable App List with EdgeMist + slim scrollbar
-              Item {
-                id: listContainer
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                visible: root.filteredItems.length > 0
-
-                readonly property bool hasOverflow: listFlick.contentHeight > listFlick.height + 2
-
-                Flickable {
-                  id: listFlick
-                  anchors.fill: parent
-                  contentWidth: width
-                  contentHeight: listColumn.implicitHeight
-                  clip: true
-                  boundsBehavior: Flickable.StopAtBounds
-
-                  Column {
-                    id: listColumn
-                    width: listFlick.width - (listContainer.hasOverflow ? Style.space(8) : 0)
-                    spacing: Style.space(4)
-
-                    Repeater {
-                      id: listRepeater
-                      model: root.filteredItems
-
-                      delegate: CursorSurface {
-                        id: rowCard
-                        required property var modelData
-                        required property int index
-
-                        readonly property bool isSelected: root.selectedIndex === index
-                        readonly property var job: root.activeJobs[modelData.id] || null
-
-                        width: listColumn.width
-                        implicitHeight: rowLayout.implicitHeight + Style.space(12)
-                        hasCursor: rowMouse.containsMouse
-                        current: isSelected
-                        bordered: true
-                        foreground: root.fg
-                        accent: root.accentCol
-
-                        MouseArea {
-                          id: rowMouse
-                          anchors.fill: parent
-                          hoverEnabled: true
-                          acceptedButtons: Qt.LeftButton | Qt.RightButton
-                          cursorShape: Qt.PointingHandCursor
-                          onClicked: function(ev) {
-                            root.selectedIndex = rowCard.index
-                            if (ev.button === Qt.RightButton) {
-                              root.inspectorTab = "overview"
-                            }
-                          }
-                          onDoubleClicked: {
-                            var svc = Store.service()
-                            if (svc) svc.launchApp(modelData.id, false)
-                            root.dismissIfUnpinned()
-                          }
-                        }
-
-                        RowLayout {
-                          id: rowLayout
-                          anchors.left: parent.left
-                          anchors.right: parent.right
-                          anchors.verticalCenter: parent.verticalCenter
-                          anchors.leftMargin: Style.space(8)
-                          anchors.rightMargin: Style.space(6)
-                          spacing: Style.space(9)
-
-                          // Rounded icon backdrop
-                          Rectangle {
-                            Layout.preferredWidth: Style.space(34)
-                            Layout.preferredHeight: Style.space(34)
-                            radius: Style.cornerRadius
-                            color: Util.alpha(root.fg, 0.08)
-                            border.width: 1
-                            border.color: Util.alpha(root.fg, 0.10)
-
-                            Image {
-                              id: rowIcon
-                              anchors.fill: parent
-                              anchors.margins: Style.space(3)
-                              visible: !!modelData.icon_path && status === Image.Ready
-                              source: modelData.icon_path ? ("file://" + modelData.icon_path) : ""
-                              fillMode: Image.PreserveAspectFit
-                              asynchronous: true
-                              smooth: true
-                              cache: false
-                              sourceSize.width: 64
-                              sourceSize.height: 64
-                            }
-
-                            Text {
-                              anchors.centerIn: parent
-                              visible: !rowIcon.visible
-                              text: "\uf487"
-                              textFormat: Text.PlainText
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.icon * 1.05
-                              color: root.fgDim
-                            }
-
-                            Rectangle {
-                              visible: !!modelData.running
-                              width: Style.space(8)
-                              height: Style.space(8)
-                              radius: width / 2
-                              anchors.right: parent.right
-                              anchors.bottom: parent.bottom
-                              anchors.margins: -Style.space(1)
-                              color: root.okCol
-                              border.width: 1
-                              border.color: Commons.Color.popups.background
-                            }
-                          }
-
-                          ColumnLayout {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            spacing: Style.space(1)
-
-                            RowLayout {
-                              Layout.fillWidth: true
-                              spacing: Style.space(5)
-
-                              Text {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                text: modelData.name || modelData.id
-                                textFormat: Text.PlainText
-                                elide: Text.ElideRight
-                                font.family: root.fontFam
-                                font.pixelSize: Style.font.body
-                                font.weight: rowCard.isSelected ? Font.DemiBold : Font.Medium
-                                color: modelData.file_exists === false ? root.urgentCol : root.fg
-                              }
-
-                              Text {
-                                visible: !!modelData.update_available
-                                text: "󰇚"
-                                textFormat: Text.PlainText
-                                font.family: root.fontFam
-                                font.pixelSize: Style.font.bodySmall
-                                color: root.warningCol
-                              }
-                            }
-
-                            Text {
-                              Layout.fillWidth: true
-                              Layout.minimumWidth: 0
-                              text: {
-                                if (rowCard.job) {
-                                  return strings.t("row.updating").arg(String(rowCard.job.percent || 0))
-                                }
-                                var parts = []
-                                if (modelData.running) parts.push(strings.t("row.running"))
-                                if (modelData.version) parts.push(modelData.version)
-                                var sz = Store.formatBytes(modelData.size_bytes)
-                                if (sz && sz !== "0 B") parts.push(sz)
-                                if (modelData.file_exists === false) parts.push(strings.t("row.missingFile"))
-                                return parts.join(" · ")
-                              }
-                              textFormat: Text.PlainText
-                              elide: Text.ElideRight
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
-                              color: rowCard.job ? root.accentCol : (modelData.running ? root.okCol : root.fgDim)
-                            }
-                          }
-
-                          PanelActionButton {
-                            iconText: modelData.favorite ? "󰓎" : "󰓒"
-                            tooltipText: strings.t("row.favorite")
-                            foreground: modelData.favorite ? root.accentCol : root.fgFaint
-                            hoverColor: root.accentCol
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc) svc.toggleFavorite(modelData.id, modelData.name, !modelData.favorite)
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-
-                EdgeMist {
-                  anchors.top: parent.top
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  height: Style.space(18)
-                  edge: "top"
-                  tint: Commons.Color.popups.background
-                  visible: listContainer.hasOverflow && listFlick.contentY > 2
-                }
-
-                EdgeMist {
-                  anchors.bottom: parent.bottom
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  height: Style.space(22)
-                  edge: "bottom"
-                  tint: Commons.Color.popups.background
-                  visible: listContainer.hasOverflow && (listFlick.contentY + listFlick.height) < (listFlick.contentHeight - 2)
-                }
-
-                Rectangle {
-                  visible: listContainer.hasOverflow
-                  anchors.top: parent.top
-                  anchors.bottom: parent.bottom
-                  anchors.right: parent.right
-                  anchors.topMargin: Style.space(2)
-                  anchors.bottomMargin: Style.space(2)
-                  width: Style.space(3)
-                  radius: width / 2
-                  color: Util.alpha(root.fg, 0.08)
-
-                  Rectangle {
-                    width: parent.width
-                    radius: width / 2
-                    color: Util.alpha(root.accentCol, 0.55)
-                    y: listFlick.contentHeight > 0
-                      ? Math.max(0, Math.min(parent.height - height, (listFlick.contentY / listFlick.contentHeight) * parent.height))
-                      : 0
-                    height: listFlick.contentHeight > 0
-                      ? Math.max(Style.space(24), (listFlick.height / listFlick.contentHeight) * parent.height)
-                      : parent.height
-                  }
-                }
-              }
-            }
-
-            // Vertical hairline separator
-            Rectangle {
-              Layout.fillHeight: true
-              Layout.preferredWidth: 1
-              Layout.minimumWidth: 1
-              Layout.maximumWidth: 1
-              color: root.borderHairline
-            }
-
-            // ---- RIGHT PANE: SELECTED APP INSPECTOR -----------------------
-            Item {
-              Layout.fillWidth: true
-              Layout.minimumWidth: 0
-              Layout.fillHeight: true
-              clip: true
-
-              Text {
-                anchors.centerIn: parent
-                width: parent.width - Style.space(24)
-                visible: root.selectedApp === null
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-                text: strings.t("inspector.selectPrompt")
-                textFormat: Text.PlainText
-                font.family: root.fontFam
-                font.pixelSize: Style.font.bodySmall
-                color: root.fgDim
-              }
-
-              ColumnLayout {
-                anchors.fill: parent
-                visible: root.selectedApp !== null
-                spacing: Style.space(10)
-
-                // Hero App Header
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(12)
-
-                  Rectangle {
-                    Layout.preferredWidth: Style.space(52)
-                    Layout.preferredHeight: Style.space(52)
-                    radius: Style.cornerRadius
-                    color: Util.alpha(root.fg, 0.08)
-                    border.width: 1
-                    border.color: root.borderHairline
-
-                    Image {
-                      id: heroIcon
-                      anchors.fill: parent
-                      anchors.margins: Style.space(5)
-                      visible: root.selectedApp && !!root.selectedApp.icon_path && status === Image.Ready
-                      source: (root.selectedApp && root.selectedApp.icon_path) ? ("file://" + root.selectedApp.icon_path) : ""
-                      fillMode: Image.PreserveAspectFit
-                      asynchronous: true
-                      smooth: true
-                      cache: false
-                      sourceSize.width: 128
-                      sourceSize.height: 128
-                    }
-
-                    Text {
-                      anchors.centerIn: parent
-                      visible: !heroIcon.visible
-                      text: "\uf487"
-                      textFormat: Text.PlainText
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.icon * 1.5
-                      color: root.fgDim
-                    }
-
-                    Rectangle {
-                      visible: root.selectedApp && !!root.selectedApp.running
-                      width: Style.space(10)
-                      height: Style.space(10)
-                      radius: width / 2
-                      anchors.right: parent.right
-                      anchors.bottom: parent.bottom
-                      anchors.margins: -Style.space(2)
-                      color: root.okCol
-                      border.width: 2
-                      border.color: Commons.Color.popups.background
-                    }
-                  }
-
-                  ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    spacing: Style.space(2)
-
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      text: root.selectedApp ? (root.selectedApp.name || root.selectedApp.id) : ""
-                      textFormat: Text.PlainText
-                      elide: Text.ElideRight
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.title
-                      font.weight: Font.DemiBold
-                      color: root.fg
-                    }
-
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      text: {
-                        if (!root.selectedApp) return ""
-                        var parts = []
-                        if (root.selectedApp.version) parts.push("v" + root.selectedApp.version)
-                        if (root.selectedApp.format) parts.push(root.selectedApp.format.replace("type2-", ""))
-                        var sz = Store.formatBytes(root.selectedApp.size_bytes)
-                        if (sz && sz !== "0 B") parts.push(sz)
-                        return parts.join(" · ")
-                      }
-                      textFormat: Text.PlainText
-                      elide: Text.ElideRight
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.caption
-                      color: root.fgDim
-                    }
-
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      visible: root.selectedApp && !!root.selectedApp.hidden
-                      text: "󰈉 " + strings.t("row.hidden")
-                      textFormat: Text.PlainText
-                      elide: Text.ElideRight
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.caption
-                      color: root.fgDim
-                    }
-
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      visible: root.selectedApp && !!root.selectedApp.update_available
-                      text: root.selectedApp && root.selectedApp.update_source
-                        ? ("󰇚 " + (root.selectedApp.version || "?") + " → " + (root.selectedApp.update_source.available_version || "latest"))
-                        : ""
-                      textFormat: Text.PlainText
-                      elide: Text.ElideRight
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.caption
-                      font.weight: Font.DemiBold
-                      color: root.warningCol
-                    }
-                  }
-                }
-
-                // Live Update Progress Bar
-                ColumnLayout {
-                  Layout.fillWidth: true
-                  visible: root.selectedJob !== null
-                  spacing: Style.space(4)
-
-                  RowLayout {
-                    Layout.fillWidth: true
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      text: root.selectedJob
-                        ? (root.selectedJob.message || strings.t("row.updating").arg(String(root.selectedJob.percent || 0)))
-                        : ""
-                      textFormat: Text.PlainText
-                      elide: Text.ElideRight
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.caption
-                      color: root.accentCol
-                    }
-                    Text {
-                      visible: root.selectedJob && !!root.selectedJob.usedDelta
-                      text: strings.t("row.delta")
-                      textFormat: Text.PlainText
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.caption
-                      color: root.okCol
-                    }
-                    Text {
-                      text: root.selectedJob ? (String(root.selectedJob.percent || 0) + "%") : ""
-                      textFormat: Text.PlainText
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.caption
-                      color: root.fgDim
-                    }
-                  }
-
-                  Rectangle {
-                    Layout.fillWidth: true
-                    height: Style.space(5)
-                    radius: height / 2
-                    color: Util.alpha(root.fg, 0.12)
-
-                    Rectangle {
-                      height: parent.height
-                      radius: parent.radius
-                      color: root.accentCol
-                      width: parent.width * Math.max(0.03, Math.min(1.0, (root.selectedJob ? (root.selectedJob.percent || 0) : 0) / 100.0))
-                      Behavior on width {
-                        NumberAnimation {
-                          duration: Style.duration(140)
-                          easing.type: Easing.OutCubic
-                        }
-                      }
-                    }
-                  }
-                }
-
-                // Primary Action Buttons + Inspector Sub-tabs
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(6)
-
-                  Button {
-                    iconText: "󰐊"
-                    iconSize: Style.font.bodySmall
-                    text: (root.selectedApp && root.selectedApp.running) ? strings.t("row.focus") : strings.t("row.launch")
-                    fontSize: Style.font.bodySmall
-                    horizontalPadding: Style.space(12)
-                    verticalPadding: Style.space(5)
-                    bordered: true
-                    selected: true
-                    foreground: root.accentCol
-                    accent: root.accentCol
-                    onClicked: {
-                      var svc = Store.service()
-                      if (svc && root.selectedApp) svc.launchApp(root.selectedApp.id, false)
-                      root.dismissIfUnpinned()
-                    }
-                  }
-
-                  Button {
-                    visible: root.selectedApp && !!root.selectedApp.update_available && !root.selectedJob
-                    iconText: "󰇚"
-                    iconSize: Style.font.bodySmall
-                    text: strings.t("row.update")
-                    fontSize: Style.font.bodySmall
-                    horizontalPadding: Style.space(10)
-                    verticalPadding: Style.space(5)
-                    bordered: true
-                    foreground: root.warningCol
-                    accent: root.warningCol
-                    onClicked: {
-                      var svc = Store.service()
-                      if (svc && root.selectedApp) {
-                        var allowUnv = root.selectedApp.update_source ? !!root.selectedApp.update_source.allow_unverified : false
-                        svc.queueUpdate(root.selectedApp.id, allowUnv)
-                      }
-                    }
-                  }
-
-                  Button {
-                    visible: root.selectedApp && !!root.selectedApp.running
-                    iconText: "󰓛"
-                    iconSize: Style.font.bodySmall
-                    text: strings.t("row.quit")
-                    fontSize: Style.font.bodySmall
-                    horizontalPadding: Style.space(10)
-                    verticalPadding: Style.space(5)
-                    bordered: true
-                    foreground: root.urgentCol
-                    accent: root.urgentCol
-                    onClicked: {
-                      var svc = Store.service()
-                      if (svc && root.selectedApp) svc.quitApp(root.selectedApp.id, root.selectedApp.name)
-                    }
-                  }
-
-                  Item { Layout.fillWidth: true }
-
-                  Button {
-                    text: strings.t("inspector.overview")
-                    fontSize: Style.font.caption
-                    horizontalPadding: Style.space(8)
-                    verticalPadding: Style.space(4)
-                    bordered: true
-                    selected: root.inspectorTab === "overview"
-                    foreground: root.inspectorTab === "overview" ? root.accentCol : root.fgDim
-                    accent: root.accentCol
-                    onClicked: root.inspectorTab = "overview"
-                  }
-
-                  Button {
-                    iconText: "󰒓"
-                    iconSize: Style.font.caption
-                    text: strings.t("inspector.config")
-                    fontSize: Style.font.caption
-                    horizontalPadding: Style.space(8)
-                    verticalPadding: Style.space(4)
-                    bordered: true
-                    selected: root.inspectorTab === "config"
-                    foreground: root.inspectorTab === "config" ? root.accentCol : root.fgDim
-                    accent: root.accentCol
-                    onClicked: {
-                      if (root.selectedApp) root.loadConfigFormFor(root.selectedApp)
-                      root.inspectorTab = "config"
-                    }
-                  }
-                }
-
-                PanelSeparator { Layout.fillWidth: true }
-
-                // Scrollable Inspector Content Area (Overview or Configure)
-                Item {
-                  id: inspectorScrollContainer
-                  Layout.fillWidth: true
-                  Layout.fillHeight: true
-
-                  readonly property bool hasOverflow: inspectorFlick.contentHeight > inspectorFlick.height + 2
-
-                  Flickable {
-                    id: inspectorFlick
-                    anchors.fill: parent
-                    contentWidth: width
-                    contentHeight: inspectorStack.implicitHeight
-                    clip: true
-                    boundsBehavior: Flickable.StopAtBounds
-
-                    Item {
-                      id: inspectorStack
-                      width: inspectorFlick.width - (inspectorScrollContainer.hasOverflow ? Style.space(8) : 0)
-                      implicitHeight: root.inspectorTab === "overview" ? overviewCol.implicitHeight : configCol.implicitHeight
-
-                      // ---- SUB-TAB A: OVERVIEW ----------------------------
-                      ColumnLayout {
-                        id: overviewCol
-                        width: parent.width
-                        visible: root.inspectorTab === "overview"
-                        spacing: Style.space(10)
-
-                        PanelSectionHeader {
-                          text: strings.t("inspector.actions")
-                          foreground: root.fg
-                        }
-
-                        GridLayout {
-                          Layout.fillWidth: true
-                          columns: 2
-                          columnSpacing: Style.space(6)
-                          rowSpacing: Style.space(6)
-
-                          Button {
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: "󰐊"
-                            iconSize: Style.font.caption
-                            text: strings.t("menu.newInstance")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) svc.launchApp(root.selectedApp.id, true)
-                              root.dismissIfUnpinned()
-                            }
-                          }
-
-                          // Desktop Actions parsed from [Desktop Action ...]
-                          Repeater {
-                            model: (root.selectedApp && root.selectedApp.actions) ? root.selectedApp.actions : []
-                            delegate: Button {
-                              required property var modelData
-                              Layout.fillWidth: true
-                              Layout.preferredWidth: 1
-                              leftAlign: true
-                              iconText: "󰐊"
-                              iconSize: Style.font.caption
-                              text: modelData.name || modelData.id
-                              fontSize: Style.font.caption
-                              horizontalPadding: Style.space(9)
-                              verticalPadding: Style.space(5)
-                              bordered: true
-                              accent: root.accentCol
-                              onClicked: {
-                                var svc = Store.service()
-                                if (svc && root.selectedApp) svc.launchAction(root.selectedApp.id, modelData.id)
-                                root.dismissIfUnpinned()
-                              }
-                            }
-                          }
-
-                          Button {
-                            visible: root.selectedApp && !!root.selectedApp.update_source
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: "󰔪"
-                            iconSize: Style.font.caption
-                            text: strings.t("menu.checkUpdate")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) svc.checkUpdates(root.selectedApp.id, false)
-                            }
-                          }
-
-                          Button {
-                            visible: root.selectedReleaseUrl !== ""
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: "󰌹"
-                            iconSize: Style.font.caption
-                            text: strings.t("menu.openRelease")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc) svc.openUrl(root.selectedReleaseUrl)
-                              root.dismissIfUnpinned()
-                            }
-                          }
-
-                          Button {
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: "󰉋"
-                            iconSize: Style.font.caption
-                            text: strings.t("menu.openFolder")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) svc.openFolder(root.selectedApp.file_path)
-                              root.dismissIfUnpinned()
-                            }
-                          }
-
-                          Button {
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: "󰝰"
-                            iconSize: Style.font.caption
-                            text: strings.t("menu.extract")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) svc.extractApp(root.selectedApp.id, root.selectedApp.name)
-                              root.dismissIfUnpinned()
-                            }
-                          }
-
-                          Button {
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: "󰆏"
-                            iconSize: Style.font.caption
-                            text: strings.t("menu.copyCli")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) svc.copyToClipboard("capsule launch " + root.selectedApp.id, "CLI command")
-                            }
-                          }
-
-                          Button {
-                            visible: root.selectedApp && !!root.selectedApp.sha256
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: "󰆏"
-                            iconSize: Style.font.caption
-                            text: strings.t("menu.copySha")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) svc.copyToClipboard(root.selectedApp.sha256, "SHA-256")
-                            }
-                          }
-
-                          Button {
-                            visible: root.selectedApp && !!root.selectedApp.can_rollback && !root.selectedJob
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: "󰕌"
-                            iconSize: Style.font.caption
-                            text: strings.t("menu.rollback")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) svc.rollbackApp(root.selectedApp.id, root.selectedApp.name)
-                            }
-                          }
-
-                          Button {
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: (root.selectedApp && root.selectedApp.hidden) ? "󰈈" : "󰈉"
-                            iconSize: Style.font.caption
-                            text: (root.selectedApp && root.selectedApp.hidden) ? strings.t("menu.unhide") : strings.t("menu.hide")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) {
-                                svc.setHidden(root.selectedApp.id, root.selectedApp.name, !root.selectedApp.hidden)
-                              }
-                            }
-                          }
-                        }
-
-                        PanelSectionHeader {
-                          text: strings.t("inspector.details")
-                          foreground: root.fg
-                        }
-
-                        Rectangle {
-                          Layout.fillWidth: true
-                          implicitHeight: detailsCol.implicitHeight + Style.space(16)
-                          radius: Style.cornerRadius
-                          color: root.subtleFill
-                          border.width: 1
-                          border.color: root.borderHairline
-
-                          ColumnLayout {
-                            id: detailsCol
-                            anchors.fill: parent
-                            anchors.margins: Style.space(8)
-                            spacing: Style.space(6)
-
-                            RowLayout {
-                              Layout.fillWidth: true
-                              spacing: Style.space(8)
-                              Text {
-                                text: strings.t("inspector.sourceLabel")
-                                textFormat: Text.PlainText
-                                font.family: root.fontFam
-                                font.pixelSize: Style.font.caption
-                                color: root.fgDim
-                              }
-                              Text {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                horizontalAlignment: Text.AlignRight
-                                elide: Text.ElideRight
-                                text: {
-                                  if (!root.selectedApp || !root.selectedApp.update_source) return strings.t("inspector.noSource")
-                                  var s = root.selectedApp.update_source
-                                  return (s.kind || "") + ":" + (s.repo || s.url || "")
-                                }
-                                textFormat: Text.PlainText
-                                font.family: root.fontFam
-                                font.pixelSize: Style.font.caption
-                                color: (root.selectedApp && root.selectedApp.update_source) ? root.accentCol : root.fgFaint
-                              }
-                            }
-
-                            RowLayout {
-                              Layout.fillWidth: true
-                              spacing: Style.space(8)
-                              Text {
-                                text: strings.t("inspector.launchLabel")
-                                textFormat: Text.PlainText
-                                font.family: root.fontFam
-                                font.pixelSize: Style.font.caption
-                                color: root.fgDim
-                              }
-                              Text {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                horizontalAlignment: Text.AlignRight
-                                elide: Text.ElideRight
-                                text: root.launchProfileSummary(root.selectedApp)
-                                textFormat: Text.PlainText
-                                font.family: root.fontFam
-                                font.pixelSize: Style.font.caption
-                                color: root.fg
-                              }
-                            }
-
-                            RowLayout {
-                              Layout.fillWidth: true
-                              spacing: Style.space(8)
-                              Text {
-                                text: strings.t("inspector.fileLabel")
-                                textFormat: Text.PlainText
-                                font.family: root.fontFam
-                                font.pixelSize: Style.font.caption
-                                color: root.fgDim
-                              }
-                              Text {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                horizontalAlignment: Text.AlignRight
-                                elide: Text.ElideMiddle
-                                text: root.selectedApp ? root.shortPath(root.selectedApp.file_path) : ""
-                                textFormat: Text.PlainText
-                                font.family: root.fontFam
-                                font.pixelSize: Style.font.caption
-                                color: root.fgDim
-                              }
-                            }
-                          }
-                        }
-
-                        PanelSectionHeader {
-                          text: strings.t("inspector.danger")
-                          foreground: root.fg
-                        }
-
-                        GridLayout {
-                          Layout.fillWidth: true
-                          columns: 2
-                          columnSpacing: Style.space(6)
-                          rowSpacing: Style.space(6)
-
-                          Button {
-                            readonly property bool armed: root.selectedApp && root.confirmRemoveId === root.selectedApp.id
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: armed ? "󰄬" : "󰆴"
-                            iconSize: Style.font.caption
-                            text: armed ? strings.t("menu.confirmRemove") : strings.t("menu.remove")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            foreground: root.urgentCol
-                            accent: root.urgentCol
-                            bordered: true
-                            selected: armed
-                            onClicked: {
-                              if (!root.selectedApp) return
-                              if (!armed) {
-                                root.confirmCleanId = ""
-                                root.confirmRemoveId = root.selectedApp.id
-                                confirmResetTimer.restart()
-                              } else {
-                                root.confirmRemoveId = ""
-                                var svc = Store.service()
-                                if (svc) svc.removeApp(root.selectedApp.id, root.selectedApp.name, true, false)
-                              }
-                            }
-                          }
-
-                          Button {
-                            readonly property bool armed: root.selectedApp && root.confirmCleanId === root.selectedApp.id
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            leftAlign: true
-                            iconText: armed ? "󰄬" : "󰆴"
-                            iconSize: Style.font.caption
-                            text: armed ? strings.t("menu.confirmClean") : strings.t("menu.removeClean")
-                            fontSize: Style.font.caption
-                            horizontalPadding: Style.space(9)
-                            verticalPadding: Style.space(5)
-                            foreground: root.urgentCol
-                            accent: root.urgentCol
-                            bordered: true
-                            selected: armed
-                            onClicked: {
-                              if (!root.selectedApp) return
-                              if (!armed) {
-                                root.confirmRemoveId = ""
-                                root.confirmCleanId = root.selectedApp.id
-                                confirmResetTimer.restart()
-                              } else {
-                                root.confirmCleanId = ""
-                                var svc = Store.service()
-                                if (svc) svc.removeApp(root.selectedApp.id, root.selectedApp.name, true, true)
-                              }
-                            }
-                          }
-                        }
-                      }
-
-                      // ---- SUB-TAB B: PER-APP CONFIGURE -------------------
-                      ColumnLayout {
-                        id: configCol
-                        width: parent.width
-                        visible: root.inspectorTab === "config"
-                        spacing: Style.space(8)
-
-                        PanelSectionHeader {
-                          text: strings.t("editor.nameSection")
-                          foreground: root.fg
-                        }
-
-                        TextField {
-                          Layout.fillWidth: true
-                          Layout.minimumWidth: 0
-                          placeholderText: strings.t("editor.displayName")
-                          text: root.editDisplayName
-                          foreground: root.fg
-                          accent: root.accentCol
-                          onTextChanged: root.editDisplayName = text
-                        }
-
-                        PanelSectionHeader {
-                          text: strings.t("editor.sourceSection")
-                          foreground: root.fg
-                        }
-
-                        Flow {
-                          Layout.fillWidth: true
-                          spacing: Style.space(4)
-                          Repeater {
-                            model: ["github", "gitlab", "codeberg", "zsync", "static"]
-                            delegate: Button {
-                              required property string modelData
-                              text: modelData
-                              fontSize: Style.font.caption
-                              horizontalPadding: Style.space(8)
-                              verticalPadding: Style.space(4)
-                              selected: root.editKind === modelData
-                              bordered: true
-                              accent: root.accentCol
-                              onClicked: root.editKind = modelData
-                            }
-                          }
-                        }
-
-                        TextField {
-                          Layout.fillWidth: true
-                          Layout.minimumWidth: 0
-                          visible: root.editKind === "github" || root.editKind === "gitlab" || root.editKind === "codeberg" || root.editKind === "forgejo"
-                          placeholderText: strings.t("editor.repo")
-                          text: root.editRepo
-                          foreground: root.fg
-                          accent: root.accentCol
-                          onTextChanged: root.editRepo = text
-                        }
-
-                        TextField {
-                          Layout.fillWidth: true
-                          Layout.minimumWidth: 0
-                          visible: root.editKind === "zsync" || root.editKind === "static" || root.editKind === "gitlab" || root.editKind === "forgejo"
-                          placeholderText: strings.t("editor.url")
-                          text: root.editUrl
-                          foreground: root.fg
-                          accent: root.accentCol
-                          onTextChanged: root.editUrl = text
-                        }
-
-                        RowLayout {
-                          Layout.fillWidth: true
-                          spacing: Style.space(6)
-                          TextField {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            placeholderText: strings.t("editor.glob")
-                            text: root.editGlob
-                            foreground: root.fg
-                            accent: root.accentCol
-                            onTextChanged: root.editGlob = text
-                          }
-                          TextField {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            placeholderText: strings.t("editor.tagPrefix")
-                            text: root.editTagPrefix
-                            foreground: root.fg
-                            accent: root.accentCol
-                            onTextChanged: root.editTagPrefix = text
-                          }
-                        }
-
-                        GridLayout {
-                          Layout.fillWidth: true
-                          columns: 2
-                          columnSpacing: Style.space(10)
-                          rowSpacing: Style.space(4)
-
-                          RowLayout {
-                            Layout.fillWidth: true
-                            Text {
-                              Layout.fillWidth: true
-                              Layout.minimumWidth: 0
-                              elide: Text.ElideRight
-                              text: strings.t("editor.prereleases")
-                              textFormat: Text.PlainText
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
-                              color: root.fgDim
-                            }
-                            ToggleSwitch {
-                              checked: root.editPrereleases
-                              onToggled: root.editPrereleases = !root.editPrereleases
-                            }
-                          }
-
-                          RowLayout {
-                            Layout.fillWidth: true
-                            Text {
-                              Layout.fillWidth: true
-                              Layout.minimumWidth: 0
-                              elide: Text.ElideRight
-                              text: strings.t("editor.allowUnverified")
-                              textFormat: Text.PlainText
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
-                              color: root.fgDim
-                            }
-                            ToggleSwitch {
-                              checked: root.editAllowUnverified
-                              onToggled: root.editAllowUnverified = !root.editAllowUnverified
-                            }
-                          }
-                        }
-
-                        PanelSectionHeader {
-                          text: strings.t("editor.launchSection")
-                          foreground: root.fg
-                        }
-
-                        TextField {
-                          Layout.fillWidth: true
-                          Layout.minimumWidth: 0
-                          placeholderText: strings.t("editor.args")
-                          text: root.editArgs
-                          foreground: root.fg
-                          accent: root.accentCol
-                          onTextChanged: root.editArgs = text
-                        }
-
-                        TextField {
-                          Layout.fillWidth: true
-                          Layout.minimumWidth: 0
-                          placeholderText: strings.t("editor.env")
-                          text: root.editEnvText
-                          foreground: root.fg
-                          accent: root.accentCol
-                          onTextChanged: root.editEnvText = text
-                        }
-
-                        TextField {
-                          Layout.fillWidth: true
-                          Layout.minimumWidth: 0
-                          placeholderText: strings.t("editor.wrapper")
-                          text: root.editWrapper
-                          foreground: root.fg
-                          accent: root.accentCol
-                          onTextChanged: root.editWrapper = text
-                        }
-
-                        RowLayout {
-                          Layout.fillWidth: true
-                          spacing: Style.space(6)
-                          TextField {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            placeholderText: strings.t("editor.hidpi")
-                            text: root.editHidpi
-                            foreground: root.fg
-                            accent: root.accentCol
-                            onTextChanged: root.editHidpi = text
-                          }
-                          TextField {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            placeholderText: strings.t("editor.wayland")
-                            text: root.editWayland
-                            foreground: root.fg
-                            accent: root.accentCol
-                            onTextChanged: root.editWayland = text
-                          }
-                        }
-
-                        GridLayout {
-                          Layout.fillWidth: true
-                          columns: 2
-                          columnSpacing: Style.space(10)
-                          rowSpacing: Style.space(4)
-
-                          RowLayout {
-                            Layout.fillWidth: true
-                            Text {
-                              Layout.fillWidth: true
-                              Layout.minimumWidth: 0
-                              elide: Text.ElideRight
-                              text: strings.t("editor.gamemode")
-                              textFormat: Text.PlainText
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
-                              color: root.fgDim
-                            }
-                            ToggleSwitch {
-                              checked: root.editGamemode
-                              onToggled: root.editGamemode = !root.editGamemode
-                            }
-                          }
-
-                          RowLayout {
-                            Layout.fillWidth: true
-                            Text {
-                              Layout.fillWidth: true
-                              Layout.minimumWidth: 0
-                              elide: Text.ElideRight
-                              text: strings.t("editor.mangohud")
-                              textFormat: Text.PlainText
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
-                              color: root.fgDim
-                            }
-                            ToggleSwitch {
-                              checked: root.editMangohud
-                              onToggled: root.editMangohud = !root.editMangohud
-                            }
-                          }
-
-                          RowLayout {
-                            Layout.fillWidth: true
-                            Text {
-                              Layout.fillWidth: true
-                              Layout.minimumWidth: 0
-                              elide: Text.ElideRight
-                              text: strings.t("editor.sandbox")
-                              textFormat: Text.PlainText
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
-                              color: root.fgDim
-                            }
-                            ToggleSwitch {
-                              checked: root.editSandbox
-                              onToggled: root.editSandbox = !root.editSandbox
-                            }
-                          }
-
-                          RowLayout {
-                            Layout.fillWidth: true
-                            Text {
-                              Layout.fillWidth: true
-                              Layout.minimumWidth: 0
-                              elide: Text.ElideRight
-                              text: strings.t("editor.extractAndRun")
-                              textFormat: Text.PlainText
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
-                              color: root.fgDim
-                            }
-                            ToggleSwitch {
-                              checked: root.editExtractAndRun
-                              onToggled: root.editExtractAndRun = !root.editExtractAndRun
-                            }
-                          }
-
-                          RowLayout {
-                            Layout.fillWidth: true
-                            Text {
-                              Layout.fillWidth: true
-                              Layout.minimumWidth: 0
-                              elide: Text.ElideRight
-                              text: strings.t("editor.autostart")
-                              textFormat: Text.PlainText
-                              font.family: root.fontFam
-                              font.pixelSize: Style.font.caption
-                              color: root.fgDim
-                            }
-                            ToggleSwitch {
-                              checked: root.editAutostart
-                              onToggled: root.editAutostart = !root.editAutostart
-                            }
-                          }
-                        }
-
-                        Flow {
-                          Layout.fillWidth: true
-                          Layout.topMargin: Style.space(4)
-                          spacing: Style.space(6)
-
-                          Button {
-                            iconText: "󰋩"
-                            iconSize: Style.font.caption
-                            text: strings.t("editor.chooseIcon")
-                            fontSize: Style.font.caption
-                            bordered: true
-                            onClicked: {
-                              if (root.selectedApp) root.startFilePick("icon", root.selectedApp.id, root.selectedApp.name)
-                            }
-                          }
-
-                          Button {
-                            iconText: "󰑐"
-                            iconSize: Style.font.caption
-                            text: strings.t("editor.resetIcon")
-                            fontSize: Style.font.caption
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) svc.resetIcon(root.selectedApp.id, root.selectedApp.name)
-                            }
-                          }
-
-                          Button {
-                            visible: root.selectedApp && !!root.selectedApp.update_source
-                            text: strings.t("editor.clearSource")
-                            fontSize: Style.font.caption
-                            foreground: root.urgentCol
-                            bordered: true
-                            onClicked: {
-                              var svc = Store.service()
-                              if (svc && root.selectedApp) svc.saveSource(root.selectedApp.id, root.selectedApp.name, { clear: true })
-                              root.inspectorTab = "overview"
-                            }
-                          }
-
-                          Button {
-                            iconText: "󰄬"
-                            iconSize: Style.font.caption
-                            text: strings.t("editor.save")
-                            fontSize: Style.font.caption
-                            bordered: true
-                            selected: true
-                            accent: root.accentCol
-                            foreground: root.accentCol
-                            onClicked: root.saveEditor(root.selectedApp)
-                          }
-                        }
-                      }
-                    }
-                  }
-
-                  EdgeMist {
-                    anchors.bottom: parent.bottom
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    height: Style.space(20)
-                    edge: "bottom"
-                    tint: Commons.Color.popups.background
-                    visible: inspectorScrollContainer.hasOverflow && (inspectorFlick.contentY + inspectorFlick.height) < (inspectorFlick.contentHeight - 2)
-                  }
-
-                  Rectangle {
-                    visible: inspectorScrollContainer.hasOverflow
-                    anchors.top: parent.top
-                    anchors.bottom: parent.bottom
-                    anchors.right: parent.right
-                    width: Style.space(3)
-                    radius: width / 2
-                    color: Util.alpha(root.fg, 0.08)
-
-                    Rectangle {
-                      width: parent.width
-                      radius: width / 2
-                      color: Util.alpha(root.accentCol, 0.55)
-                      y: inspectorFlick.contentHeight > 0
-                        ? Math.max(0, Math.min(parent.height - height, (inspectorFlick.contentY / inspectorFlick.contentHeight) * parent.height))
-                        : 0
-                      height: inspectorFlick.contentHeight > 0
-                        ? Math.max(Style.space(24), (inspectorFlick.height / inspectorFlick.contentHeight) * parent.height)
-                        : parent.height
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // ===================================================================
-        // VIEW 2: ADD APPIMAGE OR REPOSITORY (DEDICATED SPACIOUS PAGE)
-        // ===================================================================
-        Flickable {
-          Layout.fillWidth: true
-          Layout.fillHeight: true
-          visible: !root.cliMissing && root.activeView === "add"
-          contentWidth: width
-          contentHeight: addPageCol.implicitHeight
-          clip: true
-          boundsBehavior: Flickable.StopAtBounds
-
-          ColumnLayout {
-            id: addPageCol
-            width: parent.width
-            spacing: Style.space(12)
-
-            ColumnLayout {
-              Layout.fillWidth: true
-              spacing: Style.space(4)
-
-              Text {
-                Layout.fillWidth: true
-                text: strings.t("integrate.title")
-                textFormat: Text.PlainText
-                font.family: root.fontFam
-                font.pixelSize: Style.font.title
-                font.weight: Font.DemiBold
-                color: root.fg
-              }
-
-              Text {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                wrapMode: Text.WordWrap
-                text: strings.t("integrate.subtitle")
-                textFormat: Text.PlainText
-                font.family: root.fontFam
-                font.pixelSize: Style.font.bodySmall
-                color: root.fgDim
-              }
-            }
-
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Style.space(8)
-
-              TextField {
-                id: addInputField
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                placeholderText: strings.t("integrate.placeholder")
-                text: root.addSourceInput
-                foreground: root.fg
-                accent: root.accentCol
-                onTextChanged: root.addSourceInput = text
-                onAccepted: root.runPreview(text)
-              }
-
-              Button {
-                iconText: "󰉋"
-                iconSize: Style.font.bodySmall
-                text: strings.t("integrate.browse")
-                fontSize: Style.font.bodySmall
-                bordered: true
-                onClicked: root.startFilePick("add", "", "")
-              }
-
-              Button {
-                iconText: "󰍉"
-                iconSize: Style.font.bodySmall
-                text: strings.t("integrate.preview")
-                fontSize: Style.font.bodySmall
-                bordered: true
-                enabled: root.addSourceInput.trim().length > 0 && !root.previewLoading
-                onClicked: root.runPreview(root.addSourceInput)
-              }
-            }
-
-            // Preview card (when inspected)
-            Rectangle {
-              Layout.fillWidth: true
-              visible: root.previewData !== null
-              implicitHeight: previewCardCol.implicitHeight + Style.space(18)
-              radius: Style.cornerRadius
-              color: Util.alpha(root.accentCol, 0.10)
-              border.width: 1
-              border.color: Util.alpha(root.accentCol, 0.40)
-
-              ColumnLayout {
-                id: previewCardCol
-                anchors.fill: parent
-                anchors.margins: Style.space(9)
-                spacing: Style.space(4)
-
-                Text {
-                  Layout.fillWidth: true
-                  Layout.minimumWidth: 0
-                  elide: Text.ElideRight
-                  text: {
-                    if (!root.previewData) return ""
-                    if (root.previewData.is_repo) {
-                      return strings.t("integrate.repoSummary")
-                        .arg(root.previewData.version || "latest")
-                        .arg(root.previewData.asset_name || "")
-                        .arg(root.previewData.verification || "none")
-                    }
-                    return (root.previewData.name || "") + "  ·  " + strings.t("integrate.format")
-                      .arg(root.previewData.format || "unknown")
-                      .arg(root.previewData.arch || "x86_64")
-                  }
-                  textFormat: Text.PlainText
-                  font.family: root.fontFam
-                  font.pixelSize: Style.font.body
-                  font.weight: Font.DemiBold
-                  color: root.accentCol
-                }
-
-                Text {
-                  Layout.fillWidth: true
-                  Layout.minimumWidth: 0
-                  visible: root.previewData && !!root.previewData.suggested_source
-                  elide: Text.ElideRight
-                  text: root.previewData && root.previewData.suggested_source
-                    ? strings.t("integrate.suggestedSource")
-                        .arg(root.previewData.suggested_source.kind || "")
-                        .arg(root.previewData.suggested_source.repo || root.previewData.suggested_source.url || "")
-                    : ""
-                  textFormat: Text.PlainText
-                  font.family: root.fontFam
-                  font.pixelSize: Style.font.bodySmall
-                  color: root.okCol
-                }
-
-                Text {
-                  Layout.fillWidth: true
-                  Layout.minimumWidth: 0
-                  visible: root.previewData && !!root.previewData.synthetic_fallback
-                  wrapMode: Text.WordWrap
-                  text: strings.t("integrate.syntheticNotice")
-                  textFormat: Text.PlainText
-                  font.family: root.fontFam
-                  font.pixelSize: Style.font.bodySmall
-                  color: root.fgDim
-                }
-              }
-            }
-
-            // Friendly drop target hint when idle
-            Rectangle {
-              Layout.fillWidth: true
-              visible: root.previewData === null
-              implicitHeight: Style.space(66)
-              radius: Style.cornerRadius
-              color: root.subtleFill
-              border.width: 1
-              border.color: root.borderHairline
-
-              RowLayout {
-                anchors.centerIn: parent
-                width: Math.min(parent.width - Style.space(24), Style.space(520))
-                spacing: Style.space(8)
-                Item { Layout.fillWidth: true }
-                Text {
-                  text: "󰇚"
-                  textFormat: Text.PlainText
-                  font.family: root.fontFam
-                  font.pixelSize: Style.font.icon * 1.1
-                  color: root.fgDim
-                }
-                Text {
-                  text: strings.t("integrate.dropHint")
-                  textFormat: Text.PlainText
-                  font.family: root.fontFam
-                  font.pixelSize: Style.font.bodySmall
-                  color: root.fgDim
-                }
-                Item { Layout.fillWidth: true }
-              }
-            }
-
-            // Native Omarchy Toggle rows — clean, readable, zero overflow
-            Toggle {
-              Layout.fillWidth: true
-              label: strings.t("integrate.inPlace")
-              description: strings.t("integrate.inPlaceDesc")
-              checked: root.addInPlace
-              foreground: root.fg
-              accent: root.accentCol
-              titleSize: Style.font.body
-              onClicked: root.addInPlace = !root.addInPlace
-            }
-
-            Toggle {
-              Layout.fillWidth: true
-              label: strings.t("integrate.allowUnverified")
-              description: strings.t("integrate.allowUnverifiedDesc")
-              checked: root.addAllowUnverified
-              foreground: root.fg
-              accent: root.accentCol
-              titleSize: Style.font.body
-              onClicked: root.addAllowUnverified = !root.addAllowUnverified
-            }
-
-            RowLayout {
-              Layout.fillWidth: true
-              Layout.topMargin: Style.space(4)
-              spacing: Style.space(8)
-
-              Item { Layout.fillWidth: true }
-
-              Button {
-                text: strings.t("editor.cancel")
-                bordered: true
-                onClicked: {
-                  root.previewData = null
-                  root.openView("library")
-                }
-              }
-
-              Button {
-                iconText: "󰐕"
-                text: strings.t("integrate.confirm")
-                bordered: true
-                selected: true
-                accent: root.accentCol
-                foreground: root.accentCol
-                enabled: root.addSourceInput.trim().length > 0
-                onClicked: {
-                  var svc = Store.service()
-                  if (svc) {
-                    svc.integrateSource(root.addSourceInput.trim(), root.addInPlace, "", root.addAllowUnverified)
-                  }
-                  root.addSourceInput = ""
-                  root.addAllowUnverified = false
-                  root.previewData = null
-                  root.openView("library")
-                }
-              }
-            }
-          }
-        }
-
-        // ===================================================================
-        // VIEW 3: SETTINGS & MAINTENANCE (DEDICATED SPACIOUS PAGE)
-        // ===================================================================
-        ColumnLayout {
-          Layout.fillWidth: true
-          Layout.fillHeight: true
-          visible: !root.cliMissing && root.activeView === "settings"
-          spacing: Style.space(10)
-
-          Item {
-            id: settingsScrollWrap
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-
-            readonly property bool hasOverflow: settingsFlick.contentHeight > settingsFlick.height + 2
-
-            Flickable {
-              id: settingsFlick
-              anchors.fill: parent
-              contentWidth: width
-              contentHeight: settingsPageCol.implicitHeight
-              clip: true
-              boundsBehavior: Flickable.StopAtBounds
-
-              ColumnLayout {
-                id: settingsPageCol
-                width: settingsFlick.width - (settingsScrollWrap.hasOverflow ? Style.space(8) : 0)
-                spacing: Style.space(10)
-
-                PanelSectionHeader {
-                  text: strings.t("settings.generalSection")
-                  foreground: root.fg
-                }
-
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(8)
-                  TextField {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    placeholderText: strings.t("settings.dir")
-                    text: root.setDir
-                    foreground: root.fg
-                    accent: root.accentCol
-                    onTextChanged: root.setDir = text
-                  }
-                  TextField {
-                    Layout.preferredWidth: Style.space(120)
-                    Layout.minimumWidth: Style.space(90)
-                    placeholderText: strings.t("settings.interval")
-                    text: root.setInterval
-                    foreground: root.fg
-                    accent: root.accentCol
-                    onTextChanged: root.setInterval = text
-                  }
-                }
-
-                GridLayout {
-                  Layout.fillWidth: true
-                  columns: 2
-                  columnSpacing: Style.space(14)
-                  rowSpacing: Style.space(6)
-
-                  RowLayout {
-                    Layout.fillWidth: true
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      elide: Text.ElideRight
-                      text: strings.t("settings.autoCheck")
-                      textFormat: Text.PlainText
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.bodySmall
-                      color: root.fg
-                    }
-                    ToggleSwitch {
-                      checked: root.setAutoCheck
-                      onToggled: root.setAutoCheck = !root.setAutoCheck
-                    }
-                  }
-
-                  RowLayout {
-                    Layout.fillWidth: true
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      elide: Text.ElideRight
-                      text: strings.t("settings.notify")
-                      textFormat: Text.PlainText
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.bodySmall
-                      color: root.fg
-                    }
-                    ToggleSwitch {
-                      checked: root.setNotify
-                      onToggled: root.setNotify = !root.setNotify
-                    }
-                  }
-
-                  RowLayout {
-                    Layout.fillWidth: true
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      elide: Text.ElideRight
-                      text: strings.t("settings.keepBackup")
-                      textFormat: Text.PlainText
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.bodySmall
-                      color: root.fg
-                    }
-                    ToggleSwitch {
-                      checked: root.setKeepBackup
-                      onToggled: root.setKeepBackup = !root.setKeepBackup
-                    }
-                  }
-
-                  RowLayout {
-                    Layout.fillWidth: true
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      elide: Text.ElideRight
-                      text: strings.t("settings.symlinks")
-                      textFormat: Text.PlainText
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.bodySmall
-                      color: root.fg
-                    }
-                    ToggleSwitch {
-                      checked: root.setSymlinks
-                      onToggled: root.setSymlinks = !root.setSymlinks
-                    }
-                  }
-
-                  RowLayout {
-                    Layout.fillWidth: true
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      elide: Text.ElideRight
-                      text: strings.t("settings.watchFolder")
-                      textFormat: Text.PlainText
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.bodySmall
-                      color: root.fg
-                    }
-                    ToggleSwitch {
-                      checked: root.setWatchFolder
-                      onToggled: root.setWatchFolder = !root.setWatchFolder
-                    }
-                  }
-                }
-
-                PanelSeparator { Layout.fillWidth: true }
-
-                PanelSectionHeader {
-                  text: strings.t("settings.maintenanceSection")
-                  foreground: root.fg
-                }
-
-                Rectangle {
-                  Layout.fillWidth: true
-                  implicitHeight: maintRow.implicitHeight + Style.space(16)
-                  radius: Style.cornerRadius
-                  color: root.subtleFill
-                  border.width: 1
-                  border.color: root.borderHairline
-
-                  RowLayout {
-                    id: maintRow
-                    anchors.fill: parent
-                    anchors.margins: Style.space(8)
-                    spacing: Style.space(8)
-
-                    Text {
-                      Layout.fillWidth: true
-                      Layout.minimumWidth: 0
-                      elide: Text.ElideRight
-                      text: strings.t("settings.storage")
-                        .arg(Store.formatBytes(root.appsTotalBytes))
-                        .arg(String(root.backupsCount))
-                        .arg(Store.formatBytes(root.backupsTotalBytes))
-                      textFormat: Text.PlainText
-                      font.family: root.fontFam
-                      font.pixelSize: Style.font.bodySmall
-                      color: root.fgDim
-                    }
-
-                    Button {
-                      iconText: "󰁨"
-                      iconSize: Style.font.bodySmall
-                      text: strings.t("settings.doctor")
-                      fontSize: Style.font.bodySmall
-                      bordered: true
-                      accent: root.accentCol
-                      onClicked: {
-                        var svc = Store.service()
-                        if (svc) svc.runDoctor(true, true)
-                      }
-                    }
-
-                    Button {
-                      visible: root.backupsCount > 0
-                      iconText: "󰆴"
-                      iconSize: Style.font.bodySmall
-                      text: strings.t("settings.clearBackups")
-                      fontSize: Style.font.bodySmall
-                      foreground: root.urgentCol
-                      bordered: true
-                      onClicked: {
-                        var svc = Store.service()
-                        if (svc) svc.cleanupBackups()
-                      }
-                    }
-                  }
-                }
-
-                PanelSectionHeader {
-                  text: strings.t("settings.backupSection")
-                  foreground: root.fg
-                }
-
-                Flow {
-                  Layout.fillWidth: true
-                  spacing: Style.space(8)
-
-                  Button {
-                    iconText: "󰈇"
-                    iconSize: Style.font.bodySmall
-                    text: strings.t("settings.exportLib")
-                    fontSize: Style.font.bodySmall
-                    bordered: true
-                    onClicked: {
-                      var svc = Store.service()
-                      if (svc) svc.exportLibrary("")
-                    }
-                  }
-
-                  Button {
-                    iconText: "󰈆"
-                    iconSize: Style.font.bodySmall
-                    text: strings.t("settings.importLib")
-                    fontSize: Style.font.bodySmall
-                    bordered: true
-                    onClicked: root.startFilePick("import", "", "")
-                  }
-
-                  Button {
-                    iconText: "󰋺"
-                    iconSize: Style.font.bodySmall
-                    text: strings.t("settings.importLegacy")
-                    fontSize: Style.font.bodySmall
-                    bordered: true
-                    onClicked: {
-                      var svc = Store.service()
-                      if (svc) svc.syncFolder(true)
-                    }
-                  }
-                }
-              }
-            }
-
-            EdgeMist {
-              anchors.bottom: parent.bottom
-              anchors.left: parent.left
-              anchors.right: parent.right
-              height: Style.space(18)
-              edge: "bottom"
-              tint: Commons.Color.popups.background
-              visible: settingsScrollWrap.hasOverflow && (settingsFlick.contentY + settingsFlick.height) < (settingsFlick.contentHeight - 2)
-            }
-          }
-
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: Style.space(8)
-            Item { Layout.fillWidth: true }
-            Button {
-              text: strings.t("editor.cancel")
-              bordered: true
-              onClicked: root.openView("library")
-            }
-            Button {
-              iconText: "󰄬"
-              text: strings.t("settings.save")
-              bordered: true
-              selected: true
-              accent: root.accentCol
-              foreground: root.accentCol
-              onClicked: {
-                var svc = Store.service()
-                if (svc) {
-                  svc.saveGlobalSettings({
-                    appimages_dir: root.setDir.trim(),
-                    auto_check_enabled: root.setAutoCheck,
-                    check_interval_minutes: parseInt(root.setInterval, 10) || 360,
-                    notify_updates: root.setNotify,
-                    keep_backup: root.setKeepBackup,
-                    create_symlinks: root.setSymlinks,
-                    watch_folder: root.setWatchFolder
-                  })
-                }
-                root.openView("library")
-              }
-            }
-          }
-        }
+        LibraryView { id: libraryView; host: root; catalog: strings }
+        AddView { id: addView; host: root; catalog: strings }
+        SettingsView { host: root; catalog: strings }
+        ReviewView { id: review; host: root; catalog: strings }
 
         // ==== COMPACT FOOTER ===============================================
         PanelSeparator {
@@ -2976,6 +917,7 @@ Panel {
           }
 
           Text {
+            visible: root.activeView === "library" && root.inspectorTab === "overview"
             text: strings.t("footer.hints")
             textFormat: Text.PlainText
             font.family: root.fontFam

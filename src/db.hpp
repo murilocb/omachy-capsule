@@ -65,6 +65,23 @@ struct UpdateSource {
   std::optional<std::string> verification;
   std::optional<std::string> notified_version;
 
+  bool same_origin(const UpdateSource& other) const {
+    return kind == other.kind && repo == other.repo && url == other.url &&
+           filename_glob == other.filename_glob && tag_prefix == other.tag_prefix &&
+           allow_prereleases == other.allow_prereleases;
+  }
+  void reset_cache() {
+    etag.reset();
+    last_checked_at.reset();
+    last_error.reset();
+    available_version.reset();
+    available_url.reset();
+    available_digest.reset();
+    available_size.reset();
+    verification.reset();
+    notified_version.reset();
+  }
+
   Json to_json() const;
 };
 
@@ -100,6 +117,12 @@ struct Settings {
   Json to_json() const;
 };
 
+struct LibraryCounts {
+  uint64_t total = 0;
+  uint64_t hidden = 0;
+  uint64_t updates = 0;
+};
+
 struct AppView {
   AppRecord app;
   std::optional<UpdateSource> update_source;
@@ -107,6 +130,7 @@ struct AppView {
   bool running = false;
   std::vector<uint32_t> pids;
   bool update_available = false;
+  bool version_differs = false;
   bool can_rollback = false;
   bool file_exists = false;
   std::vector<DesktopAction> actions;
@@ -145,6 +169,7 @@ public:
   static std::expected<Database, std::string> open(const fs::path& path);
 
   std::expected<void, std::string> upsert_app(const AppRecord& app);
+  std::expected<LibraryCounts, std::string> library_counts() const;
   std::expected<std::optional<AppRecord>, std::string> get_app(std::string_view id) const;
   std::expected<std::optional<AppRecord>, std::string> find_app_by_target(std::string_view target) const;
   std::expected<std::optional<AppRecord>, std::string> find_app_by_file_path(std::string_view path) const;

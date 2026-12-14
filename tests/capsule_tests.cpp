@@ -15,6 +15,8 @@
 #include "zsync.hpp"
 
 #include <arpa/inet.h>
+#include <future>
+#include <poll.h>
 #include <cassert>
 #include <cstring>
 #include <fstream>
@@ -319,6 +321,13 @@ TEST_CASE(md4_and_zsync_delta_reuse) {
   constexpr size_t kBs = 2048;
   std::vector<uint8_t> seed_data(kBs * 4);
   for (size_t i = 0; i < seed_data.size(); ++i) seed_data[i] = static_cast<uint8_t>((i * 31 + 7) % 251);
+  // Independent zsyncmake 0.6.6 fixture: -b 2048, Hash-Lengths 1,2,5.
+  const std::string table = "d91cda728e3a21a4c0ddf89a2eda77bea0b019c8d79109acace5cfea";
+  for (size_t i = 0; i < 4; ++i) {
+    std::span<const uint8_t> block(seed_data.data() + i * kBs, kBs);
+    EXPECT(zsync_rsum(block, 2) == std::stoul(table.substr(i*14, 4), nullptr, 16));
+    EXPECT(hex_encode(md4(block)).substr(0, 10) == table.substr(i*14+4, 10));
+  }
   std::vector<uint8_t> target_data = seed_data;
   for (size_t i = kBs * 2; i < kBs * 3; ++i) target_data[i] ^= 0x5Au;
 
@@ -422,7 +431,7 @@ TEST_CASE(sqlite_cli_lifecycle_rollback_trash_and_symlink_safety) {
   fs::create_directories(paths.legacy_glasschan_ini.parent_path());
   {
     std::ofstream ini(paths.legacy_glasschan_ini);
-    ini << "[app.goverlay]\nupdate_source = github:benjamimgois/goverlay\nallow_prereleases = true\nargs = --vulkan\n";
+    ini << "[app.goverlay]\nupdate_source = github:benjamimgois/goverlay\nallow_prereleases = true\nallow_unverified = true\nargs = --vulkan\n";
   }
 
   bool json_mode = false;
@@ -441,6 +450,10 @@ TEST_CASE(sqlite_cli_lifecycle_rollback_trash_and_symlink_safety) {
   EXPECT(src.has_value() && src->has_value());
   EXPECT((*src)->repo == "benjamimgois/goverlay");
   EXPECT((*src)->allow_prereleases);
+  EXPECT(!(*src)->allow_unverified);
+  EXPECT(db->get_launch_profile("goverlay")->args.empty());
+  EXPECT(run_cli({"sync", "--import-legacy", "--include-launch"}, paths, json_mode).has_value());
+  EXPECT(db->get_launch_profile("goverlay")->args == "--vulkan");
 
   // Persistent notification dedupe
   EXPECT(db->mark_notified("goverlay", "1.2.0").has_value());
@@ -571,7 +584,7 @@ TEST_CASE(v02_favorites_autostart_icon_cleanup_and_export_import) {
   EXPECT(!fs::exists(*as_file));
   EXPECT(run_cli({"source", "zeta", "--clear"}, paths, json_mode).has_value());
 
-  EXPECT(run_cli({"import", bundle.string()}, paths, json_mode).has_value());
+  EXPECT(run_cli({"import", bundle.string(), "--include-launch"}, paths, json_mode).has_value());
   EXPECT(db->get_app("zeta")->value().favorite);
   EXPECT(db->get_update_source("zeta")->value().repo == "example/zeta");
   auto prof_restored = db->get_launch_profile("zeta").value();
@@ -772,6 +785,204 @@ TEST_CASE(v04_rename_hide_mtime_sync_and_pango_escape) {
   EXPECT(!reset.custom_name.has_value() && reset.name == "MyCoolApp");
 }
 
+TEST_CASE(static_metadata) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT(fd >= 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  EXPECT(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+  EXPECT(::listen(fd, 4) == 0);
+  socklen_t size = sizeof(addr);
+  EXPECT(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &size) == 0);
+  const std::string base = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+  auto server = std::async(std::launch::async, [fd]() {
+    std::vector<std::string> requests;
+    for (int i = 0; i < 7; ++i) {
+      pollfd ready{fd, POLLIN, 0};
+      if (::poll(&ready, 1, 3000) <= 0) break;
+      int client = ::accept(fd, nullptr, nullptr);
+      if (client < 0) break;
+      std::string req;
+      char buf[1024];
+      while (req.find("\r\n\r\n") == std::string::npos) {
+        auto n = ::read(client, buf, sizeof(buf));
+        if (n <= 0) break;
+        req.append(buf, static_cast<size_t>(n));
+      }
+      requests.push_back(req);
+      std::string reply = "HTTP/1.1 ";
+      if (req.starts_with("HEAD /redirect")) reply += "302 Found\r\nLocation: /asset\r\n";
+      else if (req.starts_with("HEAD /partial")) reply += "405 Method Not Allowed\r\n";
+      else if (req.find("If-None-Match:") != req.npos) reply += "304 Not Modified\r\n";
+      else {
+        reply += "200 OK\r\nContent-Length: 8192\r\n";
+        if (req.starts_with("HEAD /asset")) reply += "ETag: \"v2\"\r\n";
+        if (req.starts_with("GET /partial")) reply += "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n";
+      }
+      reply += "Connection: close\r\n\r\n";
+      if (req.starts_with("GET ")) reply.append(8192, 'x'); // Server ignores Range.
+      (void)::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
+      ::close(client);
+    }
+    ::close(fd);
+    return requests;
+  });
+  HttpClient client(true);
+  auto metadata = [&](std::string path, std::optional<std::string_view> tag = {}) {
+    return client.get_bytes(base + path, tag, {}, {}, 0, true).value();
+  };
+  auto asset = metadata("/redirect");
+  EXPECT(asset.etag == "\"v2\"" && asset.body.empty());
+  EXPECT(metadata("/asset", *asset.etag).not_modified);
+  auto partial = metadata("/partial");
+  EXPECT(partial.body.empty() && partial.last_modified.has_value());
+  auto absent = metadata("/absent");
+  EXPECT(!absent.etag && !absent.last_modified && absent.body.empty());
+  auto requests = server.get();
+  EXPECT(requests.size() == 7);
+  EXPECT(requests[4].find("Range: bytes=0-0") != std::string::npos);
+}
+
+TEST_CASE(concurrent_initialization_and_versions) {
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  std::vector<std::future<bool>> callers;
+  for (int i = 0; i < 12; ++i) {
+    callers.push_back(std::async(std::launch::async, [&paths] {
+      auto db = Database::open(paths.db_path());
+      return db && db->get_settings(paths) && db->list_apps(true);
+    }));
+  }
+  for (auto& caller : callers) EXPECT(caller.get());
+  EXPECT(compare_versions("2.1", "2.0") == VersionChange::Older);
+  EXPECT(compare_versions("v1.02", "1.2.0") == VersionChange::Same);
+  EXPECT(compare_versions("1.9", "release-v1.10", "release-") == VersionChange::Newer);
+  EXPECT(compare_versions("nightly-a", "nightly-b") == VersionChange::Different);
+  EXPECT(compare_versions("", "1.0") == VersionChange::Different);
+}
+
+TEST_CASE(recovery_and_conflicts) {
+  TempDir tmp;
+  Paths p = Paths::in_dir(tmp.path);
+  auto db = Database::open(p.db_path()).value();
+  p.ensure_dirs().value();
+  fs::create_directories(p.default_appimages_dir);
+  auto file = p.default_appimages_dir / "demo.AppImage";
+  write_synthetic_elf64(file, {65,73,2}, "DWARFS01", std::nullopt);
+  auto external = p.applications_dir / "demo.desktop";
+  std::ofstream(external) << "external";
+  auto a = integrate_appimage(p, db, file, {}).value();
+  EXPECT(fs::file_size(external) == 8 && a.desktop_path != external);
+  EXPECT(!integrate_appimage(p, db, file, {.id_override="second"}));
+  auto other = tmp.path / "demo.AppImage";
+  fs::copy_file(file, other);
+  EXPECT(!integrate_appimage(p, db, other, {}));
+  EXPECT(fs::exists(other));
+  auto backup = p.backup_path_for(a.id).value();
+  fs::copy_file(file, backup);
+  a.backup_path = backup;
+  a.backup_sha256 = a.sha256;
+  a.backup_version = "1.0";
+  a.icon_path = p.icons_dir() / "demo.svg";
+  std::ofstream(*a.icon_path) << "icon";
+  db.upsert_app(a).value();
+  UpdateSource src{.app_id=a.id, .repo="old/demo", .etag="abc", .available_version="2.0",
+                   .available_url="https://old.invalid/demo", .available_digest="sha256:abcd",
+                   .notified_version="2.0"};
+  db.upsert_update_source(src).value();
+  auto counts = db.library_counts().value();
+  EXPECT(counts.total == 1 && counts.hidden == 0 && counts.updates == 1);
+  a.hidden = true;
+  db.upsert_app(a).value();
+  counts = db.library_counts().value();
+  EXPECT(counts.total == 1 && counts.hidden == 1 && counts.updates == 0);
+  a.hidden = false;
+  db.upsert_app(a).value();
+  bool json = false;
+  run_cli({"source","demo","--repo","new/demo"},p,json).value();
+  auto changed = db.get_update_source("demo").value().value();
+  EXPECT(!changed.available_url && !changed.available_digest && !changed.available_version &&
+         !changed.notified_version && !changed.etag);
+  db.upsert_update_source(src).value();
+  {
+    auto lock = AppLock::acquire(p, a.id).value();
+    EXPECT(!cleanup_backups(p, db));
+    EXPECT(!run_doctor(p, db, true));
+    EXPECT(!integrate_appimage(p, db, file, {}));
+    EXPECT(fs::exists(backup));
+  }
+  fs::remove(file);
+  run_doctor(p, db, true).value();
+  EXPECT(fs::exists(backup) && fs::exists(*a.icon_path));
+  rollback_app(p, db, a.id).value();
+  EXPECT(fs::exists(file) && !db.get_update_source(a.id)->value().etag);
+  std::ofstream(file) << "incomplete";
+  auto result = sync_library(p, db, false).value();
+  EXPECT(result.updated.empty() && !result.errors.empty());
+  EXPECT(db.get_app(a.id)->value().sha256 == a.sha256);
+}
+
+TEST_CASE(selective_cleanup_and_autostart_ownership) {
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  auto db = Database::open(paths.db_path()).value();
+  auto file = tmp.path / "sample.AppImage";
+  write_synthetic_elf64(file, {65,73,2}, "DWARFS01", std::nullopt);
+  auto app = integrate_appimage(paths, db, file, {}).value();
+  auto autostart = paths.autostart_file_for(app.id).value();
+  fs::create_directories(autostart.parent_path());
+  std::ofstream(autostart) << "external";
+  bool json = false;
+  EXPECT(!run_cli({"config",app.id,"--autostart","true"}, paths, json));
+  EXPECT(!db.get_launch_profile(app.id)->autostart);
+  auto sandbox = paths.state_dir / "sandboxes" / app.id;
+  auto cfg = paths.config_dir.parent_path() / app.id;
+  fs::create_directories(sandbox);
+  fs::create_directories(cfg);
+  EXPECT(!run_cli({"remove",app.id,"--trash","--data-dir",tmp.path.string()},paths,json));
+  EXPECT(fs::exists(app.file_path) && fs::exists(cfg));
+  run_cli({"remove",app.id,"--trash","--data-dir",cfg.string()},paths,json).value();
+  EXPECT(fs::exists(sandbox) && !fs::exists(cfg) && !fs::exists(app.file_path));
+  EXPECT(fs::file_size(autostart) == 8);
+  EXPECT(fs::is_directory(paths.trash_dir / "files" / app.id));
+}
+
+TEST_CASE(profile_import_and_actions) {
+  TempDir tmp;
+  Paths p = Paths::in_dir(tmp.path);
+  auto db = Database::open(p.db_path()).value();
+  auto file = tmp.path / "sample.AppImage";
+  write_synthetic_elf64(file, {65,73,2}, "DWARFS01", std::nullopt);
+  auto a = integrate_appimage(p, db, file, {}).value();
+  bool json = false;
+  EXPECT(!run_cli({"config","sample","--sandbox","true","--wrapper","/usr/bin/env"},p,json));
+  run_cli({"config","sample","--symlink","false"},p,json).value();
+  EXPECT(!fs::is_symlink(*a.symlink_path));
+  auto bundle = (tmp.path / "bundle.json").string();
+  run_cli({"export","--output",bundle},p,json).value();
+  EXPECT((fs::status(bundle).permissions() & fs::perms::others_read) == fs::perms::none);
+  run_cli({"rename","sample","changed"},p,json).value();
+  run_cli({"source","sample","--repo","example/demo"},p,json).value();
+  run_cli({"preview-import",bundle},p,json).value();
+  EXPECT(!run_cli({"import",bundle,"--expect-sha256","wrong"},p,json));
+  run_cli({"import",bundle,"--merge"},p,json).value();
+  EXPECT(db.get_app(a.id)->value().custom_name == "changed" && db.get_update_source(a.id).value());
+  run_cli({"import",bundle},p,json).value();
+  EXPECT(!db.get_app(a.id)->value().custom_name && !db.get_update_source(a.id).value());
+  std::ofstream(bundle) << R"({"apps":[{"id":"sample","launch_profile":{"custom_wrapper":"/usr/bin/env","autostart":true},"update_source":{"kind":"github","repo":"a/b","allow_unverified":true}}]})";
+  run_cli({"import",bundle},p,json).value();
+  EXPECT(db.get_launch_profile(a.id)->custom_wrapper.empty());
+  EXPECT(!fs::exists(*p.autostart_file_for(a.id)));
+  EXPECT(!db.get_update_source(a.id)->value().allow_unverified);
+  auto df = DesktopFile::parse("[Desktop Entry]\nName=A\nX-AppImage-Version=1.0\n[Desktop Action Edit]\nExec=AppRun --edit \"two words\"\n").value();
+  ExtractedAppImage image{.desktop=df};
+  EXPECT(image.to_preview(file).version == "1.0");
+  df.rewrite_for_capsule("/bin/capsule","demo",file,std::nullopt,std::nullopt);
+  auto words = split_shell_words(df.list_actions()[0].extra_args);
+  EXPECT(words.size()==2 && words[1]=="two words");
+}
+
 } // namespace
 
 int main() {
@@ -793,6 +1004,11 @@ int main() {
   Reg_v03_doctor_repair_and_data_cleanup t15;
   Reg_v04_rename_hide_mtime_sync_and_pango_escape t16;
 
+  Reg_recovery_and_conflicts t17;
+  Reg_profile_import_and_actions t18;
+  Reg_static_metadata t19;
+  Reg_concurrent_initialization_and_versions t20;
+  Reg_selective_cleanup_and_autostart_ownership t21;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

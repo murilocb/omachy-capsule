@@ -578,10 +578,11 @@ AppImagePreview ExtractedAppImage::to_preview(const fs::path& path) const {
   }
 
   auto ver = desktop.get("X-AppImage-Version");
-  if (!ver) ver = desktop.get("Version");
-  if (ver && !ver->empty() && *ver != "1.0" && *ver != "1.1" && *ver != "1.5") {
-    p.version = std::string(*ver);
+  if (!ver) {
+    ver = desktop.get("Version");
+    if (ver == "1.0" || ver == "1.1" || ver == "1.5") ver.reset();
   }
+  if (ver && !ver->empty()) p.version = std::string(*ver);
   if (auto c = desktop.get("Comment")) p.comment = std::string(*c);
   if (auto c = desktop.get("Categories")) p.categories = std::string(*c);
   if (auto c = desktop.get("StartupWMClass")) p.wm_class = std::string(*c);

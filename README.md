@@ -94,10 +94,27 @@ capsule set-icon <APP> <IMAGE>               # Install sanitized custom PNG/SVG 
 capsule reset-icon <APP>                     # Restore embedded icon from AppImage
 capsule doctor [--fix] [--refresh-icons]     # Verify and repair entries, symlinks, icons, orphans
 capsule extract <APP> [--output <DIR>]       # Extract AppImage payload without executing it
-capsule remove <APP> [--trash|--delete-file] [--clean-data]
-capsule export [--output <FILE>]             # Export portable JSON library
-capsule import <FILE> [--install]            # Import portable JSON library
+capsule inspect-data <APP>                   # List candidate data folders
+capsule remove <APP> [--trash|--delete-file] [--data-dir <PATH> ... | --clean-data]
+capsule export [--output <FILE>] [--omit-env]
+capsule import <FILE> [--dry-run] [--merge] [--include-launch] [--install] [--allow-unverified]
 ```
+
+### Upgrading to 0.5.0
+
+Rebuild the CLI alongside the plugin. The panel waits for the matching CLI before starting automation. Run `capsule check` to refresh cached release information. Use `capsule doctor` to inspect legacy shortcuts and duplicate paths. After reviewing the report, `capsule doctor --fix` can migrate managed launchers to `capsule-<id>.desktop`. To unregister a duplicate without deleting the executable, use `capsule remove <ID>` without file or data flags.
+
+- **Updates.** Bulk updates skip hidden apps and versions that cannot be ordered numerically. Review those versions individually. Direct HTTPS downloads have no trusted checksum and require `--allow-unverified`. Use this only for a source you trust.
+- **Removal.** Repeat `--data-dir` for each path selected from `inspect-data`. The broader `--clean-data` moves all matching folders to the trash. Name matches can include another application's files.
+- **Exports.** File exports use mode `0600`. The panel omits environment variables by default. Use `--omit-env` for the same behavior in the CLI. Arguments and URLs may still contain sensitive values.
+- **Imports.** Preview with `capsule import library.json --dry-run`. To apply only the reviewed file, pass `--expect-sha256 <sha256>` using the preview digest. Explicit null names and sources reset local values unless you use `--merge`. Missing apps are skipped unless you pass `--install`. Launch profiles, including login commands and environment variables, require `--include-launch`. An imported file alone cannot authorize unverified downloads. The same opt-in flags apply to legacy imports with `capsule sync --import-legacy`.
+- **Launch profiles.** Choose either a custom wrapper or Bubblewrap. For environment values with spaces, commas or quotes, use a JSON object such as `{"TITLE":"Demo App","LIST":"en,pt"}` in the editor.
+
+### Bar and library
+
+The bar displays the installed count, including hidden apps. A second number shows available updates for visible apps. The counter uses `capsule --json status --brief` at startup and keeps its last valid value during retries. The panel gets app details and storage information together from `capsule --json list --all --summary`.
+
+Use **Ctrl+F** to focus search, **Page Up** or **Page Down** to move through the list, and **Esc** to clear search or return to the library. The download button beside the star updates that app. Hover over a shortened title to see the full name.
 
 ## Build & Test
 
@@ -110,18 +127,17 @@ cmake --build build
 cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCAPSULE_ENABLE_SANITIZERS=ON
 cmake --build build-asan
 ctest --test-dir build-asan --output-on-failure
+# Node.js enables the store tests. On Omarchy, qs and jq enable an isolated bar test.
 ```
 
 ## Removal
 
-To uninstall the plugin and clean up all Capsule files (your `~/AppImages` binaries are kept untouched):
+Review `capsule list --all` and unregister each app with `capsule remove <ID>` to remove its managed shortcuts while keeping its executable. Removing the state directory below deletes the library database and rollback backups.
 
 ```bash
 omarchy plugin remove io.github.murilocb.capsule
 rm -f ~/.local/bin/capsule
 rm -rf ~/.local/state/capsule ~/.config/capsule
-rm -f ~/.local/share/applications/capsule-*.desktop
-rm -f ~/.config/autostart/capsule-*.desktop
 update-desktop-database ~/.local/share/applications 2>/dev/null || true
 ```
 

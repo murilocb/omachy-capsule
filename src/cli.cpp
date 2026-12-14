@@ -36,8 +36,8 @@ void print_help() {
 Usage: capsule [--json] <command> [options]
 
 Commands:
-  list [--all]                      List integrated AppImages with live running/update status
-  status                            Show system and library status counts
+  list [--all] [--summary]          List integrated AppImages with live running/update status
+  status [--brief]                  Show system and library status counts
   preview <FILE|REPO>               Inspect a local AppImage or GitHub/GitLab/Codeberg repo
   integrate <SOURCE> [opts]         Integrate a local .AppImage, https:// URL, or owner/repo
   launch <TARGET> [--new-instance] [--action <ID>]
@@ -46,7 +46,7 @@ Commands:
   check [TARGET] [--notify]         Check for updates in parallel with ETag caching
   update [TARGET | --all] [opts]    Download, verify, and atomically update
   rollback <TARGET>                 Restore previous version backup atomically
-  remove <TARGET> [--trash|--delete-file] [--clean-data]
+  remove <TARGET> [--trash|--delete-file] [--data-dir PATH ... | --clean-data]
                                     Unintegrate app, optionally trashing binary and app data
   inspect-data <TARGET>             Show sandbox and XDG config/cache directories for an app
   extract <TARGET> [--output <DIR>] Extract AppImage contents to a directory without executing it
@@ -58,10 +58,11 @@ Commands:
   rename <TARGET> [NAME | --reset]  Set a persistent custom display name (or restore default)
   hide <TARGET> / unhide <TARGET>   Hide/show app in desktop launcher (NoDisplay=true)
   cleanup-backups                   Delete saved rollback backups and report freed space
-  export [--output <FILE>]          Export portable JSON library (apps, sources, profiles, settings)
-  import <FILE> [--install]         Import portable JSON library (optionally installing missing apps)
+  export [--output <FILE>] [--omit-env]  Export a private JSON library
+  import <FILE> [--dry-run] [--merge] [--include-launch] [--install] [--allow-unverified]
+                                    Review or restore a library. Launch profiles require explicit opt-in.
   pick-file [--kind appimage|icon]  Open native desktop file picker dialog
-  sync [--import-legacy] [--watch]  Sync AppImages folder or watch via inotify
+  sync [--import-legacy [--include-launch] [--allow-unverified]] [--watch]
   settings [opts]                   Inspect or edit global settings
   register-mime                     Register .AppImage desktop MIME handler
 )";
@@ -204,6 +205,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       return {};
     }
 
+    if (target.starts_with("https://") || target.starts_with("http://"))
+      return std::unexpected("preview is only available for local files or repositories");
     fs::path file(target);
     auto extracted = extract_metadata(file);
     if (!extracted) return std::unexpected(extracted.error());
@@ -235,14 +238,23 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   Database& db = *db_res;
 
   if (cmd == "list") {
-    bool all = false;
+    bool all = false, summary = false;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--all") all = true;
+      else if (args[i] == "--summary") summary = true;
     }
     auto apps = db.list_apps(all);
     if (!apps) return std::unexpected(apps.error());
     auto running_map = find_running_for_apps(*apps);
 
+    Json payload = Json::object();
+    if (json && summary) {
+      auto storage = compute_storage_stats(paths, *apps);
+      payload["apps_total_bytes"] = storage.apps_total_bytes;
+      payload["backups_count"] = static_cast<uint64_t>(storage.backups_count);
+      payload["backups_total_bytes"] = storage.backups_total_bytes;
+      payload["last_checked_at"] = Json::from_optional(db.latest_checked_at());
+    }
     Json arr = Json::array();
     std::vector<AppView> views;
     for (auto& app : *apps) {
@@ -251,11 +263,14 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       auto v = db.build_app_view(std::move(app), std::move(pids));
       if (!v) return std::unexpected(v.error());
       if (json) arr.push_back(v->to_json());
-      views.push_back(std::move(*v));
+      else views.push_back(std::move(*v));
     }
 
     if (json) {
-      print_json_ok(arr);
+      if (summary) {
+        payload["items"] = std::move(arr);
+        print_json_ok(payload);
+      } else print_json_ok(arr);
     } else if (views.empty()) {
       std::cout << "No AppImages integrated yet. Run `capsule sync` or `capsule integrate <file>`.\n";
     } else {
@@ -266,7 +281,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
           std::string av = (v.update_source && v.update_source->available_version)
                                ? *v.update_source->available_version
                                : "?";
-          upd_tag = " [UPDATE -> " + av + "]";
+          upd_tag = std::string(v.version_differs ? " [DIFFERENT VERSION -> " : " [UPDATE -> ") + av + "]";
         }
         std::printf("%-24s %-16s %-18s %s%s%s\n",
                     v.app.id.c_str(),
@@ -283,26 +298,23 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   if (cmd == "status") {
     auto settings = db.get_settings(paths);
     if (!settings) return std::unexpected(settings.error());
+    auto counts = db.library_counts();
+    if (!counts) return std::unexpected(counts.error());
+    Json payload = Json::object();
+    payload["cli_version"] = CAPSULE_VERSION;
+    payload["total"] = counts->total;
+    payload["hidden"] = counts->hidden;
+    payload["updates_available"] = counts->updates;
+    if (json && std::find(args.begin(), args.end(), "--brief") != args.end()) {
+      payload["settings"] = settings->to_json();
+      print_json_ok(payload);
+      return {};
+    }
     auto apps = db.list_apps(true);
     if (!apps) return std::unexpected(apps.error());
     auto running_map = find_running_for_apps(*apps);
-    size_t updates = 0;
-    size_t hidden_count = 0;
-    for (const auto& a : *apps) {
-      if (a.hidden) ++hidden_count;
-      auto it = running_map.find(a.id);
-      auto v = db.build_app_view(a, it == running_map.end() ? std::vector<uint32_t>{} : it->second);
-      if (v && v->update_available) ++updates;
-    }
-
     StorageStats storage = compute_storage_stats(paths, *apps);
-
-    Json payload = Json::object();
-    payload["cli_version"] = CAPSULE_VERSION;
-    payload["total"] = static_cast<uint64_t>(apps->size());
-    payload["hidden"] = static_cast<uint64_t>(hidden_count);
     payload["running"] = static_cast<uint64_t>(running_map.size());
-    payload["updates_available"] = static_cast<uint64_t>(updates);
     payload["apps_total_bytes"] = storage.apps_total_bytes;
     payload["backups_count"] = static_cast<uint64_t>(storage.backups_count);
     payload["backups_total_bytes"] = storage.backups_total_bytes;
@@ -319,7 +331,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       std::cout << "Capsule " << CAPSULE_VERSION
                 << " | Apps: " << apps->size()
                 << " | Running: " << running_map.size()
-                << " | Updates: " << updates
+                << " | Updates: " << counts->updates
                 << " | Backups: " << storage.backups_count
                 << " (" << (storage.backups_total_bytes / (1024 * 1024)) << " MiB)"
                 << " | FUSE2: " << (has_fuse2() ? "yes" : "no")
@@ -372,8 +384,19 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       return {};
     }
 
+    if (update_src_spec) {
+      auto src = parse_source_spec("", *update_src_spec);
+      if (!src) return std::unexpected(src.error());
+      src->filename_glob = glob;
+      src->tag_prefix = tag_prefix;
+      src->allow_prereleases = prereleases;
+      src->allow_unverified = allow_unverified;
+      opts.source = *src;
+    }
     fs::path local_path;
     if (source.starts_with("https://") || source.starts_with("http://")) {
+      if (!allow_unverified)
+        return std::unexpected("direct links lack a trusted digest (use --allow-unverified for a trusted download)");
       if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
       auto settings = db.get_settings(paths);
       if (!settings) return std::unexpected(settings.error());
@@ -396,27 +419,18 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         fs::remove(tmp_path, ec);
         return std::unexpected(dl.error());
       }
-      fs::path final_dl = target_dir / fname;
-      auto inst = atomic_install_file(tmp_path, final_dl, 0755, nullptr);
-      fs::remove(tmp_path, ec);
-      if (!inst) return std::unexpected(inst.error());
-      local_path = final_dl;
+      opts.download_name = fname;
+      local_path = tmp_path;
     } else {
       local_path = fs::path(source);
     }
 
     auto rec = integrate_appimage(paths, db, local_path, opts);
-    if (!rec) return std::unexpected(rec.error());
-
-    if (update_src_spec) {
-      auto src = parse_source_spec(rec->id, *update_src_spec);
-      if (!src) return std::unexpected(src.error());
-      src->filename_glob = glob;
-      src->tag_prefix = tag_prefix;
-      src->allow_prereleases = prereleases;
-      src->allow_unverified = allow_unverified;
-      if (auto ok = db.upsert_update_source(*src); !ok) return std::unexpected(ok.error());
+    if (opts.download_name) {
+      std::error_code ec;
+      fs::remove(local_path, ec);
     }
+    if (!rec) return std::unexpected(rec.error());
 
     auto view = db.build_app_view(*rec, {});
     if (!view) return std::unexpected(view.error());
@@ -487,7 +501,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       for (const auto& r : *res) {
         std::string badge = r.status;
         if (r.status == "update_available") {
-          badge = "UPDATE " + r.current_version.value_or("?") + " -> " +
+          badge = std::string(r.version_differs ? "DIFFERENT VERSION " : "UPDATE ") + r.current_version.value_or("?") + " -> " +
                   r.available_version.value_or("?") + " [" + r.verification.value_or("none") + "]";
         } else if (r.status == "not_modified") {
           badge = "up to date (304 cached)";
@@ -517,7 +531,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (!apps) return std::unexpected(apps.error());
       for (auto& a : *apps) {
         auto v = db.build_app_view(a, {});
-        if (v && v->update_available) targets.push_back(v->app.id);
+        if (v && v->update_available && !v->version_differs) targets.push_back(v->app.id);
       }
     } else if (target) {
       targets.push_back(*target);
@@ -544,6 +558,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         if (!json) {
           std::cout << "Updated " << res->name << " -> " << res->new_version.value_or("latest")
                     << " [" << res->verification << "]";
+          if (!res->backup_saved) std::cout << " (no new rollback backup)";
           if (res->used_delta) {
             std::cout << " (zsync delta: reused " << (res->reused_bytes / 1024)
                       << " KiB, downloaded " << (res->downloaded_bytes / 1024) << " KiB)";
@@ -568,13 +583,13 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       }
     }
 
+    if (!first_err.empty() && ok_count == 0) return std::unexpected("update failed: " + first_err);
     if (json) {
       Json out = Json::object();
       out["updated"] = std::move(updated_arr);
       out["failures"] = std::move(failures_arr);
       print_json_ok(out);
     }
-    if (!first_err.empty() && ok_count == 0) return std::unexpected("update failed: " + first_err);
     return {};
   }
 
@@ -590,15 +605,22 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   if (cmd == "remove") {
     std::string target;
     bool trash = false, del = false, clean_data = false;
+    std::vector<std::string> dirs;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--trash") trash = true;
       else if (args[i] == "--delete-file") del = true;
       else if (args[i] == "--clean-data") clean_data = true;
+      else if (args[i] == "--data-dir") {
+        auto dir = need_val(args, i, args[i]);
+        if (!dir) return std::unexpected(dir.error());
+        dirs.push_back(*dir);
+      }
       else if (target.empty()) target = args[i];
     }
-    if (target.empty()) return std::unexpected("usage: capsule remove <TARGET> [--trash|--delete-file] [--clean-data]");
+    if (target.empty()) return std::unexpected("usage: capsule remove <TARGET> [--trash|--delete-file] [--data-dir PATH ... | --clean-data]");
+    if (clean_data && !dirs.empty()) return std::unexpected("choose either --data-dir or --clean-data");
     if (trash && del) return std::unexpected("--trash and --delete-file are mutually exclusive");
-    auto rec = remove_app(paths, db, target, del, trash, clean_data);
+    auto rec = remove_app(paths, db, target, del, trash, clean_data, dirs);
     if (!rec) return std::unexpected(rec.error());
     if (json) {
       Json o = Json::object();
@@ -606,11 +628,11 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       o["name"] = rec->name;
       o["trashed"] = trash;
       o["deleted_file"] = del;
-      o["cleaned_data"] = clean_data;
+      o["cleaned_data"] = clean_data || !dirs.empty();
       print_json_ok(o);
     } else {
       std::cout << "Removed " << rec->name << " (" << rec->id << ")"
-                << (clean_data ? " and cleaned app data" : "") << "\n";
+                << ((clean_data || !dirs.empty()) ? " and cleaned app data" : "") << "\n";
     }
     return {};
   }
@@ -727,8 +749,10 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       }
     }
 
+    auto lock = AppLock::acquire(paths, (*app)->id);
+    if (!lock) return std::unexpected(lock.error());
     if (clear) {
-      (void)db.delete_update_source((*app)->id);
+      if (auto ok = db.delete_update_source((*app)->id); !ok) return std::unexpected(ok.error());
       if (json) {
         Json o = Json::object();
         o["app_id"] = (*app)->id;
@@ -751,8 +775,10 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (tag_prefix) src.tag_prefix = tag_prefix->empty() ? std::nullopt : tag_prefix;
       if (prereleases) src.allow_prereleases = *prereleases;
       if (allow_unverified) src.allow_unverified = *allow_unverified;
-      src.etag.reset();
-      src.last_error.reset();
+      if (*cur && !src.same_origin(**cur)) {
+        src.reset_cache();
+        if (!allow_unverified) src.allow_unverified = false;
+      }
       if (auto ok = db.upsert_update_source(src); !ok) return std::unexpected(ok.error());
       if (json) print_json_ok(src.to_json());
       else std::cout << "Saved update source for " << (*app)->name << " (" << src.kind << ")\n";
@@ -773,11 +799,13 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (!app) return std::unexpected(app.error());
     if (!*app) return std::unexpected("AppImage '" + target + "' not found");
 
+    auto lock = AppLock::acquire(paths, (*app)->id);
+    if (!lock) return std::unexpected(lock.error());
     auto prof_res = db.get_launch_profile((*app)->id);
     if (!prof_res) return std::unexpected(prof_res.error());
     LaunchProfile prof = *prof_res;
     bool mutated = false;
-    bool autostart_changed = false;
+    bool symlink_changed = false, autostart_changed = false;
     std::optional<bool> favorite_change;
 
     for (size_t i = 2; i < args.size(); ++i) {
@@ -805,7 +833,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         else if (a == "--mangohud") { prof.mangohud = *b; mutated = true; }
         else if (a == "--sandbox") { prof.sandbox = *b; mutated = true; }
         else if (a == "--extract-and-run") { prof.extract_and_run = *b; mutated = true; }
-        else if (a == "--symlink") { prof.manage_symlink = *b; mutated = true; }
+        else if (a == "--symlink") { prof.manage_symlink = *b; mutated = true; symlink_changed = true; }
         else if (a == "--autostart") { prof.autostart = *b; mutated = true; autostart_changed = true; }
         else if (a == "--favorite") { favorite_change = *b; }
       } else {
@@ -813,16 +841,22 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       }
     }
 
+    if (prof.sandbox && !trim_ascii(prof.custom_wrapper).empty())
+      return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
+    if (symlink_changed) {
+      if (auto ok = set_cli_symlink(paths, **app, prof.manage_symlink); !ok) return std::unexpected(ok.error());
+      if (auto ok = db.upsert_app(**app); !ok) return std::unexpected(ok.error());
+    }
     if (favorite_change) {
       if (auto ok = db.set_favorite((*app)->id, *favorite_change); !ok) return std::unexpected(ok.error());
     }
     if (mutated) {
-      if (auto ok = db.upsert_launch_profile(prof); !ok) return std::unexpected(ok.error());
       if (autostart_changed) {
         if (auto ok = set_app_autostart(paths, **app, prof.autostart); !ok) {
           return std::unexpected(ok.error());
         }
       }
+      if (auto ok = db.upsert_launch_profile(prof); !ok) return std::unexpected(ok.error());
     }
     if (json) {
       Json out = prof.to_json();
@@ -892,13 +926,15 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   }
 
   if (cmd == "export") {
+    bool omit_env = false;
     std::optional<fs::path> output_path;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--output" || args[i] == "-o") {
         auto v = need_val(args, i, args[i]);
         if (!v) return std::unexpected(v.error());
-        output_path = expand_tilde(*v, paths.home_dir);
-      }
+        output_path = fs::absolute(expand_tilde(*v, paths.home_dir));
+      } else if (args[i] == "--omit-env") omit_env = true;
+      else return std::unexpected("unknown export option: " + args[i]);
     }
     auto settings = db.get_settings(paths);
     if (!settings) return std::unexpected(settings.error());
@@ -934,6 +970,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       }
       if (auto prof = db.get_launch_profile(a.id); prof) {
         item["launch_profile"] = prof->to_json();
+        if (omit_env) item["launch_profile"].as_object_mut().erase("env");
       }
       app_list.push_back(std::move(item));
     }
@@ -944,7 +981,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (auto ok = atomic_write_bytes(
               *output_path,
               std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dumped.data()), dumped.size()),
-              0644);
+              0600);
           !ok) {
         return std::unexpected(ok.error());
       }
@@ -964,20 +1001,35 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     return {};
   }
 
-  if (cmd == "import") {
+  if (cmd == "import" || cmd == "preview-import") {
     std::string input_path;
-    bool do_install = false;
+    bool do_install = false, dry_run = cmd == "preview-import", include_launch = false, merge = false;
+    std::optional<std::string> expected_sha;
     bool allow_unverified = false;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--install") do_install = true;
+      else if (args[i] == "--dry-run") dry_run = true;
+      else if (args[i] == "--merge") merge = true;
+      else if (args[i] == "--include-launch") include_launch = true;
+      else if (args[i] == "--expect-sha256") {
+        auto digest = need_val(args, i, args[i]);
+        if (!digest) return std::unexpected(digest.error());
+        expected_sha = *digest;
+      }
       else if (args[i] == "--allow-unverified") allow_unverified = true;
-      else if (input_path.empty()) input_path = args[i];
+      else if (input_path.empty() && !args[i].starts_with("--")) input_path = args[i];
+      else return std::unexpected("unexpected import argument: " + args[i]);
     }
     if (input_path.empty()) return std::unexpected("usage: capsule import <FILE.json> [--install] [--allow-unverified]");
     fs::path p = expand_tilde(input_path, paths.home_dir);
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec) || fs::file_size(p, ec) > 16 * 1024 * 1024)
+      return std::unexpected("import requires a regular JSON file up to 16 MiB");
     std::ifstream in(p);
     if (!in) return std::unexpected("failed to open import file: " + p.string());
     std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto digest = sha256_bytes({reinterpret_cast<const uint8_t*>(raw.data()), raw.size()});
+    if (expected_sha && *expected_sha != digest) return std::unexpected("import file changed, review again");
     auto parsed = Json::parse(raw);
     if (!parsed || !parsed->is_object()) return std::unexpected("invalid Capsule library JSON");
 
@@ -985,9 +1037,58 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     const Json* bundle = parsed->find("apps") ? &(*parsed) : parsed->find("data");
     if (!bundle || !bundle->is_object()) return std::unexpected("missing 'apps' array in import bundle");
 
+    const auto* entries = bundle->find("apps");
+    if (!entries || !entries->is_array()) return std::unexpected("missing 'apps' array");
+    Json review = Json::object();
+    review["sha256"] = digest;
+    if (const auto* settings = bundle->find("settings"); settings && settings->is_object()) {
+      Json changes = Json::object();
+      for (const auto key : {"auto_check_enabled", "check_interval_minutes", "move_on_integrate",
+                             "keep_backup", "create_symlinks", "watch_folder", "notify_updates"})
+        if (auto value = settings->find(key)) changes[key] = *value;
+      review["settings"] = std::move(changes);
+    }
+    review["apps"] = Json::array();
+    for (const auto& item : entries->as_array()) {
+      auto id = item.get_string("id");
+      if (!id || !validate_flat_id(*id)) return std::unexpected("invalid app id in bundle");
+      Json info = Json::object();
+      info["id"] = *id;
+      auto current = db.get_app(*id);
+      if (!current) return std::unexpected(current.error());
+      info["installed"] = current->has_value();
+      if (const auto* source = item.find("update_source")) info["source"] = *source;
+      if (auto hidden = item.get_bool("hidden")) info["hidden"] = *hidden;
+      if (auto fav = item.get_bool("favorite")) info["favorite"] = *fav;
+      if (const auto* name = item.find("custom_name")) info["custom_name"] = *name;
+      if (const auto* lp = item.find("launch_profile"); lp && lp->is_object()) {
+        info["profile"] = *lp;
+        auto& profile = info["profile"].as_object_mut();
+        if (auto it = profile.find("env"); it != profile.end()) {
+          Json keys = Json::array();
+          for (const auto& [key, _] : it->second.as_object()) keys.push_back(key);
+          it->second = std::move(keys);
+        }
+        if (include_launch) {
+          auto local = db.get_launch_profile(*id);
+          if (!local) return std::unexpected(local.error());
+          if (lp->get_bool("sandbox").value_or(local->sandbox) &&
+              !trim_ascii(lp->get_string("custom_wrapper").value_or(local->custom_wrapper)).empty())
+            return std::unexpected(*id + ": Bubblewrap and a custom wrapper cannot be enabled together");
+        }
+      }
+      review["apps"].push_back(std::move(info));
+    }
+    if (dry_run) {
+      if (json) print_json_ok(review);
+      else std::cout << review.dump() << "\n";
+      return {};
+    }
+
     if (const Json* sj = bundle->find("settings"); sj && sj->is_object()) {
       auto cur_s = db.get_settings(paths);
-      if (cur_s) {
+      if (!cur_s) return std::unexpected(cur_s.error());
+      {
         Settings s = *cur_s;
         if (auto b = sj->get_bool("auto_check_enabled")) s.auto_check_enabled = *b;
         if (auto n = sj->get_int("check_interval_minutes"); n && *n >= 5) {
@@ -998,7 +1099,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         if (auto b = sj->get_bool("create_symlinks")) s.create_symlinks = *b;
         if (auto b = sj->get_bool("watch_folder")) s.watch_folder = *b;
         if (auto b = sj->get_bool("notify_updates")) s.notify_updates = *b;
-        (void)db.save_settings(s);
+        if (auto ok = db.save_settings(s); !ok) return std::unexpected(ok.error());
       }
     }
 
@@ -1028,7 +1129,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
               auto glob_opt = us->get_string("filename_glob");
               auto tp_opt = us->get_string("tag_prefix");
               bool pre = us->get_bool("allow_prereleases").value_or(false);
-              bool unv = allow_unverified || us->get_bool("allow_unverified").value_or(false);
+              bool unv = allow_unverified;
               auto inst = install_from_repo(
                   paths, db, spec,
                   glob_opt ? std::optional<std::string_view>(*glob_opt) : std::nullopt,
@@ -1049,53 +1150,73 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
           continue;
         }
 
-        if (auto fav = item.get_bool("favorite")) (void)db.set_favorite(id, *fav);
-        if (auto cn = item.get_string("custom_name"); cn && !trim_ascii(*cn).empty()) {
-          (void)rename_app(paths, db, id, *cn);
-        }
-        if (auto hid = item.get_bool("hidden")) {
-          (void)set_app_hidden(paths, db, id, *hid);
-        }
-
-        if (const Json* us = item.find("update_source"); us && us->is_object()) {
-          if (auto kind = us->get_string("kind")) {
-            UpdateSource src;
-            src.app_id = id;
-            src.kind = *kind;
-            src.repo = us->get_string("repo");
-            src.url = us->get_string("url");
-            src.filename_glob = us->get_string("filename_glob");
-            src.tag_prefix = us->get_string("tag_prefix");
-            src.allow_prereleases = us->get_bool("allow_prereleases").value_or(false);
-            src.allow_unverified = us->get_bool("allow_unverified").value_or(false);
-            (void)db.upsert_update_source(src);
+        auto restore = [&]() -> std::expected<void, std::string> {
+          if (auto fav = item.get_bool("favorite")) {
+            if (auto ok = db.set_favorite(id, *fav); !ok) return ok;
           }
-        }
+          const auto* name = item.find("custom_name");
+          if (name && (name->is_string() || (!merge && name->is_null()))) {
+            auto ok = rename_app(paths, db, id, name->is_string() ? std::optional<std::string_view>(name->as_string()) : std::nullopt);
+            if (!ok) return std::unexpected(ok.error());
+          }
+          if (auto hid = item.get_bool("hidden")) {
+            if (auto ok = set_app_hidden(paths, db, id, *hid); !ok) return std::unexpected(ok.error());
+          }
+          auto lock = AppLock::acquire(paths, id);
+          if (!lock) return std::unexpected(lock.error());
+          if (const Json* us = item.find("update_source"); us && us->is_object()) {
+            if (auto kind = us->get_string("kind")) {
+              UpdateSource src;
+              src.app_id = id;
+              src.kind = *kind;
+              src.repo = us->get_string("repo");
+              src.url = us->get_string("url");
+              src.filename_glob = us->get_string("filename_glob");
+              src.tag_prefix = us->get_string("tag_prefix");
+              src.allow_prereleases = us->get_bool("allow_prereleases").value_or(false);
+              auto local = db.get_update_source(id);
+              if (!local) return std::unexpected(local.error());
+              src.allow_unverified = (*local && src.same_origin(**local) && (*local)->allow_unverified) ||
+                                     (allow_unverified && us->get_bool("allow_unverified").value_or(false));
+              if (auto ok = db.upsert_update_source(src); !ok) return ok;
+            } else return std::unexpected("update source is missing its kind");
+          } else if (us && us->is_null() && !merge) {
+            if (auto ok = db.delete_update_source(id); !ok) return std::unexpected(ok.error());
+          }
 
-        if (const Json* lp = item.find("launch_profile"); lp && lp->is_object()) {
-          LaunchProfile prof = db.get_launch_profile(id).value_or(LaunchProfile{.app_id = id});
-          if (auto v = lp->get_string("args")) prof.args = *v;
-          if (auto v = lp->get_string("hidpi_scale")) prof.hidpi_scale = *v;
-          if (auto v = lp->get_string("wayland_hint")) prof.wayland_hint = *v;
-          if (auto v = lp->get_string("custom_wrapper")) prof.custom_wrapper = *v;
-          if (auto b = lp->get_bool("gamemode")) prof.gamemode = *b;
-          if (auto b = lp->get_bool("mangohud")) prof.mangohud = *b;
-          if (auto b = lp->get_bool("sandbox")) prof.sandbox = *b;
-          if (auto b = lp->get_bool("extract_and_run")) prof.extract_and_run = *b;
-          if (auto b = lp->get_bool("manage_symlink")) prof.manage_symlink = *b;
-          if (auto b = lp->get_bool("autostart")) prof.autostart = *b;
-          if (const Json* ej = lp->find("env"); ej && ej->is_object()) {
-            prof.env.clear();
-            for (const auto& [k, v] : ej->as_object()) {
-              if (v.is_string()) prof.env[k] = v.as_string();
+          if (const Json* lp = item.find("launch_profile"); include_launch && lp && lp->is_object()) {
+            auto profile = db.get_launch_profile(id);
+            if (!profile) return std::unexpected(profile.error());
+            LaunchProfile prof = *profile;
+            if (auto v = lp->get_string("args")) prof.args = *v;
+            if (auto v = lp->get_string("hidpi_scale")) prof.hidpi_scale = *v;
+            if (auto v = lp->get_string("wayland_hint")) prof.wayland_hint = *v;
+            if (auto v = lp->get_string("custom_wrapper")) prof.custom_wrapper = *v;
+            if (auto b = lp->get_bool("gamemode")) prof.gamemode = *b;
+            if (auto b = lp->get_bool("mangohud")) prof.mangohud = *b;
+            if (auto b = lp->get_bool("sandbox")) prof.sandbox = *b;
+            if (auto b = lp->get_bool("extract_and_run")) prof.extract_and_run = *b;
+            if (auto b = lp->get_bool("manage_symlink")) prof.manage_symlink = *b;
+            if (auto b = lp->get_bool("autostart")) prof.autostart = *b;
+            if (const Json* ej = lp->find("env"); ej && ej->is_object()) {
+              prof.env.clear();
+              for (const auto& [k, v] : ej->as_object()) {
+                if (v.is_string()) prof.env[k] = v.as_string();
+              }
             }
+            if (auto ok = db.upsert_launch_profile(prof); !ok) return ok;
+            auto record = db.get_app(id);
+            if (!record || !*record) return std::unexpected("app missing during import");
+            if (auto ok = set_app_autostart(paths, **record, prof.autostart); !ok) return ok;
+            if (auto ok = set_cli_symlink(paths, **record, prof.manage_symlink); !ok) return ok;
+            if (auto ok = db.upsert_app(**record); !ok) return ok;
           }
-          (void)db.upsert_launch_profile(prof);
-          if (auto app_rec = db.get_app(id); app_rec && *app_rec) {
-            (void)set_app_autostart(paths, **app_rec, prof.autostart);
-          }
+          return {};
+        };
+        if (auto ok = restore(); !ok) {
+          errors_arr.push_back(id + ": " + ok.error());
+          continue;
         }
-
         restored_arr.push_back(id);
       }
     }
@@ -1109,6 +1230,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (json) {
       print_json_ok(rep);
     } else {
+      for (const auto& e : errors_arr.as_array()) std::cerr << "Import error: " << e.as_string() << "\n";
+      if (!include_launch) std::cout << "Launch profiles skipped (use --include-launch for trusted files)\n";
       std::cout << "Import complete: " << restored_arr.as_array().size() << " configured, "
                 << installed_arr.as_array().size() << " installed, "
                 << skipped_arr.as_array().size() << " skipped (pass --install to download missing apps)\n";
@@ -1117,14 +1240,17 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   }
 
   if (cmd == "sync") {
-    bool import_legacy = false, watch = false;
+    bool import_legacy = false, watch = false, include_launch = false, allow_unverified = false;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--import-legacy") import_legacy = true;
       else if (args[i] == "--watch") watch = true;
+      else if (args[i] == "--include-launch") include_launch = true;
+      else if (args[i] == "--allow-unverified") allow_unverified = true;
+      else return std::unexpected("unknown sync option: " + args[i]);
     }
-    auto rep = sync_library(paths, db, import_legacy);
+    if (watch) return watch_folder(paths, db, import_legacy, include_launch, allow_unverified);
+    auto rep = sync_library(paths, db, import_legacy, include_launch, allow_unverified);
     if (!rep) return std::unexpected(rep.error());
-    if (watch) return watch_folder(paths, db);
     if (json) {
       print_json_ok(rep->to_json());
     } else {

@@ -13,6 +13,8 @@ BarWidget {
   id: root
   moduleName: "io.github.murilocb.capsule"
 
+  property bool countReady: false
+  property bool cliMissing: false
   property int installedCount: 0
   property int updateCount: 0
   property int runningCount: 0
@@ -34,6 +36,7 @@ BarWidget {
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
 
   function open(payloadJson) {
+    panelLoader.active = true
     if (panelLoader.item) panelLoader.item.open(payloadJson || "{}")
   }
 
@@ -42,7 +45,8 @@ BarWidget {
   }
 
   function togglePanel() {
-    if (panelLoader.item) panelLoader.item.toggle()
+    if (root.opened) root.close()
+    else root.open("{}")
   }
 
   function closeForPopoutSwitch() {
@@ -64,6 +68,10 @@ BarWidget {
   }
 
   function syncFromStore() {
+    countReady = Store.data.countReady
+    cliMissing = Store.data.cliMissing
+    if (Store.service()) fallbackTimer.stop()
+    else if (!fallbackTimer.running && !probeProc.running && !probeExecutable.running) fallbackTimer.start()
     installedCount = Store.data.installedCount
     updateCount = Store.data.updateCount
     runningCount = Store.data.runningCount
@@ -81,6 +89,8 @@ BarWidget {
 
   readonly property string tooltipLabel: {
     if (dropHover) return strings.t("bar.dropHint")
+    if (cliMissing) return strings.t("panel.missingBinaryTitle")
+    if (!countReady) return strings.t("bar.loading")
     if (updateCount > 0) {
       return strings.tn("bar.tooltipUpdates", updateCount)
         .arg(Commons.I18n.formatNumber(installedCount))
@@ -98,7 +108,8 @@ BarWidget {
 
   Loader {
     id: panelLoader
-    active: true
+    active: false
+    asynchronous: false
     source: Qt.resolvedUrl("Panel.qml")
     visible: false
     onLoaded: {
@@ -119,7 +130,8 @@ BarWidget {
       if (panelLoader.item && panelLoader.item.requestRefresh) panelLoader.item.requestRefresh()
       else {
         var svc = Store.service()
-        if (svc) { svc.refreshList(); svc.refreshStatus() }
+        if (svc) svc.refreshList()
+        else fallbackTimer.restart()
       }
       return "ok"
     }
@@ -131,6 +143,7 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     fixedWidth: root.vertical ? -1 : Math.max(Style.bar.iconSlot, contentRow.implicitWidth + Style.space(12))
+    fixedHeight: root.vertical ? contentRow.implicitHeight + Style.space(8) : -1
     active: root.opened || root.updateCount > 0
     activeColor: root.updateCount > 0 ? root.baseWarning : Commons.Color.accent
     useActiveColor: root.updateCount > 0
@@ -145,13 +158,15 @@ BarWidget {
       }
     }
 
-    Row {
+    Grid {
       id: contentRow
+      columns: root.vertical ? 1 : 2
+      horizontalItemAlignment: Grid.AlignHCenter
+      verticalItemAlignment: Grid.AlignVCenter
       anchors.centerIn: parent
       spacing: Style.space(4)
 
       Text {
-        anchors.verticalCenter: parent.verticalCenter
         text: "\uf487"
         textFormat: Text.PlainText
         font.family: root.barFontFamily
@@ -160,14 +175,16 @@ BarWidget {
       }
 
       Text {
-        anchors.verticalCenter: parent.verticalCenter
-        visible: root.installedCount > 0 || root.updateCount > 0
-        text: root.updateCount > 0
-          ? String(root.installedCount) + "·" + String(root.updateCount)
-          : String(root.installedCount)
+        text: {
+          if (!root.countReady) return root.cliMissing ? "!" : "…"
+          var total = String(root.installedCount)
+          if (root.updateCount === 0) return total
+          return total + (root.vertical ? "\n" : "·") + String(root.updateCount)
+        }
+        horizontalAlignment: Text.AlignHCenter
         textFormat: Text.PlainText
         font.family: root.barFontFamily
-        font.pixelSize: Style.font.body
+        font.pixelSize: root.vertical ? Style.font.caption : Style.font.body
         color: root.glyphColor
       }
     }
@@ -187,28 +204,49 @@ BarWidget {
     }
   }
 
-  // Fallback one-shot probe if BarWidget loads before/without Service.qml
+  // A widget may be created before the service or outlive it on shell reload.
+  Timer {
+    id: fallbackTimer
+    interval: 300
+    onTriggered: if (!Store.service()) probeExecutable.running = true
+  }
+
+  Process {
+    id: probeExecutable
+    command: ["/usr/bin/test", "-x", root.capsuleBin]
+    onExited: function(code) {
+      if (Store.service()) return
+      if (code !== 0) {
+        Store.setCliMissing(true)
+        fallbackTimer.interval = 30000
+        fallbackTimer.restart()
+      } else {
+        root.probeStdout = ""
+        probeProc.running = true
+      }
+    }
+  }
+
   Process {
     id: probeProc
+    command: [root.capsuleBin, "--json", "status", "--brief"]
     stdout: SplitParser {
       onRead: function(line) { root.probeStdout += line + "\n" }
     }
     onExited: function(code) {
-      if (code === 0) {
-        var env = Store.parseEnvelope(root.probeStdout)
-        if (env.ok && Array.isArray(env.data)) Store.setItems(env.data)
-      }
+      if (Store.service()) return
+      var env = Store.parseEnvelope(root.probeStdout)
+      if (code === 0 && env.ok && env.data && Number.isInteger(env.data.total)) {
+        Store.setStatusMeta(env.data)
+        fallbackTimer.interval = 30000
+      } else fallbackTimer.interval = Math.min(30000, fallbackTimer.interval * 2)
+      fallbackTimer.restart()
     }
   }
 
   Component.onCompleted: {
     syncFromStore()
     unsubscribe = Store.subscribe(syncFromStore)
-    if (!Store.service() && Store.data.items.length === 0) {
-      probeStdout = ""
-      probeProc.command = [capsuleBin, "--json", "list", "--all"]
-      probeProc.running = true
-    }
   }
 
   Component.onDestruction: {

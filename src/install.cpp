@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sys/file.h>
+#include <utility>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -86,13 +87,14 @@ void spawn_detached_quiet(const std::vector<std::string>& argv) {
 } // namespace
 
 AppLock::~AppLock() {
+  if (gate_ >= 0) ::close(gate_);
   if (fd_ >= 0) {
     ::flock(fd_, LOCK_UN);
     ::close(fd_);
   }
 }
 
-AppLock::AppLock(AppLock&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
+AppLock::AppLock(AppLock&& other) noexcept : fd_(other.fd_), gate_(std::exchange(other.gate_, -1)) { other.fd_ = -1; }
 
 AppLock& AppLock::operator=(AppLock&& other) noexcept {
   if (this != &other) {
@@ -100,6 +102,8 @@ AppLock& AppLock::operator=(AppLock&& other) noexcept {
       ::flock(fd_, LOCK_UN);
       ::close(fd_);
     }
+    if (gate_ >= 0) ::close(gate_);
+    gate_ = std::exchange(other.gate_, -1);
     fd_ = other.fd_;
     other.fd_ = -1;
   }
@@ -108,15 +112,20 @@ AppLock& AppLock::operator=(AppLock&& other) noexcept {
 
 std::expected<AppLock, std::string> AppLock::acquire(const Paths& paths, std::string_view app_id) {
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
+  // Maintenance takes the exclusive side of the same gate as all per-app operations.
+  AppLock lock;
+  lock.gate_ = ::open(paths.locks_dir().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (lock.gate_ < 0 || ::flock(lock.gate_, (app_id.empty() ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0)
+    return std::unexpected("Capsule library is busy, retry after current operations finish");
+  if (app_id.empty()) return lock;
   auto lp = paths.lock_path_for(app_id);
   if (!lp) return std::unexpected(lp.error());
-  int fd = ::open(lp->c_str(), O_CREAT | O_RDWR, 0600);
+  int fd = ::open(lp->c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd < 0) return std::unexpected("failed to open lock file " + lp->string());
   if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
     ::close(fd);
     return std::unexpected("another Capsule operation is already running for '" + std::string(app_id) + "'");
   }
-  AppLock lock;
   lock.fd_ = fd;
   return lock;
 }
@@ -138,7 +147,7 @@ Json SyncReport::to_json() const {
 
 std::expected<void, std::string> atomic_write_bytes(const fs::path& dest,
                                                     std::span<const uint8_t> data,
-                                                    uint32_t mode) {
+                                                    uint32_t mode, bool replace) {
   if (!dest.has_parent_path()) return std::unexpected("destination path has no parent");
   std::error_code ec;
   fs::create_directories(dest.parent_path(), ec);
@@ -159,11 +168,13 @@ std::expected<void, std::string> atomic_write_bytes(const fs::path& dest,
     }
     off += static_cast<size_t>(n);
   }
-  ::fsync(fd);
-  ::fchmod(fd, static_cast<mode_t>(mode));
-  ::close(fd);
+  bool flushed = ::fchmod(fd, static_cast<mode_t>(mode)) == 0 && ::fsync(fd) == 0;
+  if (::close(fd) != 0 || !flushed) {
+    ::unlink(tmpl.c_str());
+    return std::unexpected("failed to persist " + dest.string());
+  }
 
-  if (::rename(tmpl.c_str(), dest.c_str()) != 0) {
+  if (::renameat2(AT_FDCWD, tmpl.c_str(), AT_FDCWD, dest.c_str(), replace ? 0 : RENAME_NOREPLACE) != 0) {
     ::unlink(tmpl.c_str());
     return std::unexpected("atomic rename failed into " + dest.string());
   }
@@ -174,7 +185,7 @@ std::expected<void, std::string> atomic_install_file(
     const fs::path& src,
     const fs::path& dest,
     uint32_t mode,
-    const std::function<std::expected<void, std::string>()>& before_replace) {
+    const std::function<std::expected<void, std::string>()>& before_replace, bool replace) {
   if (!dest.has_parent_path()) return std::unexpected("destination has no parent directory");
   std::error_code ec;
   fs::create_directories(dest.parent_path(), ec);
@@ -215,9 +226,11 @@ std::expected<void, std::string> atomic_install_file(
     }
   }
   ::close(src_fd);
-  ::fsync(dst_fd);
-  ::fchmod(dst_fd, static_cast<mode_t>(mode));
-  ::close(dst_fd);
+  bool flushed = ::fchmod(dst_fd, static_cast<mode_t>(mode)) == 0 && ::fsync(dst_fd) == 0;
+  if (::close(dst_fd) != 0 || !flushed) {
+    ::unlink(tmpl.c_str());
+    return std::unexpected("failed to persist " + dest.string());
+  }
 
   if (before_replace) {
     if (auto ok = before_replace(); !ok) {
@@ -226,7 +239,7 @@ std::expected<void, std::string> atomic_install_file(
     }
   }
 
-  if (::rename(tmpl.c_str(), dest.c_str()) != 0) {
+  if (::renameat2(AT_FDCWD, tmpl.c_str(), AT_FDCWD, dest.c_str(), replace ? 0 : RENAME_NOREPLACE) != 0) {
     ::unlink(tmpl.c_str());
     return std::unexpected("atomic rename into " + dest.string() + " failed");
   }
@@ -272,16 +285,74 @@ ensure_cli_symlink(const Paths& paths, std::string_view app_id, const fs::path& 
     fs::path cur = fs::read_symlink(*lp, ec);
     if (!ec) {
       if (cur == appimage_path) return std::optional<std::string>{lp->string()};
-      bool is_appimage_link =
-          to_lower_ascii(cur.string()).ends_with(".appimage") || !fs::exists(cur, ec);
-      if (!is_appimage_link) return std::optional<std::string>{std::nullopt};
     }
-    fs::remove(*lp, ec);
+    return std::optional<std::string>{std::nullopt};
   }
 
   fs::create_symlink(appimage_path, *lp, ec);
   if (ec) return std::unexpected("failed to create symlink " + lp->string() + ": " + ec.message());
   return std::optional<std::string>{lp->string()};
+}
+
+std::expected<void, std::string> set_cli_symlink(const Paths& paths, AppRecord& app, bool enabled) {
+  if (enabled) {
+    auto sym = ensure_cli_symlink(paths, app.id, app.file_path);
+    if (!sym) return std::unexpected(sym.error());
+    app.symlink_path = *sym;
+  } else if (app.symlink_path) {
+    std::error_code ec;
+    auto lp = paths.symlink_path_for(app.id);
+    if (lp && *lp == *app.symlink_path && fs::is_symlink(fs::symlink_status(*lp, ec)) &&
+        fs::read_symlink(*lp, ec) == app.file_path && !fs::remove(*lp, ec) && ec)
+      return std::unexpected("cannot remove CLI link: " + ec.message());
+    app.symlink_path.reset();
+  }
+  return {};
+}
+
+static bool owned_desktop(const fs::path& path, std::string_view id, bool autostart = false) {
+  std::error_code ec;
+  if (!fs::is_regular_file(fs::symlink_status(path, ec)) || fs::file_size(path, ec) > 512 * 1024) return false;
+  std::ifstream in(path);
+  auto df = DesktopFile::parse(std::string(std::istreambuf_iterator<char>(in), {}));
+  return df && df->get(autostart ? "X-Capsule-Autostart" : "X-Capsule-Managed") == "true" && df->get("X-Capsule-AppId") == id;
+}
+
+// Old libraries can contain multiple IDs for one path. Allow unregistering
+// an extra ID, but never replace or delete its shared executable.
+std::expected<void, std::string> check_app_destination(Database& db, const AppRecord& app,
+                                                       bool check_desktop) {
+  auto apps = db.list_apps(true);
+  if (!apps) return std::unexpected(apps.error());
+  std::error_code ec;
+  auto dest = fs::weakly_canonical(app.file_path, ec);
+  if (ec || dest != fs::path(app.file_path).lexically_normal())
+    return std::unexpected("AppImage path changed: " + app.file_path);
+  for (const auto& other : *apps) {
+    if (other.id != app.id && fs::weakly_canonical(other.file_path, ec) == dest)
+      return std::unexpected("AppImage already registered as " + other.id);
+  }
+  if (check_desktop && fs::exists(fs::symlink_status(app.desktop_path, ec)) &&
+      !owned_desktop(app.desktop_path, app.id))
+    return std::unexpected("desktop entry belongs to another application: " + app.desktop_path);
+  return {};
+}
+
+std::expected<void, std::string> write_desktop(const fs::path& path, const DesktopFile& desktop,
+                                               std::string_view app_id, bool repair) {
+  std::error_code ec;
+  bool owned = owned_desktop(path, app_id);
+  if (!owned && fs::exists(fs::symlink_status(path, ec))) {
+    if (!repair || path.filename() != "capsule-" + std::string(app_id) + ".desktop" ||
+        !fs::is_regular_file(fs::symlink_status(path, ec)) ||
+        !fs::copy_file(path, path.string() + ".before-repair", fs::copy_options::none, ec))
+      return std::unexpected("desktop entry belongs to another application: " + path.string());
+    owned = true;
+  }
+  auto text = desktop.render();
+  auto ok = atomic_write_bytes(path, {reinterpret_cast<const uint8_t*>(text.data()), text.size()}, 0644, owned);
+  if (ok) refresh_desktop_database(path.parent_path());
+  return ok;
 }
 
 std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
@@ -301,7 +372,12 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
 
   auto extracted = extract_metadata(canon_src);
   if (!extracted) return std::unexpected(extracted.error());
-  AppImagePreview preview = extracted->to_preview(canon_src);
+  if (opts.download_name && fs::path(*opts.download_name).filename() != *opts.download_name)
+    return std::unexpected("invalid download name");
+  fs::path logical = opts.download_name ? appimages_dir / *opts.download_name : canon_src;
+  if (opts.download_name && extracted->synthetic_fallback)
+    extracted->desktop = DesktopFile::synthetic(friendly_name_from_filename(logical), slugify(logical.stem().string()));
+  AppImagePreview preview = extracted->to_preview(logical);
 
   std::string app_id = opts.id_override ? slugify(*opts.id_override) : preview.suggested_id;
   if (auto ok = validate_flat_id(app_id); !ok) return std::unexpected(ok.error());
@@ -326,36 +402,32 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   }
   const bool keep_hidden = existing ? existing->hidden : false;
 
-  fs::path dest_path;
-  if (opts.in_place || !settings.move_on_integrate) {
-    (void)set_file_mode(canon_src, 0755);
-    dest_path = canon_src;
-  } else {
-    std::string fname = canon_src.filename().string();
-    if (fname.empty()) fname = app_id + ".AppImage";
-    fs::path candidate = appimages_dir / fname;
-    fs::path cand_canon = fs::canonical(candidate, ec);
-    bool already_there = (!ec && cand_canon == canon_src);
-    if (already_there) {
-      (void)set_file_mode(canon_src, 0755);
-      dest_path = candidate;
-    } else if (opts.copy_instead_of_move) {
-      if (auto ok = atomic_install_file(canon_src, candidate, 0755, nullptr); !ok) {
-        return std::unexpected(ok.error());
-      }
-      dest_path = candidate;
-    } else {
-      if (::rename(canon_src.c_str(), candidate.c_str()) == 0) {
-        (void)set_file_mode(candidate, 0755);
-      } else {
-        if (auto ok = atomic_install_file(canon_src, candidate, 0755, nullptr); !ok) {
-          return std::unexpected(ok.error());
-        }
-        fs::remove(canon_src, ec);
-      }
-      dest_path = candidate;
-    }
+  const bool install = opts.download_name || (!opts.in_place && settings.move_on_integrate);
+  fs::path dest_path = install ? fs::canonical(appimages_dir, ec) / logical.filename() : canon_src;
+  if (ec) return std::unexpected("cannot resolve AppImages directory: " + ec.message());
+  const bool publish = dest_path != canon_src;
+  if (publish && !opts.download_name) {
+    auto registered = db.find_app_by_file_path(canon_src.string());
+    if (!registered) return std::unexpected(registered.error());
+    if (*registered) return std::unexpected("source already registered as " + (*registered)->id);
   }
+  if (publish && fs::exists(fs::symlink_status(dest_path, ec)))
+    return std::unexpected("destination already exists: " + dest_path.string());
+  if (existing && (publish || fs::weakly_canonical(existing->file_path, ec) != dest_path))
+    return std::unexpected("ID already belongs to another AppImage: " + app_id + " (use --id)");
+  auto desktop_path = paths.desktop_file_for(app_id);
+  if (!desktop_path) return std::unexpected(desktop_path.error());
+  AppRecord rec;
+  rec.id = app_id;
+  rec.file_path = dest_path.string();
+  rec.desktop_path = desktop_path->string();
+  if (auto ok = check_app_destination(db, rec); !ok) return std::unexpected(ok.error());
+  auto sha = sha256_file(canon_src);
+  if (!sha) return std::unexpected(sha.error());
+  if (publish) {
+    if (auto ok = atomic_install_file(canon_src, dest_path, 0755, nullptr, false); !ok)
+      return std::unexpected(ok.error());
+  } else if (auto ok = set_file_mode(dest_path, 0755); !ok) return std::unexpected(ok.error());
 
   std::optional<fs::path> icon_path;
   if (extracted->icon) {
@@ -371,17 +443,7 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   DesktopFile df = extracted->desktop;
   df.rewrite_for_capsule(resolve_capsule_bin(paths), app_id, dest_path, icon_path, display_name);
   if (keep_hidden) df.set("NoDisplay", "true");
-  auto desktop_path = paths.desktop_file_for(app_id);
-  if (!desktop_path) return std::unexpected(desktop_path.error());
-  std::string rendered = df.render();
-  if (auto ok = atomic_write_bytes(
-          *desktop_path,
-          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
-          0644);
-      !ok) {
-    return std::unexpected(ok.error());
-  }
-  refresh_desktop_database(paths.applications_dir);
+  if (auto ok = write_desktop(*desktop_path, df, app_id); !ok) return std::unexpected(ok.error());
 
   auto prof_res = db.get_launch_profile(app_id);
   if (!prof_res) return std::unexpected(prof_res.error());
@@ -395,18 +457,12 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
     symlink_path = existing->symlink_path;
   }
 
-  auto sha = sha256_file(dest_path);
-  if (!sha) return std::unexpected(sha.error());
   uint64_t fsize = fs::file_size(dest_path, ec);
   int64_t mtime = file_mtime_seconds(dest_path);
   std::string now = now_iso();
 
-  AppRecord rec;
-  rec.id = app_id;
   rec.name = display_name;
   rec.custom_name = custom_name;
-  rec.file_path = dest_path.string();
-  rec.desktop_path = desktop_path->string();
   if (icon_path) rec.icon_path = icon_path->string();
   rec.version = opts.version_override
                     ? opts.version_override
@@ -433,14 +489,25 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   rec.updated_at = now;
 
   if (auto ok = db.upsert_app(rec); !ok) return std::unexpected(ok.error());
+  if (existing && existing->sha256 != rec.sha256) {
+    if (auto ok = db.clear_available_update(app_id); !ok) return std::unexpected(ok.error());
+  }
+  if (existing && existing->desktop_path != rec.desktop_path && owned_desktop(existing->desktop_path, app_id))
+    fs::remove(existing->desktop_path, ec);
+  if (publish && !opts.copy_instead_of_move && !opts.download_name) fs::remove(canon_src, ec);
   if (!existing) {
     LaunchProfile lp;
+    lp.manage_symlink = opts.create_symlink.value_or(true);
     lp.app_id = app_id;
     (void)db.upsert_launch_profile(lp);
   }
 
   auto cur_src = db.get_update_source(app_id);
-  if (cur_src && !cur_src->has_value()) {
+  if (opts.source) {
+    auto source = *opts.source;
+    source.app_id = app_id;
+    if (auto ok = db.upsert_update_source(source); !ok) return std::unexpected(ok.error());
+  } else if (!existing && cur_src && !cur_src->has_value()) {
     if (extracted->suggested_source) {
       UpdateSource src;
       src.app_id = app_id;
@@ -470,6 +537,7 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
   auto lock = AppLock::acquire(paths, app.id);
   if (!lock) return std::unexpected(lock.error());
 
+  if (auto ok = check_app_destination(db, app); !ok) return std::unexpected(ok.error());
   if (!app.backup_path) return std::unexpected("no rollback backup available for '" + app.name + "'");
   auto backup_path = ensure_contained(*app.backup_path, paths.backups_dir());
   if (!backup_path) return std::unexpected(backup_path.error());
@@ -491,7 +559,6 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
     return std::unexpected(ok.error());
   }
 
-  fs::remove(*backup_path, ec);
   app.version = app.backup_version;
   app.sha256 = *backup_sha;
   app.size_bytes = fs::file_size(dest_path, ec);
@@ -501,6 +568,7 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
   app.backup_sha256.reset();
   app.updated_at = now_iso();
 
+  std::string desktop_error;
   if (auto extracted = extract_metadata(dest_path); extracted) {
     std::optional<fs::path> ic;
     if (extracted->icon) {
@@ -515,22 +583,20 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
     DesktopFile df = extracted->desktop;
     df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, dest_path, ic, app.name);
     if (app.hidden) df.set("NoDisplay", "true");
-    std::string rendered = df.render();
-    (void)atomic_write_bytes(
-        app.desktop_path,
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
-        0644);
-    refresh_desktop_database(paths.applications_dir);
+    if (auto ok = write_desktop(app.desktop_path, df, app.id); !ok) desktop_error = ok.error();
   }
 
   if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
-  (void)db.clear_available_update(app.id);
+  if (auto ok = db.clear_available_update(app.id); !ok) return std::unexpected(ok.error());
+  fs::remove(*backup_path, ec);
+  if (!desktop_error.empty()) return std::unexpected("rolled back, but desktop update failed: " + desktop_error);
   return app;
 }
 
 std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& paths,
                                                                const fs::path& target) {
   std::error_code ec;
+  if (fs::is_symlink(fs::symlink_status(target, ec))) return std::unexpected("refusing to trash symlink target");
   fs::path canon = fs::canonical(target, ec);
   if (ec) return std::unexpected("failed to canonicalize " + target.string());
 
@@ -561,16 +627,21 @@ std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& path
   if (auto ok = atomic_write_bytes(
           info_path,
           std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(info.data()), info.size()),
-          0600);
+          0600, false);
       !ok) {
     return std::unexpected(ok.error());
   }
 
-  if (::rename(canon.c_str(), dest_file.c_str()) != 0) {
-    if (auto ok = atomic_install_file(canon, dest_file, 0600, nullptr); !ok) {
+  if (::renameat2(AT_FDCWD, canon.c_str(), AT_FDCWD, dest_file.c_str(), RENAME_NOREPLACE) != 0) {
+    if (errno != EXDEV || !fs::is_regular_file(canon, ec)) {
+      fs::remove(info_path, ec);
+      return std::unexpected("cannot move to trash: " + canon.string());
+    }
+    if (auto ok = atomic_install_file(canon, dest_file, 0600, nullptr, false); !ok) {
+      fs::remove(info_path, ec);
       return std::unexpected(ok.error());
     }
-    fs::remove(canon, ec);
+    if (!fs::remove(canon, ec)) return std::unexpected("could not remove original: " + canon.string());
   }
   return dest_file;
 }
@@ -580,7 +651,7 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
                                                  std::string_view target,
                                                  bool delete_file,
                                                  bool trash_file,
-                                                 bool clean_data) {
+                                                 bool clean_data, const std::vector<std::string>& selected_dirs) {
   auto found = db.find_app_by_target(target);
   if (!found) return std::unexpected(found.error());
   if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
@@ -590,39 +661,26 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
   if (!lock) return std::unexpected(lock.error());
 
   fs::path file_path(app.file_path);
-  quit_app(file_path, std::chrono::seconds(5));
+  if (delete_file || trash_file) {
+    if (auto ok = check_app_destination(db, app, false); !ok) return std::unexpected(ok.error());
+  }
 
   std::error_code ec;
-  if (auto c = ensure_contained(app.desktop_path, paths.applications_dir); c) fs::remove(*c, ec);
-  if (app.icon_path) {
-    if (auto c = ensure_contained(*app.icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
-  }
-  if (app.backup_path) {
-    if (auto c = ensure_contained(*app.backup_path, paths.backups_dir()); c) fs::remove(*c, ec);
-  }
-  if (auto as_path = paths.autostart_file_for(app.id); as_path) {
-    if (auto c = ensure_contained(*as_path, paths.autostart_dir); c) fs::remove(*c, ec);
-  }
-  if (app.symlink_path) {
-    fs::path sp(*app.symlink_path);
-    if (sp.parent_path() == paths.bin_dir && fs::is_symlink(fs::symlink_status(sp, ec))) {
-      if (fs::read_symlink(sp, ec) == file_path) fs::remove(sp, ec);
+  std::vector<AppDataDir> dirs;
+  if (clean_data || !selected_dirs.empty()) {
+    dirs = discover_app_data_dirs(paths, app);
+    for (const auto& selected : selected_dirs) {
+      if (std::none_of(dirs.begin(), dirs.end(), [&](const auto& d) { return d.path == selected; }))
+        return std::unexpected("data directory changed, review selection: " + selected);
     }
   }
-
-  if (clean_data) {
-    for (const auto& d : discover_app_data_dirs(paths, app)) {
-      fs::path dp(d.path);
-      if (d.kind == "sandbox") {
-        if (auto c = ensure_contained(dp, paths.state_dir / "sandboxes"); c) {
-          fs::remove_all(*c, ec);
-        }
-      } else {
-        (void)move_to_freedesktop_trash(paths, dp);
-      }
-    }
+  if (delete_file || trash_file || clean_data || !selected_dirs.empty())
+    quit_app(file_path, std::chrono::seconds(5));
+  for (const auto& d : dirs) {
+    if (!clean_data && std::find(selected_dirs.begin(), selected_dirs.end(), d.path) == selected_dirs.end()) continue;
+    if (auto moved = move_to_freedesktop_trash(paths, d.path); !moved)
+      return std::unexpected("cleanup incomplete for " + d.path + ": " + moved.error());
   }
-
   if (fs::is_regular_file(file_path, ec)) {
     if (delete_file) {
       fs::remove(file_path, ec);
@@ -632,14 +690,33 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
     }
   }
 
-  (void)db.delete_app(app.id);
+  if (fs::path(app.desktop_path).parent_path() == paths.applications_dir && owned_desktop(app.desktop_path, app.id))
+    fs::remove(app.desktop_path, ec);
+  if (app.icon_path) {
+    if (auto c = ensure_contained(*app.icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
+  }
+  if (app.backup_path) {
+    if (auto c = ensure_contained(*app.backup_path, paths.backups_dir()); c) fs::remove(*c, ec);
+  }
+  if (auto as_path = paths.autostart_file_for(app.id); as_path && owned_desktop(*as_path, app.id, true))
+    fs::remove(*as_path, ec);
+  if (app.symlink_path) {
+    fs::path sp(*app.symlink_path);
+    if (sp.parent_path() == paths.bin_dir && fs::is_symlink(fs::symlink_status(sp, ec))) {
+      if (fs::read_symlink(sp, ec) == file_path) fs::remove(sp, ec);
+    }
+  }
+
+  if (auto ok = db.delete_app(app.id); !ok) return std::unexpected(ok.error());
   refresh_desktop_database(paths.applications_dir);
   return app;
 }
 
 std::expected<SyncReport, std::string> sync_library(const Paths& paths,
                                                     Database& db,
-                                                    bool import_legacy) {
+                                                    bool import_legacy,
+                                                    bool include_launch,
+                                                    bool allow_unverified) {
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
   auto settings_res = db.get_settings(paths);
   if (!settings_res) return std::unexpected(settings_res.error());
@@ -665,28 +742,13 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
       continue;
     }
 
-    // File was replaced on disk (size or mtime changed) -> refresh metadata, icon, version, and SHA-256
-    auto prof = db.get_launch_profile(app.id).value_or(LaunchProfile{.app_id = app.id});
-    if (trim_ascii(prof.custom_wrapper).empty()) {
-      IntegrateOptions iopts;
-      iopts.id_override = app.id;
-      iopts.in_place = true;
-      if (auto rec = integrate_appimage(paths, db, p, iopts); rec) {
-        report.updated.push_back(app.id);
-        continue;
-      }
-    }
-    if (auto sha = sha256_file(p); sha) {
-      app.sha256 = *sha;
-      app.size_bytes = sz;
-      app.file_mtime = mtime;
-      if (auto extracted = extract_metadata(p); extracted) {
-        auto pv = extracted->to_preview(p);
-        if (pv.version) app.version = pv.version;
-      }
-      app.updated_at = now_iso();
-      (void)db.upsert_app(app);
+    IntegrateOptions iopts;
+    iopts.id_override = app.id;
+    iopts.in_place = true;
+    if (auto rec = integrate_appimage(paths, db, p, iopts); rec) {
       report.updated.push_back(app.id);
+    } else {
+      report.errors.push_back("failed to refresh " + app.id + ": " + rec.error());
     }
   }
 
@@ -706,7 +768,10 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
       if (found && found->has_value()) continue;
 
       auto insp = inspect_appimage(canon);
-      if (!insp || !format_is_valid(insp->format)) continue;
+      if (!insp || !format_is_valid(insp->format)) {
+        report.errors.push_back("invalid or incomplete AppImage: " + canon.string());
+        continue;
+      }
 
       IntegrateOptions opts;
       opts.in_place = true;
@@ -743,6 +808,17 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
           }
         }
         if (!matched) continue;
+        auto lock = AppLock::acquire(paths, matched->id);
+        if (!lock) {
+          report.errors.push_back(lock.error());
+          continue;
+        }
+        auto latest = db.get_app(matched->id);
+        if (!latest || !*latest) {
+          report.errors.push_back("cannot refresh " + matched->id + " for legacy import");
+          continue;
+        }
+        *matched = **latest;
 
         // Preserve version from legacy desktop entry if AppImage did not embed one
         if (!matched->version && leg.desktop_file_path && fs::is_regular_file(*leg.desktop_file_path, ec)) {
@@ -768,17 +844,18 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
             src.url = leg.url;
             src.filename_glob = leg.glob;
             src.allow_prereleases = leg.allow_prereleases;
-            src.allow_unverified = leg.allow_unverified;
-            if (db.upsert_update_source(src)) ++report.imported_legacy_sources;
+            src.allow_unverified = allow_unverified && leg.allow_unverified;
+            if (auto saved = db.upsert_update_source(src); saved) ++report.imported_legacy_sources;
+            else report.errors.push_back(matched->id + ": " + saved.error());
           }
         }
 
-        if (leg.args || !leg.env.empty() || leg.hidpi) {
+        if (include_launch && (leg.args || !leg.env.empty() || leg.hidpi)) {
           if (auto prof = db.get_launch_profile(matched->id); prof) {
             if (leg.args && prof->args.empty()) prof->args = *leg.args;
             for (const auto& [k, v] : leg.env) prof->env.try_emplace(k, v);
             if (leg.hidpi) prof->hidpi_scale = *leg.hidpi;
-            (void)db.upsert_launch_profile(*prof);
+            if (auto ok = db.upsert_launch_profile(*prof); !ok) report.errors.push_back(matched->id + ": " + ok.error());
           }
         }
       }
@@ -801,12 +878,13 @@ std::expected<void, std::string> set_app_autostart(const Paths& paths,
   auto as_path = paths.autostart_file_for(app.id);
   if (!as_path) return std::unexpected(as_path.error());
   std::error_code ec;
+  bool owned = owned_desktop(*as_path, app.id, true);
   if (!enabled) {
-    if (fs::exists(*as_path, ec)) {
-      if (auto c = ensure_contained(*as_path, paths.autostart_dir); c) fs::remove(*c, ec);
-    }
+    if (owned && !fs::remove(*as_path, ec) && ec) return std::unexpected(ec.message());
     return {};
   }
+  if (!owned && fs::exists(fs::symlink_status(*as_path, ec)))
+    return std::unexpected("autostart entry already exists: " + as_path->string());
 
   fs::create_directories(paths.autostart_dir, ec);
   fs::path bin = resolve_capsule_bin(paths);
@@ -825,7 +903,7 @@ std::expected<void, std::string> set_app_autostart(const Paths& paths,
   return atomic_write_bytes(
       *as_path,
       std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()), content.size()),
-      0644);
+      0644, owned);
 }
 
 std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
@@ -879,12 +957,8 @@ std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
       std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
       if (auto df = DesktopFile::parse(txt); df) {
         df->set("Icon", new_icon.string());
-        std::string rendered = df->render();
-        (void)atomic_write_bytes(
-            app.desktop_path,
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
-            0644);
-        refresh_desktop_database(paths.applications_dir);
+        if (auto ok = write_desktop(app.desktop_path, *df, app.id); !ok)
+          return std::unexpected(ok.error());
       }
     }
   }
@@ -929,12 +1003,8 @@ std::expected<AppRecord, std::string> reset_app_icon(const Paths& paths,
       std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
       if (auto df = DesktopFile::parse(txt); df) {
         df->set("Icon", new_icon.string());
-        std::string rendered = df->render();
-        (void)atomic_write_bytes(
-            app.desktop_path,
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
-            0644);
-        refresh_desktop_database(paths.applications_dir);
+        if (auto ok = write_desktop(app.desktop_path, *df, app.id); !ok)
+          return std::unexpected(ok.error());
       }
     }
   }
@@ -975,12 +1045,8 @@ std::expected<AppRecord, std::string> rename_app(const Paths& paths,
       std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
       if (auto df = DesktopFile::parse(txt); df) {
         df->set("Name", app.name);
-        std::string rendered = df->render();
-        (void)atomic_write_bytes(
-            app.desktop_path,
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
-            0644);
-        refresh_desktop_database(paths.applications_dir);
+        if (auto ok = write_desktop(app.desktop_path, *df, app.id); !ok)
+          return std::unexpected(ok.error());
       }
     }
   }
@@ -1014,12 +1080,8 @@ std::expected<AppRecord, std::string> set_app_hidden(const Paths& paths,
       if (auto df = DesktopFile::parse(txt); df) {
         if (hidden) df->set("NoDisplay", "true");
         else df->remove_key("NoDisplay");
-        std::string rendered = df->render();
-        (void)atomic_write_bytes(
-            app.desktop_path,
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
-            0644);
-        refresh_desktop_database(paths.applications_dir);
+        if (auto ok = write_desktop(app.desktop_path, *df, app.id); !ok)
+          return std::unexpected(ok.error());
       }
     }
   }
@@ -1027,24 +1089,28 @@ std::expected<AppRecord, std::string> set_app_hidden(const Paths& paths,
 }
 
 std::expected<BackupCleanupReport, std::string> cleanup_backups(const Paths& paths, Database& db) {
+  auto lock = AppLock::acquire(paths, {});
+  if (!lock) return std::unexpected(lock.error());
   BackupCleanupReport rep;
   std::error_code ec;
 
   if (fs::is_directory(paths.backups_dir(), ec)) {
     for (const auto& entry : fs::directory_iterator(paths.backups_dir(), ec)) {
+      if (!fs::is_regular_file(entry.symlink_status(ec))) continue;
       auto contained = ensure_contained(entry.path(), paths.backups_dir());
       if (!contained || !fs::is_regular_file(*contained, ec)) continue;
       uint64_t sz = fs::file_size(*contained, ec);
-      if (fs::remove(*contained, ec)) {
-        ++rep.removed_count;
-        rep.freed_bytes += ec ? 0 : sz;
-      }
+      if (ec || !fs::remove(*contained, ec)) return std::unexpected("cannot clear backup: " + contained->string());
+      ++rep.removed_count;
+      rep.freed_bytes += sz;
     }
   }
 
-  if (auto apps = db.list_apps(true); apps) {
-    for (const auto& a : *apps) {
-      if (a.backup_path) (void)db.clear_backup_metadata(a.id);
+  auto apps = db.list_apps(true);
+  if (!apps) return std::unexpected(apps.error());
+  for (const auto& a : *apps) {
+    if (a.backup_path && !fs::exists(*a.backup_path, ec) && !ec) {
+      if (auto ok = db.clear_backup_metadata(a.id); !ok) return std::unexpected(ok.error());
     }
   }
   return rep;
@@ -1134,7 +1200,7 @@ std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppReco
 
   // 1. Bubblewrap sandbox dir managed directly by Capsule
   fs::path sandbox_dir = paths.state_dir / "sandboxes" / app.id;
-  if (fs::is_directory(sandbox_dir, ec)) {
+  if (fs::is_directory(fs::symlink_status(sandbox_dir, ec)) && ensure_contained(sandbox_dir, paths.state_dir / "sandboxes")) {
     out.push_back(AppDataDir{
         .path = sandbox_dir.string(),
         .kind = "sandbox",
@@ -1161,7 +1227,7 @@ std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppReco
       if (is_protected_dir_name(low)) continue;
       for (const auto& cand_name : {n, low}) {
         fs::path cand = root / cand_name;
-        if (!fs::is_directory(cand, ec)) continue;
+        if (!fs::is_directory(fs::symlink_status(cand, ec))) continue;
         auto contained = ensure_contained(cand, root);
         if (!contained) continue;
         if (std::find(seen.begin(), seen.end(), *contained) != seen.end()) continue;
@@ -1189,6 +1255,8 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
   if (!settings_res) return std::unexpected(settings_res.error());
   const Settings& settings = *settings_res;
 
+  auto gate = AppLock::acquire(paths, {});
+  if (!gate) return std::unexpected(gate.error());
   auto apps_res = db.list_apps(true);
   if (!apps_res) return std::unexpected(apps_res.error());
 
@@ -1196,8 +1264,17 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
   std::error_code ec;
   std::vector<fs::path> referenced_icons;
   std::vector<fs::path> referenced_backups;
-  bool touched_desktop = false;
 
+  std::map<fs::path, std::string> owners;
+  for (const auto& app : *apps_res) {
+    if (app.icon_path) referenced_icons.push_back(fs::weakly_canonical(*app.icon_path, ec));
+    if (app.backup_path) referenced_backups.push_back(fs::weakly_canonical(*app.backup_path, ec));
+    auto canonical = fs::weakly_canonical(app.file_path, ec);
+    if (!ec && !owners.emplace(canonical, app.id).second) {
+      rep.issues.push_back({app.id, "duplicate_path", "AppImage also registered as " + owners[canonical], false});
+      ++rep.unfixable_count;
+    }
+  }
   for (auto& app : *apps_res) {
     fs::path file_path(app.file_path);
     if (!fs::is_regular_file(file_path, ec)) {
@@ -1248,12 +1325,8 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
                   std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
                   if (auto df = DesktopFile::parse(dtxt); df && df->get("Icon").value_or("") != *app.icon_path) {
                     df->set("Icon", *app.icon_path);
-                    std::string rendered = df->render();
-                    (void)atomic_write_bytes(
-                        app.desktop_path,
-                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
-                        0644);
-                    touched_desktop = true;
+                    if (auto ok = write_desktop(app.desktop_path, *df, app.id); !ok)
+                      return std::unexpected(ok.error());
                   }
                 }
               }
@@ -1278,12 +1351,11 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
     if (app.icon_path && fs::is_regular_file(*app.icon_path, ec)) {
       if (auto c = fs::canonical(*app.icon_path, ec); !ec) referenced_icons.push_back(c);
     }
-    if (app.backup_path && fs::is_regular_file(*app.backup_path, ec)) {
-      if (auto c = fs::canonical(*app.backup_path, ec); !ec) referenced_backups.push_back(c);
-    }
-
     // Check .desktop file integrity (skip Exec= hijacked check if app uses a custom wrapper)
-    bool desktop_bad = !fs::is_regular_file(app.desktop_path, ec);
+    auto desired = paths.desktop_file_for(app.id);
+    if (!desired) return std::unexpected(desired.error());
+    bool legacy = *desired != app.desktop_path;
+    bool desktop_bad = legacy || !owned_desktop(app.desktop_path, app.id);
     if (!desktop_bad && trim_ascii(prof.custom_wrapper).empty()) {
       std::ifstream din(app.desktop_path);
       std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
@@ -1304,13 +1376,14 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
           std::optional<fs::path> ic = app.icon_path ? std::optional<fs::path>(*app.icon_path) : std::nullopt;
           df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, file_path, ic, app.name);
           if (app.hidden) df.set("NoDisplay", "true");
-          std::string rendered = df.render();
-          if (atomic_write_bytes(
-                  app.desktop_path,
-                  std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(rendered.data()), rendered.size()),
-                  0644)) {
+          if (write_desktop(*desired, df, app.id, !legacy)) {
+            if (legacy) {
+              auto previous = app.desktop_path;
+              app.desktop_path = desired->string();
+              if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+              if (owned_desktop(previous, app.id)) fs::remove(previous, ec);
+            }
             fixed_desk = true;
-            touched_desktop = true;
           }
         }
       }
@@ -1333,6 +1406,7 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
         if (broken_sym) {
           bool fixed_sym = false;
           if (fix) {
+            if (app.symlink_path == lp->string() && fs::is_symlink(st) && !fs::exists(*lp, ec)) fs::remove(*lp, ec);
             if (auto sym = ensure_cli_symlink(paths, app.id, file_path); sym && sym->has_value()) {
               app.symlink_path = **sym;
               (void)db.upsert_app(app);
@@ -1360,6 +1434,7 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
   auto check_orphans = [&](const fs::path& dir, const std::vector<fs::path>& refs, std::string_view kind) {
     if (!fs::is_directory(dir, ec)) return;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
+      if (!fs::is_regular_file(entry.symlink_status(ec))) continue;
       auto c = ensure_contained(entry.path(), dir);
       if (!c || !fs::is_regular_file(*c, ec)) continue;
       if (std::find(refs.begin(), refs.end(), *c) == refs.end()) {
@@ -1374,7 +1449,7 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
   check_orphans(paths.icons_dir(), referenced_icons, "orphan_icon");
   check_orphans(paths.backups_dir(), referenced_backups, "orphan_backup");
 
-  if (touched_desktop) refresh_desktop_database(paths.applications_dir);
+  rep.unfixable_count = rep.issues.size() - rep.fixed_count;
   return rep;
 }
 
@@ -1555,6 +1630,17 @@ std::expected<fs::path, std::string> register_mime_handler(const Paths& paths) {
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
   fs::path bin = resolve_capsule_bin(paths);
   fs::path desktop_path = paths.applications_dir / "capsule-handler.desktop";
+  std::error_code ec;
+  bool replace = false;
+  if (fs::exists(fs::symlink_status(desktop_path, ec))) {
+    if (!fs::is_regular_file(fs::symlink_status(desktop_path, ec)) || fs::file_size(desktop_path, ec) > 512 * 1024)
+      return std::unexpected("MIME handler path already in use");
+    std::ifstream in(desktop_path);
+    auto df = DesktopFile::parse(std::string(std::istreambuf_iterator<char>(in), {}));
+    replace = df && df->get("Name") == "Capsule AppImage Manager" &&
+              df->get("Exec") == quote_exec_arg(bin.string()) + " integrate %f";
+    if (!replace) return std::unexpected("MIME handler path belongs to another application");
+  }
   std::string content =
       "[Desktop Entry]\n"
       "Type=Application\n"
@@ -1568,7 +1654,7 @@ std::expected<fs::path, std::string> register_mime_handler(const Paths& paths) {
   if (auto ok = atomic_write_bytes(
           desktop_path,
           std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()), content.size()),
-          0644);
+          0644, replace);
       !ok) {
     return std::unexpected(ok.error());
   }

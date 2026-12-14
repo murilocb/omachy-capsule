@@ -26,6 +26,7 @@ struct CheckItemResult {
   std::optional<uint64_t> available_size;
   std::optional<std::string> verification;
   bool cached_304 = false;
+  bool version_differs = false;
   std::optional<std::string> error;
 
   Json to_json() const;

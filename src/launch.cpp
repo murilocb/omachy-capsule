@@ -138,6 +138,8 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
     if (auto mh = which_in_path("mangohud")) argv.push_back(mh->string());
   }
 
+  if (prof.sandbox && !trim_ascii(prof.custom_wrapper).empty())
+    return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
   if (!trim_ascii(prof.custom_wrapper).empty()) {
     fs::path wrapper = expand_tilde(trim_ascii(prof.custom_wrapper), paths.home_dir);
     if (!fs::is_regular_file(wrapper, ec)) {

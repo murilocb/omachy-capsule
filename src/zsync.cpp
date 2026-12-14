@@ -5,7 +5,6 @@
 #include <bit>
 #include <cstring>
 #include <fstream>
-#include <map>
 #include <openssl/evp.h>
 #include <unordered_map>
 
@@ -79,38 +78,8 @@ std::optional<ZsyncDownloadReport> try_delta_download(
 
   if (matched_count * 10 < num_blocks) return std::nullopt;
 
-  std::vector<std::pair<size_t, size_t>> missing_ranges;
-  size_t i = 0;
-  while (i < num_blocks) {
-    if (matched_seed_off[i]) {
-      ++i;
-      continue;
-    }
-    size_t start = i;
-    while (i < num_blocks && !matched_seed_off[i] &&
-           static_cast<uint64_t>(i - start + 1) * bs <= kMaxRangeBatch) {
-      ++i;
-    }
-    missing_ranges.emplace_back(start, i);
-  }
-
-  std::map<size_t, std::vector<uint8_t>> fetched;
   uint64_t downloaded_bytes = 0;
   uint64_t reused_bytes = 0;
-  uint64_t progress_bytes = 0;
-
-  for (auto [start_blk, end_blk] : missing_ranges) {
-    uint64_t bstart = static_cast<uint64_t>(start_blk) * bs;
-    uint64_t bend = std::min(static_cast<uint64_t>(end_blk) * bs, control.length) - 1;
-    auto range_res = client.get_range(control.target_url, bstart, bend);
-    if (!range_res || !range_res->has_value()) return std::nullopt;
-    auto& chunk = **range_res;
-    downloaded_bytes += chunk.size();
-    progress_bytes += chunk.size();
-    if (on_progress) on_progress(std::min(progress_bytes, control.length), control.length);
-    fetched[start_blk] = std::move(chunk);
-  }
-
   std::ofstream dest(dest_path, std::ios::binary | std::ios::trunc);
   if (!dest) return std::nullopt;
 
@@ -125,15 +94,21 @@ std::optional<ZsyncDownloadReport> try_delta_download(
   bool ok = true;
 
   while (blk < num_blocks) {
-    if (auto it = fetched.find(blk); it != fetched.end()) {
-      const auto& chunk = it->second;
+    if (!matched_seed_off[blk]) {
+      // Consume one bounded range at a time, in file order, so the digest is incremental.
+      size_t end = blk + 1;
+      while (end < num_blocks && !matched_seed_off[end] && (end - blk + 1) * bs <= kMaxRangeBatch) ++end;
+      uint64_t last = std::min<uint64_t>(end * bs, control.length) - 1;
+      auto range = client.get_range(control.target_url, written, last);
+      if (!range || !*range) { ok = false; break; }
+      const auto& chunk = **range;
       dest.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
       EVP_DigestUpdate(sha1_ctx, chunk.data(), chunk.size());
       EVP_DigestUpdate(sha256_ctx, chunk.data(), chunk.size());
+      downloaded_bytes += chunk.size();
       written += chunk.size();
-      blk += (chunk.size() + bs - 1) / bs;
-      fetched.erase(it);
-    } else if (matched_seed_off[blk]) {
+      blk = end;
+    } else {
       size_t blk_len = static_cast<size_t>(std::min<uint64_t>(bs, control.length - written));
       std::vector<uint8_t> bbuf(blk_len);
       seed.seekg(static_cast<std::streamoff>(*matched_seed_off[blk]));
@@ -146,13 +121,10 @@ std::optional<ZsyncDownloadReport> try_delta_download(
       EVP_DigestUpdate(sha256_ctx, bbuf.data(), blk_len);
       written += blk_len;
       reused_bytes += blk_len;
-      progress_bytes += blk_len;
-      if (on_progress) on_progress(std::min(progress_bytes, control.length), control.length);
       ++blk;
-    } else {
-      ok = false;
-      break;
     }
+    if (!dest) { ok = false; break; }
+    if (on_progress) on_progress(written, control.length);
   }
   dest.flush();
   dest.close();
@@ -190,13 +162,13 @@ uint32_t zsync_rsum(std::span<const uint8_t> block, size_t rsum_len) {
   uint16_t b = 0;
   size_t len = block.size();
   for (size_t i = 0; i < len; ++i) {
-    uint16_t val = static_cast<uint16_t>(static_cast<int32_t>(static_cast<int8_t>(block[i])));
+    uint32_t val = block[i];
     a = static_cast<uint16_t>(a + val);
     b = static_cast<uint16_t>(b + static_cast<uint16_t>(len - i) * val);
   }
   uint32_t full = (static_cast<uint32_t>(a) << 16) | b;
   size_t shift = (4 - std::min<size_t>(rsum_len, 4)) * 8;
-  return full >> shift;
+  return shift == 32 ? 0 : full & (UINT32_MAX >> shift);
 }
 
 std::array<uint8_t, 16> md4(std::span<const uint8_t> input) {

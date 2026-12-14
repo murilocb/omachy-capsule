@@ -86,7 +86,7 @@ build_from_source() {
   require_cmd ninja
 
   echo "[1/2] Configuring & building capsule (C++23 Release) from local checkout..."
-  cmake -S "${REPO_DIR}" -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake -S "${REPO_DIR}" -B "${BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCAPSULE_BUILD_TESTS=OFF
   cmake --build "${BUILD_DIR}" --target capsule
 
   echo "[2/2] Installing binary atomically to ${BIN_DIR}/capsule..."

@@ -30,6 +30,7 @@ public:
 
 private:
   int fd_ = -1;
+  int gate_ = -1;
 };
 
 struct IntegrateOptions {
@@ -39,6 +40,8 @@ struct IntegrateOptions {
   bool copy_instead_of_move = false;
   std::optional<std::string> version_override;
   std::optional<bool> create_symlink;
+  std::optional<std::string> download_name;
+  std::optional<UpdateSource> source;
 };
 
 struct SyncReport {
@@ -53,12 +56,19 @@ struct SyncReport {
 
 std::expected<void, std::string> atomic_write_bytes(const fs::path& dest,
                                                     std::span<const uint8_t> data,
-                                                    uint32_t mode);
+                                                    uint32_t mode, bool replace = true);
 std::expected<void, std::string> atomic_install_file(
     const fs::path& src,
     const fs::path& dest,
     uint32_t mode,
-    const std::function<std::expected<void, std::string>()>& before_replace);
+    const std::function<std::expected<void, std::string>()>& before_replace,
+    bool replace = true);
+
+std::expected<void, std::string> check_app_destination(Database& db, const AppRecord& app,
+                                                       bool check_desktop = true);
+std::expected<void, std::string> write_desktop(const fs::path& path, const DesktopFile& desktop,
+                                               std::string_view app_id, bool repair = false);
+std::expected<void, std::string> set_cli_symlink(const Paths& paths, AppRecord& app, bool enabled);
 
 fs::path resolve_capsule_bin(const Paths& paths);
 bool is_appimage_filename(const fs::path& path);
@@ -80,12 +90,15 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
                                                  std::string_view target,
                                                  bool delete_file,
                                                  bool trash_file,
-                                                 bool clean_data = false);
+                                                 bool clean_data = false,
+                                                 const std::vector<std::string>& selected_dirs = {});
 std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& paths,
                                                                const fs::path& target);
 std::expected<SyncReport, std::string> sync_library(const Paths& paths,
                                                     Database& db,
-                                                    bool import_legacy);
+                                                    bool import_legacy,
+                                                    bool include_launch = false,
+                                                    bool allow_unverified = false);
 struct BackupCleanupReport {
   size_t removed_count = 0;
   uint64_t freed_bytes = 0;

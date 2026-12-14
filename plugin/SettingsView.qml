@@ -1,0 +1,329 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "lib/Store.js" as Store
+
+ColumnLayout {
+  required property var host
+  required property var catalog
+  id: settingsPage
+  property bool omitEnv: true
+  Layout.fillWidth: true
+  Layout.fillHeight: true
+  visible: !host.cliMissing && host.activeView === "settings"
+  spacing: Style.space(10)
+
+  Item {
+    id: settingsScrollWrap
+    Layout.fillWidth: true
+    Layout.fillHeight: true
+
+    readonly property bool hasOverflow: settingsFlick.contentHeight > settingsFlick.height + 2
+
+    Flickable {
+      id: settingsFlick
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: settingsPageCol.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+
+      ColumnLayout {
+        id: settingsPageCol
+        width: settingsFlick.width - (settingsScrollWrap.hasOverflow ? Style.space(8) : 0)
+        spacing: Style.space(10)
+
+        PanelSectionHeader {
+          text: catalog.t("settings.generalSection")
+          foreground: host.fg
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(8)
+          TextField {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            placeholderText: catalog.t("settings.dir")
+            text: host.setDir
+            foreground: host.fg
+            accent: host.accentCol
+            onTextChanged: host.setDir = text
+          }
+          TextField {
+            Layout.preferredWidth: Style.space(120)
+            Layout.minimumWidth: Style.space(90)
+            placeholderText: catalog.t("settings.interval")
+            text: host.setInterval
+            foreground: host.fg
+            accent: host.accentCol
+            onTextChanged: host.setInterval = text
+          }
+        }
+
+        GridLayout {
+          Layout.fillWidth: true
+          columns: 2
+          columnSpacing: Style.space(14)
+          rowSpacing: Style.space(6)
+
+          RowLayout {
+            Layout.fillWidth: true
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              elide: Text.ElideRight
+              text: catalog.t("settings.autoCheck")
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.bodySmall
+              color: host.fg
+            }
+            ToggleSwitch {
+              checked: host.setAutoCheck
+              onToggled: host.setAutoCheck = !host.setAutoCheck
+            }
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              elide: Text.ElideRight
+              text: catalog.t("settings.notify")
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.bodySmall
+              color: host.fg
+            }
+            ToggleSwitch {
+              checked: host.setNotify
+              onToggled: host.setNotify = !host.setNotify
+            }
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              elide: Text.ElideRight
+              text: catalog.t("settings.keepBackup")
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.bodySmall
+              color: host.fg
+            }
+            ToggleSwitch {
+              checked: host.setKeepBackup
+              onToggled: host.setKeepBackup = !host.setKeepBackup
+            }
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              elide: Text.ElideRight
+              text: catalog.t("settings.symlinks")
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.bodySmall
+              color: host.fg
+            }
+            ToggleSwitch {
+              checked: host.setSymlinks
+              onToggled: host.setSymlinks = !host.setSymlinks
+            }
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              elide: Text.ElideRight
+              text: catalog.t("settings.watchFolder")
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.bodySmall
+              color: host.fg
+            }
+            ToggleSwitch {
+              checked: host.setWatchFolder
+              onToggled: host.setWatchFolder = !host.setWatchFolder
+            }
+          }
+        }
+
+        PanelSeparator { Layout.fillWidth: true }
+
+        PanelSectionHeader {
+          text: catalog.t("settings.maintenanceSection")
+          foreground: host.fg
+        }
+
+        Rectangle {
+          Layout.fillWidth: true
+          implicitHeight: maintRow.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius
+          color: host.subtleFill
+          border.width: 1
+          border.color: host.borderHairline
+
+          RowLayout {
+            id: maintRow
+            anchors.fill: parent
+            anchors.margins: Style.space(8)
+            spacing: Style.space(8)
+
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              elide: Text.ElideRight
+              text: catalog.t("settings.storage")
+                .arg(Store.formatBytes(host.appsTotalBytes))
+                .arg(String(host.backupsCount))
+                .arg(Store.formatBytes(host.backupsTotalBytes))
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.bodySmall
+              color: host.fgDim
+            }
+
+            Button {
+              iconText: "󰁨"
+              iconSize: Style.font.bodySmall
+              text: catalog.t("settings.doctor")
+              fontSize: Style.font.bodySmall
+              bordered: true
+              accent: host.accentCol
+              onClicked: {
+                var svc = Store.service()
+                if (svc) svc.runDoctor(true, true)
+              }
+            }
+
+            Button {
+              visible: host.backupsCount > 0
+              iconText: "󰆴"
+              iconSize: Style.font.bodySmall
+              text: catalog.t("settings.clearBackups")
+              fontSize: Style.font.bodySmall
+              foreground: host.urgentCol
+              bordered: true
+              onClicked: {
+                var svc = Store.service()
+                if (svc) svc.cleanupBackups()
+              }
+            }
+          }
+        }
+
+        PanelSectionHeader {
+          text: catalog.t("settings.backupSection")
+          foreground: host.fg
+        }
+
+
+        Toggle {
+          Layout.fillWidth: true
+          label: catalog.t("settings.omitEnv")
+          checked: settingsPage.omitEnv
+          foreground: host.fg
+          accent: host.accentCol
+          titleSize: Style.font.body
+          onClicked: settingsPage.omitEnv = !settingsPage.omitEnv
+        }
+        Flow {
+          Layout.fillWidth: true
+          spacing: Style.space(8)
+
+          Button {
+            iconText: "󰈇"
+            iconSize: Style.font.bodySmall
+            text: catalog.t("settings.exportLib")
+            fontSize: Style.font.bodySmall
+            bordered: true
+            onClicked: {
+              var svc = Store.service()
+              if (svc) svc.exportLibrary("", settingsPage.omitEnv)
+            }
+          }
+
+          Button {
+            iconText: "󰈆"
+            iconSize: Style.font.bodySmall
+            text: catalog.t("settings.importLib")
+            fontSize: Style.font.bodySmall
+            bordered: true
+            onClicked: host.startFilePick("import", "", "")
+          }
+
+          Button {
+            iconText: "󰋺"
+            iconSize: Style.font.bodySmall
+            text: catalog.t("settings.importLegacy")
+            fontSize: Style.font.bodySmall
+            bordered: true
+            onClicked: {
+              var svc = Store.service()
+              if (svc) svc.syncFolder(true)
+            }
+          }
+        }
+      }
+    }
+
+    EdgeMist {
+      anchors.bottom: parent.bottom
+      anchors.left: parent.left
+      anchors.right: parent.right
+      height: Style.space(18)
+      edge: "bottom"
+      tint: Commons.Color.popups.background
+      visible: settingsScrollWrap.hasOverflow && (settingsFlick.contentY + settingsFlick.height) < (settingsFlick.contentHeight - 2)
+    }
+  }
+
+  RowLayout {
+    Layout.fillWidth: true
+    spacing: Style.space(8)
+    Item { Layout.fillWidth: true }
+    Button {
+      text: catalog.t("editor.cancel")
+      bordered: true
+      onClicked: host.openView("library")
+    }
+    Button {
+      iconText: "󰄬"
+      text: catalog.t("settings.save")
+      bordered: true
+      selected: true
+      accent: host.accentCol
+      foreground: host.accentCol
+      onClicked: {
+        var svc = Store.service()
+        if (svc) {
+          svc.saveGlobalSettings({
+            appimages_dir: host.setDir.trim(),
+            auto_check_enabled: host.setAutoCheck,
+            check_interval_minutes: parseInt(host.setInterval, 10) || 360,
+            notify_updates: host.setNotify,
+            keep_backup: host.setKeepBackup,
+            create_symlinks: host.setSymlinks,
+            watch_folder: host.setWatchFolder
+          })
+        }
+        host.openView("library")
+      }
+    }
+  }
+}

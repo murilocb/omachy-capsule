@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <charconv>
 #include <fstream>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace capsule {
 
@@ -223,6 +226,7 @@ Json AppView::to_json() const {
   for (uint32_t pid : pids) p.push_back(static_cast<int64_t>(pid));
   j["pids"] = std::move(p);
   j["update_available"] = update_available;
+  j["version_differs"] = version_differs;
   j["can_rollback"] = can_rollback;
   j["file_exists"] = file_exists;
   Json acts = Json::array();
@@ -266,15 +270,22 @@ std::expected<Database, std::string> Database::open(const fs::path& path) {
   std::error_code ec;
   if (path.has_parent_path()) fs::create_directories(path.parent_path(), ec);
 
+  // WAL negotiation can return SQLITE_BUSY before the busy handler is installed.
+  // Serialize only initialization, never the lifetime of a CLI command or watcher.
+  struct InitLock {
+    int fd;
+    ~InitLock() { if (fd >= 0) ::close(fd); }
+  } init{::open((path.string() + ".init.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)};
+  if (init.fd < 0 || ::flock(init.fd, LOCK_EX) != 0) return std::unexpected("cannot lock database initialization");
   Database db;
   if (sqlite3_open(path.c_str(), &db.conn_) != SQLITE_OK) {
     std::string msg = db.conn_ ? sqlite3_errmsg(db.conn_) : "out of memory";
     return std::unexpected("failed to open SQLite DB: " + msg);
   }
   if (auto ok = db.exec_sql(
+          "PRAGMA busy_timeout = 5000;"
           "PRAGMA journal_mode = WAL;"
           "PRAGMA foreign_keys = ON;"
-          "PRAGMA busy_timeout = 5000;"
           "PRAGMA synchronous = NORMAL;");
       !ok) {
     return std::unexpected(ok.error());
@@ -284,6 +295,13 @@ std::expected<Database, std::string> Database::open(const fs::path& path) {
 }
 
 std::expected<void, std::string> Database::migrate() {
+  {
+    StmtGuard g;
+    if (sqlite3_prepare_v2(conn_, "PRAGMA user_version", -1, &g.stmt, nullptr) != SQLITE_OK ||
+        sqlite3_step(g.stmt) != SQLITE_ROW) return std::unexpected(sqlite3_errmsg(conn_));
+    if (sqlite3_column_int(g.stmt, 0) >= 1) return {};
+  }
+  if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
   if (auto ok = exec_sql(R"SQL(
     CREATE TABLE IF NOT EXISTS apps (
       id TEXT PRIMARY KEY,
@@ -353,19 +371,27 @@ std::expected<void, std::string> Database::migrate() {
     return ok;
   }
 
-  // Idempotent column migrations for existing v0.1 databases
-  auto add_col_if_missing = [&](const char* alter_sql) {
-    // SQLite returns an error if the column already exists; ignore duplicate-column errors.
-    char* err = nullptr;
-    int rc = sqlite3_exec(conn_, alter_sql, nullptr, nullptr, &err);
-    if (rc != SQLITE_OK && err) sqlite3_free(err);
-  };
-  add_col_if_missing("ALTER TABLE apps ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;");
-  add_col_if_missing("ALTER TABLE apps ADD COLUMN custom_name TEXT;");
-  add_col_if_missing("ALTER TABLE apps ADD COLUMN file_mtime INTEGER NOT NULL DEFAULT 0;");
-  add_col_if_missing("ALTER TABLE launch_profiles ADD COLUMN custom_wrapper TEXT NOT NULL DEFAULT '';");
-  add_col_if_missing("ALTER TABLE launch_profiles ADD COLUMN autostart INTEGER NOT NULL DEFAULT 0;");
-  return {};
+  for (auto [table, column, type] : std::initializer_list<std::tuple<const char*, const char*, const char*>>{
+           {"apps","favorite","INTEGER NOT NULL DEFAULT 0"}, {"apps","custom_name","TEXT"},
+           {"apps","file_mtime","INTEGER NOT NULL DEFAULT 0"},
+           {"launch_profiles","custom_wrapper","TEXT NOT NULL DEFAULT ''"},
+           {"launch_profiles","autostart","INTEGER NOT NULL DEFAULT 0"}}) {
+    if (sqlite3_table_column_metadata(conn_, nullptr, table, column, nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK) continue;
+    auto sql = std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " + type;
+    if (auto ok = exec_sql(sql.c_str()); !ok) return ok;
+  }
+  // Leave old conflicting records accessible for repair. Never drop a user's data.
+  StmtGuard dup;
+  if (sqlite3_prepare_v2(conn_, "SELECT 1 FROM apps GROUP BY file_path HAVING COUNT(*)>1 LIMIT 1",
+                         -1, &dup.stmt, nullptr) != SQLITE_OK) return std::unexpected(sqlite3_errmsg(conn_));
+  int rc = sqlite3_step(dup.stmt);
+  if (rc == SQLITE_DONE) {
+    if (auto ok = exec_sql("CREATE UNIQUE INDEX IF NOT EXISTS unique_app_file ON apps(file_path)"); !ok) return ok;
+  } else if (rc != SQLITE_ROW) return std::unexpected(sqlite3_errmsg(conn_));
+  // Older releases could cache an asset from a different source.
+  return exec_sql("UPDATE update_sources SET etag=NULL,available_version=NULL,available_url=NULL,"
+                  "available_size=NULL,available_digest=NULL,verification=NULL,notified_version=NULL,last_error=NULL,last_checked_at=NULL;"
+                  "PRAGMA user_version=1; COMMIT;");
 }
 
 std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
@@ -492,6 +518,27 @@ Database::find_app_by_target(std::string_view target) const {
     if (a.file_path == target) return a;
   }
   return std::nullopt;
+}
+
+// The bar does not need launch profiles, desktop files or a scan of /proc.
+std::expected<LibraryCounts, std::string> Database::library_counts() const {
+  StmtGuard g;
+  constexpr auto sql = "SELECT a.hidden,a.version,u.available_version,u.tag_prefix FROM apps a "
+                       "LEFT JOIN update_sources u ON u.app_id=a.id";
+  if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK)
+    return std::unexpected(sqlite3_errmsg(conn_));
+  LibraryCounts counts;
+  int rc;
+  while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) {
+    ++counts.total;
+    if (sqlite3_column_int(g.stmt, 0)) { ++counts.hidden; continue; }
+    if (auto available = col_opt_text(g.stmt, 2)) {
+      auto change = compare_versions(col_text(g.stmt, 1), *available, col_opt_text(g.stmt, 3));
+      if (change == VersionChange::Newer || change == VersionChange::Different) ++counts.updates;
+    }
+  }
+  if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  return counts;
 }
 
 std::expected<std::vector<AppRecord>, std::string> Database::list_apps(bool include_hidden) const {
@@ -677,7 +724,7 @@ std::expected<void, std::string> Database::clear_available_update(std::string_vi
   StmtGuard g;
   static constexpr const char* kSql =
       "UPDATE update_sources SET available_version = NULL, available_url = NULL,"
-      " available_size = NULL, available_digest = NULL, verification = NULL, last_error = NULL"
+      " available_size = NULL, available_digest = NULL, verification = NULL, last_error = NULL, etag = NULL, notified_version = NULL"
       " WHERE app_id = ?1";
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return std::unexpected(sqlite3_errmsg(conn_));
@@ -688,6 +735,8 @@ std::expected<void, std::string> Database::clear_available_update(std::string_vi
 }
 
 std::expected<void, std::string> Database::upsert_launch_profile(const LaunchProfile& p) {
+  if (p.sandbox && !trim_ascii(p.custom_wrapper).empty())
+    return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
   Json env_obj = Json::object();
   for (const auto& [k, v] : p.env) env_obj[k] = v;
   std::string env_json = env_obj.dump();
@@ -778,7 +827,8 @@ std::expected<Settings, std::string> Database::get_settings(const Paths& paths) 
   if (sqlite3_prepare_v2(conn_, "SELECT key, value FROM settings", -1, &g.stmt, nullptr) != SQLITE_OK) {
     return std::unexpected(sqlite3_errmsg(conn_));
   }
-  while (sqlite3_step(g.stmt) == SQLITE_ROW) {
+  int rc;
+  while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) {
     std::string k = col_text(g.stmt, 0);
     std::string v = col_text(g.stmt, 1);
     if (k == "appimages_dir" && !v.empty()) s.appimages_dir = v;
@@ -793,6 +843,7 @@ std::expected<Settings, std::string> Database::get_settings(const Paths& paths) 
     else if (k == "watch_folder") s.watch_folder = parse_bool_str(v, s.watch_folder);
     else if (k == "notify_updates") s.notify_updates = parse_bool_str(v, s.notify_updates);
   }
+  if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return s;
 }
 
@@ -840,10 +891,11 @@ std::expected<AppView, std::string> Database::build_app_view(AppRecord app,
       (src->has_value() && (*src)->tag_prefix)
           ? std::optional<std::string_view>(*(*src)->tag_prefix)
           : std::nullopt;
-  v.update_available =
-      src->has_value() && (*src)->available_version.has_value() &&
-      (!app.version.has_value() ||
-       normalize_version(*app.version, tp) != normalize_version(*(*src)->available_version, tp));
+  if (*src && (*src)->available_version) {
+    auto change = compare_versions(app.version.value_or(""), *(*src)->available_version, tp);
+    v.update_available = change == VersionChange::Newer || change == VersionChange::Different;
+    v.version_differs = change == VersionChange::Different;
+  }
 
   std::error_code ec;
   v.can_rollback = app.backup_path.has_value() && fs::is_regular_file(*app.backup_path, ec);

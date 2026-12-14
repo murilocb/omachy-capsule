@@ -75,7 +75,7 @@ std::expected<void, std::string> Paths::ensure_dirs() const {
 
 std::expected<fs::path, std::string> Paths::desktop_file_for(std::string_view app_id) const {
   if (auto ok = validate_flat_id(app_id); !ok) return std::unexpected(ok.error());
-  return applications_dir / (std::string(app_id) + ".desktop");
+  return applications_dir / ("capsule-" + std::string(app_id) + ".desktop");
 }
 
 std::expected<fs::path, std::string> Paths::autostart_file_for(std::string_view app_id) const {
@@ -300,12 +300,18 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path) {
     in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
     std::streamsize n = in.gcount();
     if (n > 0) {
-      EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(n));
+      if (EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(n)) != 1) {
+        EVP_MD_CTX_free(ctx);
+        return std::unexpected("failed to hash " + path.string());
+      }
     }
   }
   uint8_t digest[EVP_MAX_MD_SIZE];
   unsigned int len = 0;
-  EVP_DigestFinal_ex(ctx, digest, &len);
+  if (in.bad() || EVP_DigestFinal_ex(ctx, digest, &len) != 1) {
+    EVP_MD_CTX_free(ctx);
+    return std::unexpected("failed to read or hash " + path.string());
+  }
   EVP_MD_CTX_free(ctx);
   return hex_encode(std::span<const uint8_t>(digest, len));
 }
@@ -331,6 +337,33 @@ std::string normalize_version(std::string_view v, std::optional<std::string_view
   }
   if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(s.begin());
   return to_lower_ascii(s);
+}
+
+VersionChange compare_versions(std::string_view current, std::string_view available,
+                               std::optional<std::string_view> prefix) {
+  auto a = normalize_version(current, prefix);
+  auto b = normalize_version(available, prefix);
+  if (a == b) return VersionChange::Same;
+  auto numeric = [](const std::string& s) {
+    return !s.empty() && s.front() != '.' && s.back() != '.' &&
+           s.find("..") == std::string::npos && s.find_first_not_of("0123456789.") == std::string::npos;
+  };
+  if (!numeric(a) || !numeric(b)) return VersionChange::Different;
+  auto part = [](std::string_view& s) {
+    auto dot = s.find('.');
+    auto val = s.substr(0, dot);
+    s.remove_prefix(dot == s.npos ? s.size() : dot + 1);
+    while (val.starts_with('0')) val.remove_prefix(1);
+    return val;
+  };
+  std::string_view left = a, right = b;
+  while (!left.empty() || !right.empty()) {
+    auto l = part(left), r = part(right);
+    if (l == r) continue;
+    bool newer = l.size() == r.size() ? l < r : l.size() < r.size();
+    return newer ? VersionChange::Newer : VersionChange::Older;
+  }
+  return VersionChange::Same;
 }
 
 } // namespace capsule

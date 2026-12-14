@@ -54,7 +54,7 @@ std::string extract_action_args(std::string_view exec) {
   std::string out;
   for (size_t i = 1; i < parts.size(); ++i) {
     if (i > 1) out.push_back(' ');
-    out += parts[i];
+    out += quote_exec_arg(parts[i]);
   }
   return out;
 }

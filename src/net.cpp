@@ -103,6 +103,7 @@ curl_socket_t ssrf_opensocket_cb(void* clientp, curlsocktype purpose, struct cur
 struct HeaderState {
   std::optional<std::string> etag;
   std::optional<std::string> location;
+  std::optional<std::string> last_modified;
   std::optional<uint64_t> content_length;
 };
 
@@ -115,6 +116,7 @@ size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
     std::string key = to_lower_ascii(trim_ascii(line.substr(0, colon)));
     std::string val = trim_ascii(line.substr(colon + 1));
     if (key == "etag" && !val.empty()) st->etag = val;
+    else if (key == "last-modified" && !val.empty()) st->last_modified = val;
     else if (key == "location" && !val.empty()) st->location = val;
     else if (key == "content-length" && !val.empty()) {
       try {
@@ -336,10 +338,11 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
     std::optional<std::string_view> etag,
     std::optional<std::string_view> github_token,
     std::optional<std::string_view> accept,
-    size_t max_bytes) const {
+    size_t max_bytes, bool metadata_only) const {
   auto valid = validate_url(raw_url);
   if (!valid) return std::unexpected(valid.error());
   std::string current = *valid;
+  bool head = metadata_only;
 
   for (int hop = 0; hop <= kMaxRedirects; ++hop) {
     CurlHandle curl;
@@ -347,7 +350,9 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
 
     HeaderState headers;
     std::vector<uint8_t> body;
-    BufWriteState wst{&body, max_bytes, false};
+    BufWriteState wst{&body, metadata_only ? 0 : max_bytes, false};
+    if (head) curl_easy_setopt(curl.h, CURLOPT_NOBODY, 1L);
+    else if (metadata_only) curl_easy_setopt(curl.h, CURLOPT_RANGE, "0-0");
     SlistGuard slist;
     if (accept && !accept->empty()) slist.append("Accept: " + std::string(*accept));
     if (etag && !etag->empty()) slist.append("If-None-Match: " + std::string(*etag));
@@ -372,13 +377,21 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
     if (slist.list) curl_easy_setopt(curl.h, CURLOPT_HTTPHEADER, slist.list);
 
     CURLcode res = curl_easy_perform(curl.h);
-    if (wst.exceeded) return std::unexpected("response exceeded byte limit fetching " + current);
+    // For a GET fallback, stop on the first body chunk even if Range was ignored.
+    if (metadata_only && wst.exceeded && res == CURLE_WRITE_ERROR) res = CURLE_OK;
+    else if (wst.exceeded) return std::unexpected("response exceeded byte limit fetching " + current);
     if (res != CURLE_OK) {
       return std::unexpected("network error fetching " + current + ": " + curl_easy_strerror(res));
     }
 
     long status = 0;
     curl_easy_getinfo(curl.h, CURLINFO_RESPONSE_CODE, &status);
+    if (head && (status == 405 || status == 501 ||
+                 (status == 200 && !headers.etag && !headers.last_modified))) {
+      head = false;
+      --hop;
+      continue;
+    }
     if (status == 304) {
       return FetchResult{.not_modified = true, .final_url = current};
     }
@@ -400,6 +413,7 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
         .body = std::move(body),
         .etag = std::move(headers.etag),
         .final_url = current,
+        .last_modified = std::move(headers.last_modified),
     };
   }
   return std::unexpected("too many redirects fetching " + std::string(raw_url));
@@ -530,7 +544,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
     }
 
     if (wst.exceeded) return std::unexpected("download exceeded maximum byte limit");
-    if (wst.io_err) return std::unexpected("disk write error during download");
+    if (wst.io_err || !out) return std::unexpected("disk write error during download");
     if (res != CURLE_OK) {
       return std::unexpected("download failed for " + current + ": " + curl_easy_strerror(res));
     }

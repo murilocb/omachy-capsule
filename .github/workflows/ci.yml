@@ -15,7 +15,7 @@ jobs:
       - name: Install build and runtime dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            git cmake ninja gcc pkgconf jq \
+            git cmake ninja gcc pkgconf jq nodejs \
             sqlite curl openssl zlib zstd xz lz4
 
       - name: Checkout repository

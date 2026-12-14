@@ -6,10 +6,13 @@
 
 var data = {
   items: [],
+  itemsRevision: 0,
+  countReady: false,
   installedCount: 0,
   hiddenCount: 0,
   runningCount: 0,
   updateCount: 0,
+  bulkUpdateCount: 0,
   appsTotalBytes: 0,
   backupsCount: 0,
   backupsTotalBytes: 0,
@@ -18,7 +21,7 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.4.0",
+  expectedVersion: "0.5.0",
   cliBuilding: false,
   checking: false,
   syncing: false,
@@ -55,7 +58,7 @@ function notify() {
   for (var i = 0; i < _listeners.length; i++) {
     try {
       _listeners[i]()
-    } catch (e) {}
+    } catch (e) { console.warn("Capsule store listener:", e) }
   }
 }
 
@@ -65,7 +68,10 @@ function registerService(svc) {
 }
 
 function unregisterService(svc) {
-  if (_service === svc) _service = null
+  if (_service === svc) {
+    _service = null
+    notify()
+  }
 }
 
 function service() {
@@ -93,36 +99,49 @@ function setCliBuilding(v) {
   }
 }
 
-function setItems(items) {
-  var arr = Array.isArray(items) ? items : []
+function setItems(items, summary) {
+  if (!Array.isArray(items)) return
+  if (summary) setStatusMeta(summary, true)
+  var arr = items
+  data.itemsRevision += 1
+  data.countReady = true
   data.items = arr
   data.installedCount = arr.length
   var run = 0
   var upd = 0
+  var bulk = 0
   var hid = 0
   for (var i = 0; i < arr.length; i++) {
+    if (arr[i].hidden) { hid += 1; continue }
     if (arr[i].running) run += 1
     if (arr[i].update_available) upd += 1
-    if (arr[i].hidden) hid += 1
+    if (canBulkUpdate(arr[i])) bulk += 1
   }
   data.runningCount = run
   data.updateCount = upd
+  data.bulkUpdateCount = bulk
   data.hiddenCount = hid
   data.cliMissing = false
   notify()
 }
 
-function setStatusMeta(meta) {
+function setStatusMeta(meta, deferNotify) {
   if (!meta) return
+  if (Number.isInteger(meta.total) && meta.total >= 0) {
+    data.installedCount = meta.total
+    data.countReady = true
+  }
+  if (Number.isInteger(meta.updates_available) && meta.updates_available >= 0)
+    data.updateCount = meta.updates_available
   if (typeof meta.cli_version === "string") data.cliVersion = meta.cli_version
   if (typeof meta.fuse2_available === "boolean") data.fuse2Available = meta.fuse2_available
   if (typeof meta.bwrap_available === "boolean") data.bwrapAvailable = meta.bwrap_available
   if (typeof meta.apps_total_bytes === "number") data.appsTotalBytes = meta.apps_total_bytes
   if (typeof meta.backups_count === "number") data.backupsCount = meta.backups_count
   if (typeof meta.backups_total_bytes === "number") data.backupsTotalBytes = meta.backups_total_bytes
-  if (typeof meta.last_checked_at === "string") data.lastCheckedAt = meta.last_checked_at
+  if (meta.last_checked_at !== undefined) data.lastCheckedAt = meta.last_checked_at || ""
   data.cliMissing = false
-  notify()
+  if (!deferNotify) notify()
 }
 
 function setSettings(s) {
@@ -142,6 +161,10 @@ function setSyncing(v) {
 }
 
 function setJobProgress(appId, jobObj) {
+  var last = data.activeJobs[appId]
+  // The panel only paints whole percentages. Skip duplicate network callbacks.
+  if (last && jobObj && last.stage === jobObj.stage && last.percent === jobObj.percent &&
+      last.message === jobObj.message && last.usedDelta === jobObj.usedDelta) return
   var copy = {}
   for (var k in data.activeJobs) copy[k] = data.activeJobs[k]
   if (jobObj === null) {
@@ -212,25 +235,37 @@ function formatBytes(bytes) {
   return n + " B"
 }
 
+function canBulkUpdate(item) {
+  return !item.hidden && !!item.update_available && !item.version_differs
+}
+
+function canPreview(raw) {
+  var input = String(raw || "").trim()
+  if (!/^https?:\/\//i.test(input)) return input.length > 0
+  return /^https:\/\/((?:www\.)?github\.com|gitlab\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+(?:\/releases)?\/?(?:[?#].*)?$/i.test(input)
+    && !/\.(appimage|zsync)(?:[?#]|$)/i.test(input)
+}
+
 function formatEnvMap(envObj) {
-  if (!envObj || typeof envObj !== "object") return ""
-  var parts = []
-  for (var k in envObj) {
-    if (Object.prototype.hasOwnProperty.call(envObj, k)) {
-      parts.push(k + "=" + envObj[k])
-    }
-  }
-  return parts.join(" ")
+  return envObj && Object.keys(envObj).length ? JSON.stringify(envObj) : ""
 }
 
 function parseEnvText(raw) {
+  var input = String(raw || "").trim()
+  if (!input) return []
+  if (input[0] !== "{") {
+    // Also accept the original KEY=VALUE syntax for simple assignments.
+    var pairs = input.split(/[\s,]+(?=[A-Za-z_]\w*=)/)
+    return pairs.every(function(p) { return /^[A-Za-z_]\w*=/.test(p) && p.indexOf("\0") < 0 }) ? pairs : null
+  }
+  var env
+  try { env = JSON.parse(input) } catch (e) { return null }
+  var keys = Object.keys(env)
   var out = []
-  var tokens = String(raw || "").trim().split(/[\s,]+/)
-  for (var i = 0; i < tokens.length; i++) {
-    var t = tokens[i].trim()
-    if (!t) continue
-    var eq = t.indexOf("=")
-    if (eq > 0) out.push(t)
+  for (var i = 0; i < keys.length; i++) {
+    var key = keys[i]
+    if (!key || /[=\0]/.test(key) || typeof env[key] !== "string" || env[key].indexOf("\0") >= 0) return null
+    out.push(key + "=" + env[key])
   }
   return out
 }

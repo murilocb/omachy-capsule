@@ -1,0 +1,214 @@
+import QtQuick
+import QtQuick.Layouts
+import Quickshell.Io
+import qs.Commons
+import qs.Ui
+import "lib/Store.js" as Store
+
+ColumnLayout {
+  id: page
+  required property var host
+  required property var catalog
+  property bool importing: false
+  property string target: ""
+  property string displayName: ""
+  property string output: ""
+  property var report: null
+  property var selected: []
+  property bool includeLaunch: false
+
+  Layout.fillWidth: true
+  Layout.fillHeight: true
+  visible: !host.cliMissing && host.activeView === "review"
+  spacing: Style.space(10)
+
+  function begin(mode, value, name) {
+    if (inspect.running) return
+    if (host.cliVersion !== host.expectedVersion) return Store.setError(catalog.t("service.requireCli"))
+    importing = mode === "import"
+    target = value
+    displayName = name
+    output = ""
+    report = null
+    selected = []
+    includeLaunch = false
+    scroll.contentY = 0
+    host.openView("review")
+    forceActiveFocus()
+    inspect.command = [host.capsuleBin, "--json", importing ? "preview-import" : "inspect-data", target]
+    inspect.running = true
+  }
+
+  function formatValue(value) {
+    if (typeof value === "boolean") return catalog.t(value ? "review.yes" : "review.no")
+    if (Array.isArray(value)) return value.join(", ") || "—"
+    return value === "" || value === null ? "—" : String(value)
+  }
+
+  function fields(data, labels) {
+    var parts = []
+    for (var key in labels) {
+      if (data[key] !== undefined)
+        parts.push(catalog.t(labels[key]) + " = " + formatValue(data[key]))
+    }
+    return parts.join("   ·   ")
+  }
+
+  function describeSettings(data) {
+    return fields(data, {
+      auto_check_enabled: "settings.autoCheck", check_interval_minutes: "settings.interval",
+      watch_folder: "settings.watchFolder", notify_updates: "settings.notify",
+      keep_backup: "settings.keepBackup", create_symlinks: "settings.symlinks",
+      move_on_integrate: "review.move"
+    })
+  }
+
+  function describe(entry) {
+    if (!entry.installed) return entry.id + " · " + catalog.t("review.skipped")
+    var lines = [entry.id]
+    var info = fields(entry, {custom_name: "editor.nameSection", hidden: "review.hidden", favorite: "review.favorite"})
+    if (info) lines.push(info)
+    if (entry.source !== undefined) {
+      var src = entry.source
+      var source = src ? [src.kind, src.repo, src.url, src.filename_glob, src.tag_prefix].filter(Boolean).join(" · ")
+                       : catalog.t("inspector.noSource")
+      if (src && src.allow_prereleases) source += " · " + catalog.t("editor.prereleases")
+      lines.push(catalog.t("review.source") + " — " + source)
+    }
+    if (entry.profile) {
+      lines.push(catalog.t("review.profile") + " — " + fields(entry.profile, {
+        autostart: "editor.autostart", custom_wrapper: "review.wrapper", args: "editor.args",
+        env: "review.env", sandbox: "editor.sandbox", manage_symlink: "review.symlink",
+        extract_and_run: "editor.extractAndRun", gamemode: "editor.gamemode",
+        mangohud: "editor.mangohud", wayland_hint: "review.wayland", hidpi_scale: "review.hidpi"
+      }))
+    }
+    return lines.join("\n")
+  }
+
+  Process {
+    id: inspect
+    stdout: SplitParser {
+      onRead: function(line) { page.output += line + "\n" }
+    }
+    onExited: function(code) {
+      var env = Store.parseEnvelope(page.output)
+      if (code === 0 && env.ok && env.data &&
+          (page.importing ? !!env.data.sha256 : env.data.app_id === page.target)) {
+        page.report = env.data
+      } else Store.setError(env.error || page.catalog.t("service.failed"))
+    }
+  }
+
+  PanelSectionHeader {
+    text: catalog.t(importing ? "review.import" : "review.cleanup")
+    foreground: host.fg
+  }
+
+  Text {
+    Layout.fillWidth: true
+    text: page.displayName
+    textFormat: Text.PlainText
+    elide: Text.ElideMiddle
+    color: host.fg
+    font.family: host.fontFam
+    font.pixelSize: Style.font.body
+  }
+
+  Flickable {
+    id: scroll
+    Layout.fillWidth: true
+    Layout.fillHeight: true
+    clip: true
+    contentWidth: width
+    contentHeight: entries.implicitHeight
+    boundsBehavior: Flickable.StopAtBounds
+    ColumnLayout {
+      id: entries
+      width: scroll.width
+      spacing: Style.space(10)
+      Text {
+        Layout.fillWidth: true
+        text: {
+          if (!page.report) return inspect.running ? page.catalog.t("review.loading") : ""
+          if (!page.importing) return page.catalog.t(page.report.dirs.length ? "review.dirs" : "review.none")
+          return page.report.settings ? page.catalog.t("nav.settings") + " · " + page.describeSettings(page.report.settings) : ""
+        }
+        visible: text.length > 0
+        textFormat: Text.PlainText
+        wrapMode: Text.Wrap
+        color: host.fgDim
+        font.family: host.fontFam
+        font.pixelSize: Style.font.bodySmall
+      }
+      Repeater {
+        model: page.report && page.importing ? page.report.apps : []
+        Text {
+          required property var modelData
+          Layout.fillWidth: true
+          text: page.describe(modelData)
+          textFormat: Text.PlainText
+          wrapMode: Text.Wrap
+          color: modelData.installed ? page.host.fg : page.host.fgDim
+          font.family: page.host.fontFam
+          font.pixelSize: Style.font.bodySmall
+        }
+      }
+      Repeater {
+        model: page.report && !page.importing ? page.report.dirs : []
+        RowLayout {
+          required property var modelData
+          Layout.fillWidth: true
+          Text {
+            Layout.fillWidth: true
+            text: modelData.path + " · " + Store.formatBytes(modelData.size_bytes)
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: page.host.fg
+            font.family: page.host.fontFam
+            font.pixelSize: Style.font.bodySmall
+          }
+          ToggleSwitch {
+            checked: page.selected.indexOf(modelData.path) >= 0
+            onToggled: {
+              var path = modelData.path
+              page.selected = checked ? page.selected.filter(function(p) { return p !== path }) : page.selected.concat([path])
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Toggle {
+    Layout.fillWidth: true
+    visible: page.importing && !!page.report
+    label: catalog.t("review.launch")
+    description: catalog.t("review.warning")
+    checked: page.includeLaunch
+    onClicked: page.includeLaunch = !page.includeLaunch
+  }
+
+  RowLayout {
+    Layout.fillWidth: true
+    Item { Layout.fillWidth: true }
+    Button {
+      text: catalog.t("editor.cancel")
+      onClicked: host.openView(page.importing ? "settings" : "library")
+    }
+    Button {
+      enabled: !!page.report && (page.importing || page.selected.length > 0)
+      text: page.importing ? catalog.t("review.apply") : catalog.t("menu.confirmClean")
+      foreground: page.importing ? host.accentCol : host.urgentCol
+      bordered: true
+      onClicked: {
+        var svc = Store.service()
+        if (!svc || !page.report) return
+        if (page.importing) svc.importLibrary(page.target, page.includeLaunch, page.report.sha256)
+        else svc.removeApp(page.target, page.displayName, true, page.selected)
+        page.report = null
+        host.openView("library")
+      }
+    }
+  }
+}

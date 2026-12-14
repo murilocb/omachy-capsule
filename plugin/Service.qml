@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import qs.Commons as Commons
 import "lib/Store.js" as Store
 
 // Persistent session service for Capsule.
@@ -11,6 +12,18 @@ import "lib/Store.js" as Store
 Item {
   id: root
 
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  property bool ready: false
+  property bool repeatList: false
+  property int retryDelay: 500
+  property string refreshError: ""
+  property bool restartWatcher: false
+  property string watchedFolder: ""
+  property bool noBackup: false
   property var shell: null
   property var manifest: null
   property string omarchyPath: Quickshell.env("OMARCHY_PATH") || ""
@@ -37,18 +50,44 @@ Item {
   property string actionLabel: ""
   property string buildOutputTail: ""
 
+  // Coalesce watcher, action and panel refreshes into one process and /proc scan.
   function refreshList() {
-    if (listProc.running) return
-    listStdout = ""
-    listProc.command = [capsuleBin, "--json", "list", "--all"]
-    listProc.running = true
+    if (!ready) return
+    if (listProc.running) { repeatList = true; return }
+    if (!refreshTimer.running) refreshTimer.start()
   }
 
-  function refreshStatus() {
-    if (statusProc.running) return
-    statusStdout = ""
-    statusProc.command = [capsuleBin, "--json", "status"]
-    statusProc.running = true
+  Timer {
+    id: refreshTimer
+    interval: 60
+    onTriggered: {
+      if (!root.ready) return
+      root.listStdout = ""
+      listProc.running = true
+    }
+  }
+
+  function retryRefresh(error) {
+    refreshError = error || strings.t("service.failed")
+    Store.setError(refreshError)
+    retryTimer.interval = retryDelay
+    retryDelay = Math.min(30000, retryDelay * 2)
+    retryTimer.restart()
+  }
+
+  function refreshSucceeded() {
+    retryTimer.stop()
+    retryDelay = 500
+    if (refreshError && Store.data.error === refreshError) Store.clearMessages()
+    refreshError = ""
+  }
+
+  Timer {
+    id: retryTimer
+    onTriggered: {
+      if (root.ready) root.refreshList()
+      else root.initialize()
+    }
   }
 
   function loadSettings() {
@@ -62,13 +101,13 @@ Item {
     if (buildProc.running) return
     buildOutputTail = ""
     Store.setCliBuilding(true)
-    Store.setNotice("Building Capsule CLI (C++23)...")
+    Store.setNotice(strings.t("service.building"))
     buildProc.command = [pluginDir + "/install.sh", "--binary-only"]
     buildProc.running = true
   }
 
   function syncFolder(importLegacy) {
-    if (syncProc.running) return
+    if (!ready || syncProc.running) return
     syncStdout = ""
     Store.setSyncing(true)
     var args = [capsuleBin, "--json", "sync"]
@@ -78,7 +117,7 @@ Item {
   }
 
   function checkUpdates(targetId, notifyUser) {
-    if (checkProc.running) return
+    if (!ready || checkProc.running) return
     checkStdout = ""
     Store.setChecking(true)
     var args = [capsuleBin, "--json", "check"]
@@ -89,7 +128,7 @@ Item {
   }
 
   function queueUpdate(appId, allowUnverified) {
-    if (!appId) return
+    if (!ready || !appId) return
     for (var i = 0; i < updateQueue.length; i++) {
       if (updateQueue[i].id === appId) return
     }
@@ -110,16 +149,14 @@ Item {
   function updateAll() {
     var items = Store.data.items || []
     for (var i = 0; i < items.length; i++) {
-      if (items[i].update_available) {
-        var allowUnv = items[i].update_source ? !!items[i].update_source.allow_unverified : false
-        queueUpdate(items[i].id, allowUnv)
-      }
+      if (Store.canBulkUpdate(items[i])) queueUpdate(items[i].id, false)
     }
   }
 
   function pumpUpdateQueue() {
     if (updateProc.running || updateQueue.length === 0) return
     var next = updateQueue.shift()
+    noBackup = false
     currentUpdateId = next.id
     currentUpdateAllowUnverified = next.allowUnverified
 
@@ -163,7 +200,7 @@ Item {
   function copyToClipboard(text, label) {
     if (!text) return
     Quickshell.execDetached(["wl-copy", "--", String(text)])
-    Store.setNotice("Copied " + (label || "to clipboard"))
+    Store.setNotice(strings.t("service.copied").arg(label || ""))
   }
 
   function quitApp(appId, appName) {
@@ -174,10 +211,10 @@ Item {
     runAction("rollback", appName || appId, [capsuleBin, "--json", "rollback", appId])
   }
 
-  function removeApp(appId, appName, moveToTrash, cleanData) {
+  function removeApp(appId, appName, moveToTrash, dataDirs) {
     var args = [capsuleBin, "--json", "remove", appId]
     if (moveToTrash) args.push("--trash")
-    if (cleanData) args.push("--clean-data")
+    if (dataDirs) dataDirs.forEach(function(path) { args.push("--data-dir", path) })
     runAction("remove", appName || appId, args)
   }
 
@@ -256,6 +293,8 @@ Item {
     args.push("--args", cfg.args || "")
     args.push("--env-clear")
     var envPairs = Store.parseEnvText(cfg.envText || "")
+    if (!envPairs) return Store.setError(strings.t("editor.badEnv"))
+    if (cfg.sandbox && cfg.wrapper && cfg.wrapper.trim()) return Store.setError(strings.t("editor.conflict"))
     for (var i = 0; i < envPairs.length; i++) {
       args.push("--env", envPairs[i])
     }
@@ -286,19 +325,22 @@ Item {
     runAction("cleanup-backups", "backups", [capsuleBin, "--json", "cleanup-backups"])
   }
 
-  function exportLibrary(outputPath) {
+  function exportLibrary(outputPath, omitEnv) {
     var dest = outputPath && outputPath.length > 0 ? outputPath : (homeDir + "/capsule-library.json")
-    runAction("export", dest, [capsuleBin, "--json", "export", "--output", dest])
+    var args = [capsuleBin, "--json", "export", "--output", dest]
+    if (omitEnv) args.push("--omit-env")
+    runAction("export", dest, args)
   }
 
-  function importLibrary(inputPath, doInstall) {
-    if (!inputPath) return
-    var args = [capsuleBin, "--json", "import", inputPath]
-    if (doInstall) args.push("--install")
+  function importLibrary(inputPath, includeLaunch, digest) {
+    if (!inputPath || !digest) return
+    var args = [capsuleBin, "--json", "import", inputPath, "--expect-sha256", digest]
+    if (includeLaunch) args.push("--include-launch")
     runAction("import", inputPath, args)
   }
 
   function runAction(kind, label, cmd) {
+    if (!ready) return Store.setError(strings.t("service.requireCli"))
     actionQueue.push({ kind: kind, label: label, cmd: cmd })
     pumpActionQueue()
   }
@@ -322,11 +364,51 @@ Item {
     checkTimer.restart()
   }
 
+  function applySettings(settings, initial) {
+    watcherRetry.stop()
+    Store.setSettings(settings)
+    armCheckTimer(initial)
+    restartWatcher = !!settings.watch_folder && ready
+    if (watchProc.running) {
+      if (!restartWatcher || watchedFolder !== settings.appimages_dir) watchProc.running = false
+      else restartWatcher = false
+    } else if (restartWatcher) {
+      startWatcher()
+    }
+  }
+
   function startWatcher() {
-    var s = Store.data.settings
-    if (s && s.watch_folder && !watchProc.running && !Store.data.cliMissing) {
-      watchProc.command = [capsuleBin, "sync", "--watch"]
-      watchProc.running = true
+    restartWatcher = false
+    watchedFolder = Store.data.settings.appimages_dir
+    watchProc.running = true
+  }
+
+  function reportErrors(report) {
+    if (!report || !report.errors || !report.errors.length) return false
+    Store.setError(strings.t("service.partial").arg(String(report.errors.length)).arg(String(report.errors[0])))
+    return true
+  }
+
+  function initialize() {
+    ready = false
+    retryTimer.stop()
+    refreshTimer.stop()
+    checkTimer.stop()
+    restartWatcher = false
+    watcherRetry.stop()
+    watchProc.running = false
+    executableProbe.running = true
+  }
+
+  Process {
+    id: executableProbe
+    command: ["/usr/bin/test", "-x", root.capsuleBin]
+    onExited: function(code) {
+      Store.setCliMissing(code !== 0)
+      if (code === 0) {
+        root.statusStdout = ""
+        statusProc.running = true
+      }
     }
   }
 
@@ -344,45 +426,53 @@ Item {
       Store.setCliBuilding(false)
       if (code === 0) {
         Store.setCliMissing(false)
-        Store.setNotice("Capsule CLI built and installed!")
-        root.refreshStatus()
-        root.refreshList()
-        root.loadSettings()
+        Store.setNotice(strings.t("service.built"))
+        root.initialize()
       } else {
-        Store.setError("Build failed: " + (root.buildOutputTail || ("exit " + code)))
+        Store.setError(strings.t("service.buildFailed").arg(root.buildOutputTail || String(code)))
       }
     }
   }
 
   Process {
     id: listProc
+    command: [root.capsuleBin, "--json", "list", "--all", "--summary"]
     stdout: SplitParser {
       onRead: function(line) { root.listStdout += line + "\n" }
     }
     onExited: function(code) {
-      if (code === 127) {
-        Store.setCliMissing(true)
-        return
-      }
       var env = Store.parseEnvelope(root.listStdout)
-      if (env.ok && Array.isArray(env.data)) {
-        Store.setItems(env.data)
+      root.listStdout = ""
+      if (code === 0 && env.ok && env.data && Array.isArray(env.data.items)) {
+        Store.setItems(env.data.items, env.data)
+        root.refreshSucceeded()
+      } else root.retryRefresh(env.error)
+      if (root.repeatList) {
+        root.repeatList = false
+        root.refreshList()
       }
     }
   }
 
   Process {
     id: statusProc
+    command: [root.capsuleBin, "--json", "status", "--brief"]
     stdout: SplitParser {
       onRead: function(line) { root.statusStdout += line + "\n" }
     }
     onExited: function(code) {
-      if (code === 127) {
-        Store.setCliMissing(true)
+      var env = Store.parseEnvelope(root.statusStdout)
+      if (code !== 0 || !env.ok || !env.data || !Number.isInteger(env.data.total)) {
+        root.retryRefresh(env.error)
         return
       }
-      var env = Store.parseEnvelope(root.statusStdout)
-      if (env.ok && env.data) Store.setStatusMeta(env.data)
+      Store.setStatusMeta(env.data)
+      if (Store.data.cliVersion !== Store.data.expectedVersion) return
+      if (!env.data.settings) return root.retryRefresh(strings.t("service.failed"))
+      root.refreshSucceeded()
+      root.ready = true
+      root.applySettings(env.data.settings, true)
+      root.refreshList()
     }
   }
 
@@ -392,16 +482,9 @@ Item {
       onRead: function(line) { root.settingsStdout += line + "\n" }
     }
     onExited: function(code) {
-      if (code === 127) {
-        Store.setCliMissing(true)
-        return
-      }
       var env = Store.parseEnvelope(root.settingsStdout)
-      if (env.ok && env.data) {
-        Store.setSettings(env.data)
-        root.armCheckTimer(true)
-        root.startWatcher()
-      }
+      if (code === 0 && env.ok && env.data) root.applySettings(env.data, false)
+      else Store.setError(env.error || strings.t("service.failed"))
     }
   }
 
@@ -416,16 +499,10 @@ Item {
       if (env.ok && env.data) {
         var added = env.data.added ? env.data.added.length : 0
         var imported = env.data.imported_legacy_sources || 0
-        if (added > 0 || imported > 0) {
-          Store.setNotice("Synced: +" + added + " added, " + imported + " legacy sources")
-        } else {
-          Store.setNotice("Library synced")
-        }
-      } else if (code !== 0 && env.error) {
-        Store.setError(env.error)
-      }
+        if (!root.reportErrors(env.data))
+          Store.setNotice(strings.t("service.synced").arg(String(added)).arg(String(imported)))
+      } else Store.setError(env.error || strings.t("service.failed"))
       root.refreshList()
-      root.refreshStatus()
     }
   }
 
@@ -438,20 +515,17 @@ Item {
       Store.setChecking(false)
       var env = Store.parseEnvelope(root.checkStdout)
       if (env.ok && Array.isArray(env.data)) {
-        var updates = 0
-        for (var i = 0; i < env.data.length; i++) {
-          if (env.data[i].status === "update_available") updates += 1
-        }
-        if (updates > 0) {
-          Store.setNotice(updates + " update(s) available")
-        } else {
-          Store.setNotice("All AppImages are up to date")
-        }
-      } else if (code !== 0 && env.error) {
-        Store.setError(env.error)
-      }
+        var checked = env.data.filter(function(r) { return r.status !== "no_source" })
+        var errors = checked.filter(function(r) { return r.status === "error" })
+        var updates = checked.filter(function(r) { return r.status === "update_available" })
+        var summary = strings.t("service.checked").arg(String(checked.length))
+          .arg(String(updates.length)).arg(String(errors.length))
+        var manual = updates.filter(function(r) { return r.version_differs })
+        if (manual.length) summary += " · " + strings.t("service.manual").arg(String(manual.length))
+        if (errors.length) Store.setError(summary + " · " + errors[0].app_id + " — " + errors[0].error)
+        else Store.setNotice(checked.length ? summary : strings.t("service.noSources"))
+      } else Store.setError(env.error || strings.t("service.failed"))
       root.refreshList()
-      root.refreshStatus()
       root.armCheckTimer(false)
     }
   }
@@ -476,6 +550,8 @@ Item {
             })
           } else if (ev.event === "error" && ev.message) {
             Store.setError(ev.message)
+          } else if (ev.ok && ev.data && ev.data.updated && ev.data.updated.length) {
+            root.noBackup = ev.data.updated[0].backup_saved === false
           } else if (ev.ok === false && ev.error) {
             Store.setError(ev.error)
           }
@@ -487,10 +563,9 @@ Item {
       root.currentUpdateId = ""
       Store.setJobProgress(doneId, null)
       if (code === 0) {
-        Store.setNotice("Updated " + doneId)
+        Store.setNotice(strings.t(root.noBackup ? "service.noBackup" : "service.updated").arg(doneId))
       }
       root.refreshList()
-      root.refreshStatus()
       root.pumpUpdateQueue()
     }
   }
@@ -503,55 +578,65 @@ Item {
     onExited: function(code) {
       var env = Store.parseEnvelope(root.actionStdout)
       if (code === 0 && env.ok) {
-        if (root.actionKind === "rollback") Store.setNotice("Rolled back " + root.actionLabel)
+        if (root.actionKind === "rollback") Store.setNotice(strings.t("service.reverted").arg(root.actionLabel))
         else if (root.actionKind === "remove") {
           var cleaned = env.data && env.data.cleaned_data
-          Store.setNotice("Removed " + root.actionLabel + (cleaned ? " (+ app data)" : ""))
+          Store.setNotice(strings.t(cleaned ? "service.cleaned" : "service.removed").arg(root.actionLabel))
         } else if (root.actionKind === "extract") {
           var outDir = env.data && env.data.output_dir ? String(env.data.output_dir) : ""
           if (outDir) Quickshell.execDetached(["xdg-open", outDir])
-          Store.setNotice("Extracted " + root.actionLabel + (outDir ? (" -> " + outDir) : ""))
+          Store.setNotice(strings.t("service.extracted").arg(root.actionLabel))
         } else if (root.actionKind === "doctor") {
           var issCount = env.data ? (env.data.issues_count || 0) : 0
           var fixCount = env.data ? (env.data.fixed_count || 0) : 0
           var remCount = env.data ? (env.data.unfixable_count || 0) : 0
-          if (issCount === 0) Store.setNotice("Doctor: library is healthy")
-          else Store.setNotice("Doctor: fixed " + fixCount + "/" + issCount + (remCount > 0 ? (" (" + remCount + " remaining)") : ""))
-        } else if (root.actionKind === "integrate") Store.setNotice("Integrated " + (env.data && env.data.name ? env.data.name : root.actionLabel))
-        else if (root.actionKind === "save-source" || root.actionKind === "save-config") Store.setNotice("Saved " + root.actionLabel)
+          if (issCount === 0) Store.setNotice(strings.t("service.healthy"))
+          else Store.setNotice(strings.t("service.repaired").arg(String(fixCount)).arg(String(issCount)).arg(String(remCount)))
+        } else if (root.actionKind === "integrate") Store.setNotice(strings.t("service.integrated").arg(env.data && env.data.name ? env.data.name : root.actionLabel))
+        else if (root.actionKind === "save-source" || root.actionKind === "save-config") Store.setNotice(strings.t("service.saved").arg(root.actionLabel))
         else if (root.actionKind === "save-settings") {
-          if (env.data) Store.setSettings(env.data)
-          root.armCheckTimer(false)
-          Store.setNotice("Settings saved")
+          if (env.data) root.applySettings(env.data, false)
+          Store.setNotice(strings.t("service.settings"))
         } else if (root.actionKind === "cleanup-backups") {
           var freed = env.data ? Store.formatBytes(env.data.freed_bytes || 0) : "0 B"
-          Store.setNotice("Cleared backups (" + freed + " freed)")
+          Store.setNotice(strings.t("service.freed").arg(freed))
         } else if (root.actionKind === "export") {
-          Store.setNotice("Exported to " + (env.data && env.data.output ? env.data.output : root.actionLabel))
+          Store.setNotice(strings.t("service.exported").arg(env.data && env.data.output ? env.data.output : root.actionLabel))
         } else if (root.actionKind === "import") {
           var rest = env.data && env.data.restored ? env.data.restored.length : 0
-          Store.setNotice("Imported " + rest + " app config(s)")
+          root.loadSettings()
+          if (!root.reportErrors(env.data)) Store.setNotice(strings.t("service.imported").arg(String(rest)))
         } else if (root.actionKind === "set-icon") {
-          Store.setNotice("Updated icon for " + root.actionLabel)
+          Store.setNotice(strings.t("service.icon").arg(root.actionLabel))
         } else if (root.actionKind === "reset-icon") {
-          Store.setNotice("Restored original icon for " + root.actionLabel)
+          Store.setNotice(strings.t("service.reset").arg(root.actionLabel))
         } else if (root.actionKind === "rename") {
-          Store.setNotice("Renamed to " + (env.data && env.data.name ? env.data.name : root.actionLabel))
+          Store.setNotice(strings.t("service.renamed").arg(env.data && env.data.name ? env.data.name : root.actionLabel))
         } else if (root.actionKind === "hide") {
-          Store.setNotice("Hidden " + root.actionLabel + " from launcher")
+          Store.setNotice(strings.t("service.hidden").arg(root.actionLabel))
         } else if (root.actionKind === "unhide") {
-          Store.setNotice("Shown " + root.actionLabel + " in launcher")
-        } else if (root.actionKind === "quit") Store.setNotice("Stopped " + root.actionLabel)
+          Store.setNotice(strings.t("service.shown").arg(root.actionLabel))
+        } else if (root.actionKind === "quit") Store.setNotice(strings.t("service.stopped").arg(root.actionLabel))
       } else if (env.error) {
         Store.setError(env.error)
       } else if (code !== 0) {
-        Store.setError("Action failed (" + root.actionKind + ")")
+        Store.setError(strings.t("service.failed"))
       }
       if (root.actionQueue.length > 0) {
         root.pumpActionQueue()
       } else {
         root.refreshList()
-        root.refreshStatus()
+      }
+    }
+  }
+
+  Timer {
+    id: watcherRetry
+    interval: 3000
+    onTriggered: {
+      if (root.ready && Store.data.settings.watch_folder && !watchProc.running) {
+        interval = Math.min(interval * 2, 60000)
+        root.startWatcher()
       }
     }
   }
@@ -559,15 +644,27 @@ Item {
   // Native Linux inotify watcher (`capsule sync --watch`)
   Process {
     id: watchProc
+    command: [root.capsuleBin, "--json", "sync", "--watch"]
+    onExited: function(code) {
+      if (root.restartWatcher) root.startWatcher()
+      else if (root.ready && Store.data.settings.watch_folder) {
+        Store.setError(strings.t("service.watchFailed"))
+        watcherRetry.restart()
+      }
+    }
     stdout: SplitParser {
       onRead: function(line) {
         var trimmed = line.trim()
         if (!trimmed || trimmed[0] !== "{") return
         try {
           var ev = JSON.parse(trimmed)
-          if (ev.event === "synced") {
+          if (ev.event === "synced" || ev.event === "watching") {
+            if (ev.event === "watching") {
+              watcherRetry.interval = 3000
+              if (Store.data.error === strings.t("service.watchFailed")) Store.clearMessages()
+            }
+            root.reportErrors(ev)
             root.refreshList()
-            root.refreshStatus()
           }
         } catch (e) {}
       }
@@ -590,12 +687,12 @@ Item {
   Component.onCompleted: {
     if (manifest && manifest.version) Store.setExpectedVersion(String(manifest.version))
     Store.registerService(root)
-    refreshList()
-    refreshStatus()
-    loadSettings()
+    initialize()
   }
 
   Component.onDestruction: {
+    ready = false
+    restartWatcher = false
     watchProc.running = false
     Store.unregisterService(root)
   }
