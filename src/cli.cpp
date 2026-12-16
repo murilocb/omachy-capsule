@@ -319,6 +319,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     payload["updates_available"] = counts->updates;
     if (json && std::find(args.begin(), args.end(), "--brief") != args.end()) {
       payload["settings"] = settings->to_json();
+      payload["last_checked_at"] = Json::from_optional(db.latest_checked_at());
       print_json_ok(payload);
       return {};
     }

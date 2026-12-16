@@ -165,7 +165,26 @@ std::optional<ZsyncDownloadReport> try_delta_download(
   };
 }
 
+std::string url_origin(std::string_view url) {
+  auto scheme_end = url.find("://");
+  if (scheme_end == std::string_view::npos) return {};
+  auto host_start = scheme_end + 3;
+  auto path_start = url.find_first_of("/?#", host_start);
+  std::string_view origin = (path_start == std::string_view::npos) ? url : url.substr(0, path_start);
+  return to_lower_ascii(origin);
+}
+
 } // namespace
+
+std::string_view zsync_base_url(std::string_view request_url, std::string_view final_url) {
+  if (!final_url.empty() &&
+      final_url.find('?') == std::string_view::npos &&
+      !url_origin(request_url).empty() &&
+      url_origin(request_url) == url_origin(final_url)) {
+    return final_url;
+  }
+  return request_url;
+}
 
 uint32_t zsync_rsum(std::span<const uint8_t> block, size_t rsum_len) {
   uint16_t a = 0;
@@ -327,7 +346,7 @@ std::expected<ZsyncControl, std::string> fetch_zsync_control(const HttpClient& c
   auto res = client.get_bytes(zsync_url, std::nullopt, std::nullopt, std::nullopt, kMaxMetadataBytes);
   if (!res) return std::unexpected(res.error());
   if (res->not_modified) return std::unexpected("unexpected 304 fetching zsync");
-  return parse_zsync(res->body, res->final_url);
+  return parse_zsync(res->body, zsync_base_url(zsync_url, res->final_url));
 }
 
 std::expected<ZsyncDownloadReport, std::string> download_with_zsync(

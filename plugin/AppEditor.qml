@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -320,7 +319,7 @@ ColumnLayout {
       fontSize: Style.font.caption
       bordered: true
       onClicked: {
-        var svc = Store.service()
+        var svc = host.service ? host.service() : Store.service()
         if (svc && host.selectedApp) svc.resetIcon(host.selectedApp.id, host.selectedApp.name)
       }
     }
@@ -332,7 +331,7 @@ ColumnLayout {
       foreground: host.urgentCol
       bordered: true
       onClicked: {
-        var svc = Store.service()
+        var svc = host.service ? host.service() : Store.service()
         if (svc && host.selectedApp) svc.saveSource(host.selectedApp.id, host.selectedApp.name, { clear: true })
         host.inspectorTab = "overview"
       }

@@ -157,7 +157,7 @@
   "review.launch": "Restaurar também os perfis de execução",
   "review.warning": "Use apenas com arquivos confiáveis. Perfis podem executar comandos no login e alterar variáveis de ambiente.",
   "review.dirs": "Confira cada caminho. Pastas com nomes parecidos podem pertencer a outros aplicativos.",
-  "review.none": "Nenhuma pasta encontrada. Use a remoção normal para enviar só o aplicativo à lixeira.",
+  "review.none": "Nenhuma pasta de dados encontrada. Confirme abaixo para enviar apenas o aplicativo à lixeira.",
   "review.loading": "Lendo…",
   "service.failed": "Falha no comando do Capsule",
   "service.requireCli": "Instale a versão correspondente da CLI do Capsule.",

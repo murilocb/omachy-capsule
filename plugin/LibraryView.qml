@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -84,7 +83,7 @@ Item {
         text: catalog.t("panel.sync")
         bordered: true
         onClicked: {
-          var svc = Store.service()
+          var svc = host.service ? host.service() : Store.service()
           if (svc) svc.syncFolder(false)
         }
       }
@@ -150,7 +149,7 @@ Item {
         }
         Keys.onReturnPressed: function(ev) {
           if (libraryPage.canLaunch) {
-            var svc = Store.service()
+            var svc = host.service ? host.service() : Store.service()
             if (svc) svc.launchApp(host.selectedApp.id, (ev.modifiers & Qt.ShiftModifier) !== 0)
             host.dismissIfUnpinned()
           }
@@ -345,7 +344,7 @@ Item {
               }
               onDoubleClicked: function(ev) {
                 if (ev.button !== Qt.LeftButton || modelData.file_exists === false) return
-                var svc = Store.service()
+                var svc = host.service ? host.service() : Store.service()
                 if (svc) svc.launchApp(modelData.id, false)
                 host.dismissIfUnpinned()
               }
@@ -460,7 +459,7 @@ Item {
                 tooltipText: catalog.t(modelData.version_differs ? "row.different" : "row.update")
                 foreground: host.warningCol
                 onClicked: {
-                  var svc = Store.service()
+                  var svc = host.service ? host.service() : Store.service()
                   if (svc) svc.queueUpdate(modelData.id, false)
                 }
               }
@@ -472,7 +471,7 @@ Item {
                 foreground: modelData.favorite ? host.accentCol : host.fgFaint
                 hoverColor: host.accentCol
                 onClicked: {
-                  var svc = Store.service()
+                  var svc = host.service ? host.service() : Store.service()
                   if (svc) svc.toggleFavorite(modelData.id, modelData.name, !modelData.favorite)
                 }
               }
@@ -756,7 +755,7 @@ Item {
             foreground: host.accentCol
             accent: host.accentCol
             onClicked: {
-              var svc = Store.service()
+              var svc = host.service ? host.service() : Store.service()
               if (svc && host.selectedApp) svc.launchApp(host.selectedApp.id, false)
               host.dismissIfUnpinned()
             }
@@ -774,7 +773,7 @@ Item {
             foreground: host.warningCol
             accent: host.warningCol
             onClicked: {
-              var svc = Store.service()
+              var svc = host.service ? host.service() : Store.service()
               if (svc && host.selectedApp) {
                 svc.queueUpdate(host.selectedApp.id, false)
               }
@@ -794,7 +793,7 @@ Item {
             foreground: host.urgentCol
             accent: host.urgentCol
             onClicked: {
-              var svc = Store.service()
+              var svc = host.service ? host.service() : Store.service()
               if (svc && host.selectedApp) svc.quitApp(host.selectedApp.id, host.selectedApp.name)
             }
           }
@@ -886,7 +885,7 @@ Item {
                     verticalPadding: Style.space(5)
                     bordered: true
                     onClicked: {
-                      var svc = Store.service()
+                      var svc = host.service ? host.service() : Store.service()
                       if (svc && host.selectedApp) svc.launchApp(host.selectedApp.id, true)
                       host.dismissIfUnpinned()
                     }
@@ -910,7 +909,7 @@ Item {
                       bordered: true
                       accent: host.accentCol
                       onClicked: {
-                        var svc = Store.service()
+                        var svc = host.service ? host.service() : Store.service()
                         if (svc && host.selectedApp) svc.launchAction(host.selectedApp.id, modelData.id)
                         host.dismissIfUnpinned()
                       }
@@ -930,7 +929,7 @@ Item {
                     verticalPadding: Style.space(5)
                     bordered: true
                     onClicked: {
-                      var svc = Store.service()
+                      var svc = host.service ? host.service() : Store.service()
                       if (svc && host.selectedApp) svc.checkUpdates(host.selectedApp.id, false)
                     }
                   }
@@ -948,7 +947,7 @@ Item {
                     verticalPadding: Style.space(5)
                     bordered: true
                     onClicked: {
-                      var svc = Store.service()
+                      var svc = host.service ? host.service() : Store.service()
                       if (svc) svc.openUrl(host.selectedReleaseUrl)
                       host.dismissIfUnpinned()
                     }
@@ -966,7 +965,7 @@ Item {
                     verticalPadding: Style.space(5)
                     bordered: true
                     onClicked: {
-                      var svc = Store.service()
+                      var svc = host.service ? host.service() : Store.service()
                       if (svc && host.selectedApp) svc.openFolder(host.selectedApp.file_path)
                       host.dismissIfUnpinned()
                     }
@@ -985,7 +984,7 @@ Item {
                     verticalPadding: Style.space(5)
                     bordered: true
                     onClicked: {
-                      var svc = Store.service()
+                      var svc = host.service ? host.service() : Store.service()
                       if (svc && host.selectedApp) svc.extractApp(host.selectedApp.id, host.selectedApp.name)
                       host.dismissIfUnpinned()
                     }
@@ -1003,7 +1002,7 @@ Item {
                     verticalPadding: Style.space(5)
                     bordered: true
                     onClicked: {
-                      var svc = Store.service()
+                      var svc = host.service ? host.service() : Store.service()
                       if (svc && host.selectedApp) svc.copyToClipboard("capsule launch " + host.selectedApp.id, "CLI command")
                     }
                   }
@@ -1021,7 +1020,7 @@ Item {
                     verticalPadding: Style.space(5)
                     bordered: true
                     onClicked: {
-                      var svc = Store.service()
+                      var svc = host.service ? host.service() : Store.service()
                       if (svc && host.selectedApp) svc.copyToClipboard(host.selectedApp.sha256, "SHA-256")
                     }
                   }
@@ -1039,7 +1038,7 @@ Item {
                     verticalPadding: Style.space(5)
                     bordered: true
                     onClicked: {
-                      var svc = Store.service()
+                      var svc = host.service ? host.service() : Store.service()
                       if (svc && host.selectedApp) svc.rollbackApp(host.selectedApp.id, host.selectedApp.name)
                     }
                   }
@@ -1056,7 +1055,7 @@ Item {
                     verticalPadding: Style.space(5)
                     bordered: true
                     onClicked: {
-                      var svc = Store.service()
+                      var svc = host.service ? host.service() : Store.service()
                       if (svc && host.selectedApp) {
                         svc.setHidden(host.selectedApp.id, host.selectedApp.name, !host.selectedApp.hidden)
                       }
@@ -1191,8 +1190,12 @@ Item {
                         host.armRemoval()
                       } else {
                         host.confirmRemoveId = ""
-                        var svc = Store.service()
-                        if (svc) svc.removeApp(host.selectedApp.id, host.selectedApp.name, true, null)
+                        if (host.removeApp) {
+                          host.removeApp(host.selectedApp.id, host.selectedApp.name, true, null)
+                        } else {
+                          var svc = host.service ? host.service() : Store.service()
+                          if (svc) svc.removeApp(host.selectedApp.id, host.selectedApp.name, true, null)
+                        }
                       }
                     }
                   }

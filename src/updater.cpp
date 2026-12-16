@@ -229,11 +229,14 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_github(
     return std::unexpected("invalid GitHub repository (expected owner/repo)");
   }
   bool use_list = src.allow_prereleases || (src.tag_prefix && !src.tag_prefix->empty());
+  bool bypass_etag = src.last_error && src.last_error->starts_with("no matching ");
+  std::optional<std::string_view> send_etag =
+      (src.etag && !bypass_etag) ? std::optional<std::string_view>(*src.etag) : std::nullopt;
   std::string api_url = use_list
                             ? ("https://api.github.com/repos/" + *src.repo + "/releases?per_page=25")
                             : ("https://api.github.com/repos/" + *src.repo + "/releases/latest");
   auto fetched = client.get_bytes(api_url,
-                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  send_etag,
                                   github_token,
                                   "application/vnd.github+json",
                                   kMaxMetadataBytes);
@@ -243,7 +246,25 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_github(
   std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
   auto json = Json::parse(sv);
   if (!json) return std::unexpected("failed parsing GitHub JSON: " + json.error());
-  return resolve_gh_like(client, parse_gh_releases(*json), src, arch, std::move(fetched->etag));
+  std::optional<std::string> latest_etag = fetched->etag;
+  auto res = resolve_gh_like(client, parse_gh_releases(*json), src, arch, std::move(fetched->etag));
+  if (res || use_list) return res;
+
+  // Some repositories publish a source-only / assetless latest release (or upload assets later).
+  // Fall back to the recent releases list so we resolve the newest stable release with a matching AppImage.
+  std::string list_url = "https://api.github.com/repos/" + *src.repo + "/releases?per_page=25";
+  auto list_fetched = client.get_bytes(list_url,
+                                       std::nullopt,
+                                       github_token,
+                                       "application/vnd.github+json",
+                                       kMaxMetadataBytes);
+  if (!list_fetched) return res;
+  std::string_view lsv(reinterpret_cast<const char*>(list_fetched->body.data()), list_fetched->body.size());
+  auto ljson = Json::parse(lsv);
+  if (!ljson) return res;
+  auto fallback = resolve_gh_like(client, parse_gh_releases(*ljson), src, arch, std::move(latest_etag));
+  if (fallback) return fallback;
+  return res;
 }
 
 std::expected<std::optional<ResolvedRelease>, std::string> resolve_forgejo(
@@ -255,8 +276,11 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_forgejo(
   while (!base.empty() && base.back() == '/') base.pop_back();
   std::string api_url = base + "/api/v1/repos/" + *src.repo + "/releases?limit=15";
 
+  bool bypass_etag = src.last_error && src.last_error->starts_with("no matching ");
+  std::optional<std::string_view> send_etag =
+      (src.etag && !bypass_etag) ? std::optional<std::string_view>(*src.etag) : std::nullopt;
   auto fetched = client.get_bytes(api_url,
-                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  send_etag,
                                   std::nullopt, std::nullopt, kMaxMetadataBytes);
   if (!fetched) return std::unexpected(fetched.error());
   if (fetched->not_modified) return std::nullopt;
@@ -281,8 +305,11 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
   }
   std::string api_url = base + "/api/v4/projects/" + encoded + "/releases?per_page=15";
 
+  bool bypass_etag = src.last_error && src.last_error->starts_with("no matching ");
+  std::optional<std::string_view> send_etag =
+      (src.etag && !bypass_etag) ? std::optional<std::string_view>(*src.etag) : std::nullopt;
   auto fetched = client.get_bytes(api_url,
-                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  send_etag,
                                   std::nullopt, std::nullopt, kMaxMetadataBytes);
   if (!fetched) return std::unexpected(fetched.error());
   if (fetched->not_modified) return std::nullopt;
@@ -332,13 +359,15 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
 std::expected<std::optional<ResolvedRelease>, std::string> resolve_zsync_src(
     const HttpClient& client, const UpdateSource& src) {
   if (!src.url || src.url->empty()) return std::unexpected("zsync source missing URL");
+  std::optional<std::string_view> send_etag =
+      src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt;
   auto fetched = client.get_bytes(*src.url,
-                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  send_etag,
                                   std::nullopt, std::nullopt, kMaxMetadataBytes);
   if (!fetched) return std::unexpected(fetched.error());
   if (fetched->not_modified) return std::nullopt;
 
-  auto ctrl = parse_zsync(fetched->body, fetched->final_url);
+  auto ctrl = parse_zsync(fetched->body, zsync_base_url(*src.url, fetched->final_url));
   if (!ctrl) return std::unexpected(ctrl.error());
   return ResolvedRelease{
       .version = "zsync-" + ctrl->sha1_hex.substr(0, 12),
@@ -353,8 +382,10 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_zsync_src(
 std::expected<std::optional<ResolvedRelease>, std::string> resolve_static_src(
     const HttpClient& client, const UpdateSource& src) {
   if (!src.url || src.url->empty()) return std::unexpected("static source missing URL");
+  std::optional<std::string_view> send_etag =
+      src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt;
   auto fetched = client.get_bytes(*src.url,
-                                  src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt,
+                                  send_etag,
                                   std::nullopt, std::nullopt, 0, true);
   if (!fetched) return std::unexpected(fetched.error());
   if (fetched->not_modified) return std::nullopt;

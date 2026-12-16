@@ -40,6 +40,7 @@ struct ZsyncDownloadReport {
   bool used_delta = false;
 };
 
+std::string_view zsync_base_url(std::string_view request_url, std::string_view final_url);
 std::expected<ZsyncControl, std::string> parse_zsync(std::span<const uint8_t> raw,
                                                      std::string_view zsync_url);
 std::expected<ZsyncControl, std::string> fetch_zsync_control(const HttpClient& client,

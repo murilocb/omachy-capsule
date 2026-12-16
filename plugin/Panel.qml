@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -115,6 +114,10 @@ Panel {
 
   property var unsubscribe: null
   property string fallbackListStdout: ""
+  property string fallbackActionStdout: ""
+  property string fallbackActionStderr: ""
+  property string fallbackActionKind: ""
+  property string fallbackActionLabel: ""
 
   readonly property color fg: Commons.Color.popups.text
   readonly property color fgDim: Util.alpha(Commons.Color.popups.text, 0.65)
@@ -320,9 +323,63 @@ Panel {
     editAutostart = !!prof.autostart
   }
 
+  function service() { return Store.service() }
+  function reportError(msg) { Store.setError(msg) }
+
+  function runFallbackAction(kind, label, cmd) {
+    if (cliMissing) return Store.setError(strings.t("service.requireCli"))
+    if (fallbackActionProc.running) return
+    console.warn("Capsule: service unavailable, running fallback action:", kind)
+    fallbackActionKind = kind
+    fallbackActionLabel = label
+    fallbackActionStdout = ""
+    fallbackActionStderr = ""
+    fallbackActionProc.exec(cmd)
+  }
+
+  function cleanupBackups() {
+    var svc = Store.service()
+    if (svc) svc.cleanupBackups()
+    else runFallbackAction("cleanup-backups", "backups", [capsuleBin, "--json", "cleanup-backups"])
+  }
+
+  function runDoctor(fix, refreshIcons) {
+    var svc = Store.service()
+    if (svc) svc.runDoctor(fix, refreshIcons)
+    else {
+      var args = [capsuleBin, "--json", "doctor"]
+      if (fix) args.push("--fix")
+      if (refreshIcons) args.push("--refresh-icons")
+      runFallbackAction("doctor", "library", args)
+    }
+  }
+
+  function removeApp(appId, appName, moveToTrash, dataDirs) {
+    var svc = Store.service()
+    if (svc) svc.removeApp(appId, appName, moveToTrash, dataDirs)
+    else {
+      var cleanDirs = []
+      if (dataDirs && typeof dataDirs.length === "number") {
+        for (var i = 0; i < dataDirs.length; i++) {
+          var p = String(dataDirs[i] || "").trim()
+          if (p) cleanDirs.push(p)
+        }
+      }
+      if (cleanDirs.length > 0 && cliOutdated) return Store.setError(strings.t("service.requireCli"))
+      var args = [capsuleBin, "--json", "remove", appId]
+      if (moveToTrash) args.push("--trash")
+      for (var j = 0; j < cleanDirs.length; j++) args.push("--data-dir", cleanDirs[j])
+      runFallbackAction("remove", appName || appId, args)
+    }
+  }
+
   function saveEditor(item) {
     var svc = Store.service()
-    if (!svc || !item) return
+    if (!item) return
+    if (!svc) {
+      console.warn("Capsule: service unavailable for saveEditor")
+      return Store.setError(strings.t("service.requireCli"))
+    }
     if (editSandbox && editWrapper.trim()) return Store.setError(strings.t("editor.conflict"))
     if (!Store.parseEnvText(editEnvText)) return Store.setError(strings.t("editor.badEnv"))
     var trimmedName = editDisplayName.trim()
@@ -398,7 +455,7 @@ Panel {
       svc.refreshList()
     } else if (!fallbackListProc.running) {
       fallbackListStdout = ""
-      fallbackListProc.command = [capsuleBin, "--json", "list", "--all"]
+      fallbackListProc.command = [capsuleBin, "--json", "list", "--all", "--summary"]
       fallbackListProc.running = true
     }
   }
@@ -520,9 +577,49 @@ Panel {
         return
       }
       var env = Store.parseEnvelope(root.fallbackListStdout)
-      if (code === 0 && env.ok && Array.isArray(env.data)) {
-        Store.setItems(env.data)
+      if (code === 0 && env.ok && env.data) {
+        if (Array.isArray(env.data.items)) Store.setItems(env.data.items, env.data)
+        else if (Array.isArray(env.data)) Store.setItems(env.data)
       }
+    }
+  }
+
+  Process {
+    id: fallbackActionProc
+    stdout: SplitParser {
+      onRead: function(line) { root.fallbackActionStdout += line + "\n" }
+    }
+    stderr: SplitParser {
+      onRead: function(line) {
+        var t = String(line || "").trim()
+        if (t) root.fallbackActionStderr = t
+      }
+    }
+    onExited: function(code) {
+      var env = Store.parseEnvelope(root.fallbackActionStdout)
+      var stderrTail = root.fallbackActionStderr
+      root.fallbackActionStdout = ""
+      root.fallbackActionStderr = ""
+      if (code === 0 && env.ok) {
+        if (root.fallbackActionKind === "cleanup-backups") {
+          var freed = env.data ? Store.formatBytes(env.data.freed_bytes || 0) : "0 B"
+          Store.setNotice(strings.t("service.freed").arg(freed))
+        } else if (root.fallbackActionKind === "remove") {
+          var cleaned = env.data && env.data.cleaned_data
+          Store.setNotice(strings.t(cleaned ? "service.cleaned" : "service.removed").arg(root.fallbackActionLabel))
+        } else if (root.fallbackActionKind === "doctor") {
+          var issCount = env.data ? (env.data.issues_count || 0) : 0
+          var fixCount = env.data ? (env.data.fixed_count || 0) : 0
+          var remCount = env.data ? (env.data.unfixable_count || 0) : 0
+          if (issCount === 0) Store.setNotice(strings.t("service.healthy"))
+          else Store.setNotice(strings.t("service.repaired").arg(String(fixCount)).arg(String(issCount)).arg(String(remCount)))
+        }
+      } else if (env.error) {
+        Store.setError(env.error)
+      } else {
+        Store.setError(stderrTail || strings.t("service.failed"))
+      }
+      root.requestRefresh()
     }
   }
 

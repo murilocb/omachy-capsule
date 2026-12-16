@@ -172,3 +172,166 @@ if ! HOME="$upwork/home" timeout 10s qs -p "$upwork/qs" --no-color >"$upwork/res
   echo "build-count=$(cat "$upwork/home/build-count" 2>/dev/null || echo missing)"
   exit 1
 fi
+
+# Regression: SettingsView Clear backups and ReviewView Trash + data (both with 0 folders
+# selected and with a selected data folder) must invoke the CLI cleanly through Service.qml.
+actwork="$work/actions"
+mkdir -p "$actwork/home/.local/bin" "$actwork/qs"
+for module in /usr/share/omarchy/shell/*; do
+  if [[ -d "$module" ]]; then ln -s "$module" "$actwork/qs/"; fi
+done
+cp -r "$repo/plugin" "$actwork/qs/"
+cat >"$actwork/home/.local/bin/capsule" <<'ACTCLI'
+#!/usr/bin/env bash
+set -eu
+echo "$*" >>"$HOME/actions.log"
+case "$*" in
+  "--json status --brief")
+    now_iso=$(date -u -d '5 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
+    echo '{"ok":true,"data":{"total":2,"updates_available":0,"cli_version":"'"$TEST_VERSION"'","last_checked_at":"'"$now_iso"'","settings":{"watch_folder":false,"auto_check_enabled":true,"check_interval_minutes":360}}}'
+    ;;
+  "--json list --all --summary")
+    bc=2; [[ -e "$HOME/backups_cleared" ]] && bc=0
+    echo '{"ok":true,"data":{"apps_total_bytes":1000,"backups_count":'"$bc"',"backups_total_bytes":500,"items":[{"id":"alpha","name":"Alpha"},{"id":"beta","name":"Beta"}]}}'
+    ;;
+  "--json cleanup-backups")
+    touch "$HOME/backups_cleared"
+    echo '{"ok":true,"data":{"removed_count":2,"freed_bytes":500}}'
+    ;;
+  "--json inspect-data alpha")
+    echo '{"ok":true,"data":{"app_id":"alpha","dirs":[],"total_bytes":0}}'
+    ;;
+  "--json inspect-data beta")
+    echo '{"ok":true,"data":{"app_id":"beta","dirs":[{"kind":"config","path":"/tmp/cfg/beta","size_bytes":42}],"total_bytes":42}}'
+    ;;
+  "--json remove alpha --trash")
+    echo '{"ok":true,"data":{"removed":"alpha","name":"Alpha","trashed":true,"cleaned_data":false}}'
+    ;;
+  "--json remove beta --trash --data-dir /tmp/cfg/beta")
+    echo '{"ok":true,"data":{"removed":"beta","name":"Beta","trashed":true,"cleaned_data":true}}'
+    ;;
+  *) exit 2 ;;
+esac
+ACTCLI
+chmod +x "$actwork/home/.local/bin/capsule"
+cat >"$actwork/qs/shell.qml" <<'QML'
+import QtQuick
+import QtQuick.Layouts
+import Quickshell
+import qs.Commons
+import qs.Ui
+import "plugin" as Cap
+import "plugin/lib/Store.js" as Store
+
+ShellRoot {
+  Cap.Service { id: svc }
+  QtObject {
+    id: host
+    property bool cliMissing: false
+    property bool cliOutdated: false
+    property string activeView: "settings"
+    property string setDir: "/tmp"
+    property string setInterval: "360"
+    property bool setAutoCheck: false
+    property bool setNotify: false
+    property bool setKeepBackup: true
+    property bool setSymlinks: true
+    property bool setWatchFolder: false
+    property real appsTotalBytes: 1000
+    property int backupsCount: 2
+    property real backupsTotalBytes: 500
+    property color fg: "#ffffff"
+    property color fgDim: "#aaaaaa"
+    property color accentCol: "#00ffaa"
+    property color urgentCol: "#ff5555"
+    property color borderHairline: "#333333"
+    property color subtleFill: "#111111"
+    property string fontFam: "sans-serif"
+    property string capsuleBin: svc.capsuleBin
+    function openView(v) { activeView = v }
+    function startFilePick(m, a, b) {}
+    function service() { return Store.service() }
+    function reportError(m) { Store.setError(m) }
+  }
+  Translations { id: cat; directory: Qt.resolvedUrl("plugin/i18n") }
+  Item {
+    width: 780; height: 550
+    ColumnLayout {
+      anchors.fill: parent
+      Cap.SettingsView { id: sv; host: host; catalog: cat }
+      Cap.ReviewView { id: rv; host: host; catalog: cat }
+    }
+  }
+  function findBtn(item, txt) {
+    if (!item) return null
+    if (item.text === txt && item.toString().indexOf("Button") >= 0) return item
+    var kids = item.children || []
+    for (var i = 0; i < kids.length; i++) {
+      var r = findBtn(kids[i], txt)
+      if (r) return r
+    }
+    return null
+  }
+  property int step: 0
+  Timer {
+    interval: 80
+    running: true
+    repeat: true
+    onTriggered: {
+      if (!svc.ready || Store.data.items.length === 0) return
+      if (step === 0) {
+        if (!Store.data.lastCheckedAt) { console.error("Missing lastCheckedAt from status --brief"); Qt.quit(); return }
+        var expectedDelay = Store.nextCheckDelayMs(Store.data.lastCheckedAt, 360, true)
+        if (expectedDelay < 300 * 60000) { console.error("Check timer fired too early:", expectedDelay); Qt.quit(); return }
+        step = 1
+        var cb = findBtn(sv, cat.t("settings.clearBackups"))
+        if (!cb) { console.error("Missing Clear backups button"); Qt.quit(); return }
+        cb.clicked()
+        return
+      }
+      if (step === 1) {
+        if (Store.data.backupsCount !== 0) return
+        step = 2
+        rv.begin("cleanup", "alpha", "Alpha")
+        return
+      }
+      if (step === 2) {
+        if (!rv.report || rv.report.app_id !== "alpha") return
+        var b0 = findBtn(rv, cat.t("menu.confirmRemove"))
+        if (!b0 || !b0.enabled) { console.error("Confirm button disabled with 0 folders"); Qt.quit(); return }
+        step = 3
+        b0.clicked()
+        return
+      }
+      if (step === 3) {
+        step = 4
+        rv.begin("cleanup", "beta", "Beta")
+        return
+      }
+      if (step === 4) {
+        if (!rv.report || rv.report.app_id !== "beta") return
+        rv.togglePath("/tmp/cfg/beta")
+        var b1 = findBtn(rv, cat.t("menu.confirmClean"))
+        if (!b1 || !b1.enabled) { console.error("Confirm button disabled with selected folder"); Qt.quit(); return }
+        step = 5
+        b1.clicked()
+        return
+      }
+      if (step === 5) {
+        if (Store.data.notice.indexOf("Beta") < 0) return
+        console.log("Capsule settings and review actions passed")
+        Qt.quit()
+      }
+    }
+  }
+}
+QML
+if ! HOME="$actwork/home" timeout 10s qs -p "$actwork/qs" --no-color >"$actwork/results" 2>&1 ||
+    ! grep -q 'Capsule settings and review actions passed' "$actwork/results" ||
+    ! grep -qx -- '--json cleanup-backups' "$actwork/home/actions.log" ||
+    ! grep -qx -- '--json remove alpha --trash' "$actwork/home/actions.log" ||
+    ! grep -qx -- '--json remove beta --trash --data-dir /tmp/cfg/beta' "$actwork/home/actions.log"; then
+  cat "$actwork/results"
+  cat "$actwork/home/actions.log" 2>/dev/null || true
+  exit 1
+fi

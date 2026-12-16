@@ -13,6 +13,7 @@ ColumnLayout {
   property string target: ""
   property string displayName: ""
   property string output: ""
+  property string errTail: ""
   property var report: null
   property var selected: []
   property bool includeLaunch: false
@@ -22,13 +23,32 @@ ColumnLayout {
   visible: !host.cliMissing && host.activeView === "review"
   spacing: Style.space(10)
 
+  function togglePath(path) {
+    var p = String(path || "")
+    if (!p) return
+    var next = []
+    var found = false
+    for (var i = 0; i < selected.length; i++) {
+      if (selected[i] === p) found = true
+      else next.push(selected[i])
+    }
+    if (!found) next.push(p)
+    selected = next
+  }
+
+  function reportErr(msg) {
+    if (host.reportError) host.reportError(msg)
+    else Store.setError(msg)
+  }
+
   function begin(mode, value, name) {
     if (inspect.running) return
-    if (host.cliMissing || host.cliOutdated) return Store.setError(catalog.t("service.requireCli"))
+    if (host.cliMissing || host.cliOutdated) return reportErr(catalog.t("service.requireCli"))
     importing = mode === "import"
     target = value
     displayName = name
     output = ""
+    errTail = ""
     report = null
     selected = []
     includeLaunch = false
@@ -115,13 +135,22 @@ ColumnLayout {
     stdout: SplitParser {
       onRead: function(line) { page.output += line + "\n" }
     }
+    stderr: SplitParser {
+      onRead: function(line) {
+        var t = String(line || "").trim()
+        if (t) page.errTail = t
+      }
+    }
     onExited: function(code) {
       var env = Store.parseEnvelope(page.output)
+      var stderrTail = page.errTail
+      page.output = ""
+      page.errTail = ""
       if (code === 0 && env.ok && env.data &&
           (page.importing ? !!env.data.sha256 : env.data.app_id === page.target)) {
         page.report = env.data
       } else {
-        Store.setError(env.error || page.catalog.t("service.failed"))
+        page.reportErr(env.error || stderrTail || page.catalog.t("service.failed"))
         page.host.openView(page.importing ? "settings" : "library")
       }
     }
@@ -183,25 +212,16 @@ ColumnLayout {
       }
       Repeater {
         model: page.report && !page.importing ? page.report.dirs : []
-        RowLayout {
+        Toggle {
           required property var modelData
           Layout.fillWidth: true
-          Text {
-            Layout.fillWidth: true
-            text: modelData.path + " · " + Store.formatBytes(modelData.size_bytes)
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-            color: page.host.fg
-            font.family: page.host.fontFam
-            font.pixelSize: Style.font.bodySmall
-          }
-          ToggleSwitch {
-            checked: page.selected.indexOf(modelData.path) >= 0
-            onToggled: {
-              var path = modelData.path
-              page.selected = checked ? page.selected.filter(function(p) { return p !== path }) : page.selected.concat([path])
-            }
-          }
+          label: modelData.path
+          description: (modelData.kind ? (String(modelData.kind) + " · ") : "") + Store.formatBytes(modelData.size_bytes)
+          checked: page.selected.indexOf(modelData.path) >= 0
+          foreground: page.host.fg
+          accent: page.host.urgentCol
+          titleSize: Style.font.bodySmall
+          onClicked: page.togglePath(modelData.path)
         }
       }
     }
@@ -224,16 +244,39 @@ ColumnLayout {
       onClicked: host.openView(page.importing ? "settings" : "library")
     }
     Button {
-      enabled: !!page.report && (page.importing || page.selected.length > 0)
-      text: page.importing ? catalog.t("review.apply") : catalog.t("menu.confirmClean")
+      enabled: !!page.report
+      opacity: enabled ? 1.0 : 0.45
+      text: page.importing
+        ? catalog.t("review.apply")
+        : (page.selected.length > 0 ? catalog.t("menu.confirmClean") : catalog.t("menu.confirmRemove"))
       foreground: page.importing ? host.accentCol : host.urgentCol
+      accent: page.importing ? host.accentCol : host.urgentCol
       bordered: true
       onClicked: {
-        var svc = Store.service()
-        if (!svc || !page.report) return
-        if (page.importing) svc.importLibrary(page.target, page.includeLaunch, page.report.sha256)
-        else svc.removeApp(page.target, page.displayName, true, page.selected)
+        if (!page.report) return
+        if (page.importing) {
+          var svc = host.service ? host.service() : Store.service()
+          if (!svc) {
+            console.warn("Capsule: service unavailable for import")
+            return page.reportErr(catalog.t("service.requireCli"))
+          }
+          svc.importLibrary(page.target, page.includeLaunch, page.report.sha256)
+        } else {
+          var dirs = []
+          for (var i = 0; i < page.selected.length; i++) dirs.push(String(page.selected[i]))
+          if (host.removeApp) {
+            host.removeApp(page.target, page.displayName, true, dirs)
+          } else {
+            var rsvc = host.service ? host.service() : Store.service()
+            if (!rsvc) {
+              console.warn("Capsule: service unavailable for remove")
+              return page.reportErr(catalog.t("service.requireCli"))
+            }
+            rsvc.removeApp(page.target, page.displayName, true, dirs)
+          }
+        }
         page.report = null
+        page.selected = []
         host.openView("library")
       }
     }

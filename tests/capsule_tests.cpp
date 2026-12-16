@@ -1091,6 +1091,40 @@ TEST_CASE(security_hardening_and_batch_queries) {
     std::ofstream(bad_bundle) << R"({"apps":[{"id":"demo","update_source":{"kind":"static","url":"http://insecure.example/a.AppImage"}}]})";
     EXPECT(run_cli({"import", bad_bundle.string()}, p, json).has_value());
     EXPECT(db.get_update_source("demo")->value().kind == "github");
+
+    // Multi-file backup cleanup (including rotated .prev.AppImage.next) clears all files and metadata
+    auto b1 = p.backups_dir() / "demo.prev.AppImage";
+    auto b2 = p.backups_dir() / "demo.prev.AppImage.next";
+    std::ofstream(b1) << "old1";
+    std::ofstream(b2) << "old2";
+    a.backup_path = b2.string();
+    db.upsert_app(a).value();
+    auto cleaned = cleanup_backups(p, db);
+    EXPECT(cleaned.has_value() && cleaned->removed_count == 2 && cleaned->freed_bytes == 8);
+    EXPECT(!fs::exists(b1) && !fs::exists(b2));
+    EXPECT(!db.get_app("demo")->value().backup_path.has_value());
+
+    // `status --brief` must expose `last_checked_at` so Service.qml preserves the 6h cadence across restarts
+    auto src_rec = db.get_update_source("demo")->value();
+    src_rec.last_checked_at = "2026-12-16T01:00:00Z";
+    db.upsert_update_source(src_rec).value();
+    std::ostringstream cap_out;
+    auto* old_buf = std::cout.rdbuf(cap_out.rdbuf());
+    bool status_json = false;
+    auto st_res = run_cli({"--json", "status", "--brief"}, p, status_json);
+    std::cout.rdbuf(old_buf);
+    EXPECT(st_res.has_value() && status_json);
+    auto st_parsed = Json::parse(cap_out.str());
+    EXPECT(st_parsed.has_value() && (*st_parsed)["data"]["last_checked_at"].as_string() == "2026-12-16T01:00:00Z");
+
+    // Cross-origin CDN or signed redirects must not corrupt relative URLs inside .zsync files
+    const std::string gh_zsync = "https://github.com/owner/app/releases/download/2.1/app-2.1.AppImage.zsync";
+    const std::string cdn_zsync = "https://release-assets.githubusercontent.com/github-production-release-asset/123/uuid?sp=r&sig=abc";
+    EXPECT(zsync_base_url(gh_zsync, cdn_zsync) == gh_zsync);
+    EXPECT(zsync_base_url("https://dl.example.com/v2/app.zsync", "https://dl.example.com/blob/uuid?sig=1") ==
+           "https://dl.example.com/v2/app.zsync");
+    EXPECT(zsync_base_url("https://dl.example.com/latest/app.zsync", "https://dl.example.com/v2/app.zsync") ==
+           "https://dl.example.com/v2/app.zsync");
   }
 }
 

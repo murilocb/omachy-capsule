@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -17,6 +16,17 @@ ColumnLayout {
   Layout.fillHeight: true
   visible: !host.cliMissing && host.activeView === "settings"
   spacing: Style.space(10)
+
+  function resolveService(actionName) {
+    var svc = host.service ? host.service() : Store.service()
+    if (!svc) {
+      console.warn("Capsule: service unavailable for", actionName)
+      var msg = catalog.t("service.requireCli")
+      if (host.reportError) host.reportError(msg)
+      else Store.setError(msg)
+    }
+    return svc
+  }
 
   Item {
     id: settingsScrollWrap
@@ -206,7 +216,8 @@ ColumnLayout {
               bordered: true
               accent: host.accentCol
               onClicked: {
-                var svc = Store.service()
+                if (host.runDoctor) { host.runDoctor(true, true); return }
+                var svc = settingsPage.resolveService("doctor")
                 if (svc) svc.runDoctor(true, true)
               }
             }
@@ -218,9 +229,11 @@ ColumnLayout {
               text: catalog.t("settings.clearBackups")
               fontSize: Style.font.bodySmall
               foreground: host.urgentCol
+              accent: host.urgentCol
               bordered: true
               onClicked: {
-                var svc = Store.service()
+                if (host.cleanupBackups) { host.cleanupBackups(); return }
+                var svc = settingsPage.resolveService("cleanup-backups")
                 if (svc) svc.cleanupBackups()
               }
             }
@@ -253,7 +266,7 @@ ColumnLayout {
             fontSize: Style.font.bodySmall
             bordered: true
             onClicked: {
-              var svc = Store.service()
+              var svc = settingsPage.resolveService("export")
               if (svc) svc.exportLibrary("", settingsPage.omitEnv)
             }
           }
@@ -274,7 +287,7 @@ ColumnLayout {
             fontSize: Style.font.bodySmall
             bordered: true
             onClicked: {
-              var svc = Store.service()
+              var svc = settingsPage.resolveService("sync-legacy")
               if (svc) svc.syncFolder(true)
             }
           }
@@ -310,7 +323,7 @@ ColumnLayout {
       accent: host.accentCol
       foreground: host.accentCol
       onClicked: {
-        var svc = Store.service()
+        var svc = settingsPage.resolveService("save-settings")
         if (svc) {
           svc.saveGlobalSettings({
             appimages_dir: host.setDir.trim(),

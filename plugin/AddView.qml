@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -238,7 +237,7 @@ Flickable {
         foreground: host.accentCol
         enabled: host.addSourceInput.trim().length > 0 && (host.canPreviewInput(host.addSourceInput) || host.addAllowUnverified)
         onClicked: {
-          var svc = Store.service()
+          var svc = host.service ? host.service() : Store.service()
           if (svc) {
             svc.integrateSource(host.addSourceInput.trim(), host.addInPlace, "", host.addAllowUnverified)
           }

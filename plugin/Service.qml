@@ -55,6 +55,7 @@ Item {
   property string checkStdout: ""
   property string syncStdout: ""
   property string actionStdout: ""
+  property string actionStderrTail: ""
   property string actionKind: ""
   property string actionLabel: ""
   property string buildOutputTail: ""
@@ -259,11 +260,18 @@ Item {
   }
 
   function removeApp(appId, appName, moveToTrash, dataDirs) {
-    var hasDirs = Array.isArray(dataDirs) && dataDirs.length > 0
+    var cleanDirs = []
+    if (dataDirs && typeof dataDirs.length === "number") {
+      for (var i = 0; i < dataDirs.length; i++) {
+        var p = String(dataDirs[i] || "").trim()
+        if (p) cleanDirs.push(p)
+      }
+    }
+    var hasDirs = cleanDirs.length > 0
     if (hasDirs && !cliCompatible) return Store.setError(strings.t("service.requireCli"))
     var args = [capsuleBin, "--json", "remove", appId]
     if (moveToTrash) args.push("--trash")
-    if (hasDirs) dataDirs.forEach(function(path) { args.push("--data-dir", path) })
+    for (var j = 0; j < cleanDirs.length; j++) args.push("--data-dir", cleanDirs[j])
     runAction("remove", appName || appId, args)
   }
 
@@ -391,7 +399,10 @@ Item {
   }
 
   function runAction(kind, label, cmd) {
-    if (!ready) return Store.setError(strings.t("service.requireCli"))
+    if (!ready) {
+      console.warn("Capsule runAction blocked (service not ready):", kind)
+      return Store.setError(strings.t("service.requireCli"))
+    }
     actionQueue.push({ kind: kind, label: label, cmd: cmd })
     pumpActionQueue()
   }
@@ -402,16 +413,18 @@ Item {
     actionKind = next.kind
     actionLabel = next.label
     actionStdout = ""
-    actionProc.command = next.cmd
-    actionProc.running = true
+    actionStderrTail = ""
+    actionProc.exec(next.cmd)
   }
 
   function armCheckTimer(initialDelay) {
     checkTimer.stop()
     var s = Store.data.settings
     if (!ready || !cliCompatible || !s || !s.auto_check_enabled) return
-    var mins = initialDelay ? 2 : Math.max(5, Number(s.check_interval_minutes || 360))
-    checkTimer.interval = mins * 60000
+    var delayMs = typeof Store.nextCheckDelayMs === "function"
+      ? Store.nextCheckDelayMs(Store.data.lastCheckedAt, s.check_interval_minutes, !!initialDelay)
+      : (initialDelay ? 2 : Math.max(5, Number(s.check_interval_minutes || 360))) * 60000
+    checkTimer.interval = delayMs
     checkTimer.restart()
   }
 
@@ -504,7 +517,9 @@ Item {
       root.listStdout = ""
       if (code === 0 && env.ok && env.data) {
         if (Array.isArray(env.data.items)) {
+          var hadLastChecked = Store.data.lastCheckedAt !== ""
           Store.setItems(env.data.items, env.data)
+          if (!hadLastChecked && Store.data.lastCheckedAt !== "") root.armCheckTimer(true)
           root.refreshSucceeded()
         } else if (Array.isArray(env.data)) {
           Store.setItems(env.data)
@@ -599,6 +614,7 @@ Item {
       var env = Store.parseEnvelope(root.checkStdout)
       root.checkStdout = ""
       if (env.ok && Array.isArray(env.data)) {
+        Store.setStatusMeta({ last_checked_at: new Date().toISOString() }, true)
         var checked = env.data.filter(function(r) { return r.status !== "no_source" })
         var errors = checked.filter(function(r) { return r.status === "error" })
         var updates = checked.filter(function(r) { return r.status === "update_available" })
@@ -669,9 +685,17 @@ Item {
     stdout: SplitParser {
       onRead: function(line) { root.actionStdout += line + "\n" }
     }
+    stderr: SplitParser {
+      onRead: function(line) {
+        var t = String(line || "").trim()
+        if (t) root.actionStderrTail = t
+      }
+    }
     onExited: function(code) {
       var env = Store.parseEnvelope(root.actionStdout)
+      var stderrTail = root.actionStderrTail
       root.actionStdout = ""
+      root.actionStderrTail = ""
       if (code === 0 && env.ok) {
         if (root.actionKind === "rollback") Store.setNotice(strings.t("service.reverted").arg(root.actionLabel))
         else if (root.actionKind === "remove") {
@@ -713,12 +737,15 @@ Item {
           Store.setNotice(strings.t("service.shown").arg(root.actionLabel))
         } else if (root.actionKind === "quit") Store.setNotice(strings.t("service.stopped").arg(root.actionLabel))
       } else if (env.error) {
+        console.warn("Capsule action failed:", root.actionKind, env.error)
         Store.setError(env.error)
-      } else if (code !== 0) {
-        Store.setError(strings.t("service.failed"))
+      } else if (code !== 0 || !env.ok) {
+        var failMsg = stderrTail || strings.t("service.failed")
+        console.warn("Capsule action exited:", root.actionKind, "code=", code, failMsg)
+        Store.setError(failMsg)
       }
       if (root.actionQueue.length > 0) {
-        root.pumpActionQueue()
+        Qt.callLater(root.pumpActionQueue)
       } else {
         root.refreshList()
       }
@@ -792,6 +819,8 @@ Item {
     restartWatcher = false
     watchProc.running = false
     buildProc.running = false
+    actionQueue = []
+    actionProc.running = false
     resetTransient()
     Store.unregisterService(root)
   }

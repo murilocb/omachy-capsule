@@ -157,7 +157,7 @@
   "review.launch": "Also restore launch profiles",
   "review.warning": "Only for trusted files. Profiles may run commands at login and change environment variables.",
   "review.dirs": "Check each path. Name matches can include folders used by other apps.",
-  "review.none": "No matching folders. Use regular removal to trash only the app.",
+  "review.none": "No matching app data folders found. Confirm below to trash only the app.",
   "review.loading": "Reading…",
   "service.failed": "Capsule command failed",
   "service.requireCli": "Install the matching Capsule CLI first.",

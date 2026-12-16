@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sys/file.h>
+#include <thread>
 #include <utility>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -115,7 +116,16 @@ std::expected<AppLock, std::string> AppLock::acquire(const Paths& paths, std::st
   // Maintenance takes the exclusive side of the same gate as all per-app operations.
   AppLock lock;
   lock.gate_ = ::open(paths.locks_dir().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (lock.gate_ < 0 || ::flock(lock.gate_, (app_id.empty() ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0)
+  if (lock.gate_ < 0)
+    return std::unexpected("Capsule library is busy, retry after current operations finish");
+  const int gate_op = (app_id.empty() ? LOCK_EX : LOCK_SH) | LOCK_NB;
+  bool gate_ok = false;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    if (::flock(lock.gate_, gate_op) == 0) { gate_ok = true; break; }
+    if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) break;
+    if (attempt < 4) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  if (!gate_ok)
     return std::unexpected("Capsule library is busy, retry after current operations finish");
   if (app_id.empty()) return lock;
   auto lp = paths.lock_path_for(app_id);
@@ -1100,12 +1110,17 @@ std::expected<BackupCleanupReport, std::string> cleanup_backups(const Paths& pat
   std::error_code ec;
 
   if (fs::is_directory(paths.backups_dir(), ec)) {
+    std::vector<fs::path> candidates;
     for (const auto& entry : fs::directory_iterator(paths.backups_dir(), ec)) {
       if (!fs::is_regular_file(entry.symlink_status(ec))) continue;
       auto contained = ensure_contained(entry.path(), paths.backups_dir());
       if (!contained || !fs::is_regular_file(*contained, ec)) continue;
-      uint64_t sz = fs::file_size(*contained, ec);
-      if (ec || !fs::remove(*contained, ec)) return std::unexpected("cannot clear backup: " + contained->string());
+      candidates.push_back(std::move(*contained));
+    }
+    for (const auto& file : candidates) {
+      ec.clear();
+      uint64_t sz = fs::file_size(file, ec);
+      if (ec || !fs::remove(file, ec)) return std::unexpected("cannot clear backup: " + file.string());
       ++rep.removed_count;
       rep.freed_bytes += sz;
     }
@@ -1114,6 +1129,7 @@ std::expected<BackupCleanupReport, std::string> cleanup_backups(const Paths& pat
   auto apps = db.list_apps(true);
   if (!apps) return std::unexpected(apps.error());
   for (const auto& a : *apps) {
+    ec.clear();
     if (a.backup_path && !fs::exists(*a.backup_path, ec) && !ec) {
       if (auto ok = db.clear_backup_metadata(a.id); !ok) return std::unexpected(ok.error());
     }

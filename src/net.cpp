@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <curl/curl.h>
 #include <fstream>
 #include <mutex>
@@ -131,6 +132,8 @@ struct HeaderState {
   std::optional<std::string> location;
   std::optional<std::string> last_modified;
   std::optional<uint64_t> content_length;
+  std::optional<std::string> ratelimit_remaining;
+  std::optional<int64_t> ratelimit_reset;
 };
 
 size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
@@ -147,6 +150,12 @@ size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
     else if (key == "content-length" && !val.empty()) {
       try {
         st->content_length = std::stoull(val);
+      } catch (...) {}
+    } else if (key == "x-ratelimit-remaining" && !val.empty()) {
+      st->ratelimit_remaining = val;
+    } else if (key == "x-ratelimit-reset" && !val.empty()) {
+      try {
+        st->ratelimit_reset = std::stoll(val);
       } catch (...) {}
     }
   }
@@ -432,6 +441,22 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
       continue;
     }
     if (status < 200 || status >= 300) {
+      if ((status == 403 || status == 429) && headers.ratelimit_remaining && *headers.ratelimit_remaining == "0") {
+        bool is_github = (get_url_host(current) == "api.github.com");
+        std::string msg = is_github ? "GitHub API rate limit reached" : "API rate limit reached";
+        std::string detail;
+        if (headers.ratelimit_reset) {
+          int64_t now = static_cast<int64_t>(std::time(nullptr));
+          int64_t wait_min = (*headers.ratelimit_reset > now) ? ((*headers.ratelimit_reset - now + 59) / 60) : 1;
+          detail = "resets in " + std::to_string(wait_min) + "m";
+        }
+        if (is_github) {
+          if (!detail.empty()) detail += "; ";
+          detail += "set GITHUB_TOKEN to raise limit";
+        }
+        if (!detail.empty()) msg += " (" + detail + ")";
+        return std::unexpected(std::move(msg));
+      }
       return std::unexpected("HTTP " + std::to_string(status) + " fetching " + current);
     }
 

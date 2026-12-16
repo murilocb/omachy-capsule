@@ -68,21 +68,22 @@ std::optional<std::string> match_pid_to_app(
     std::string& env_buf) {
   std::error_code ec;
   fs::path exe = fs::read_symlink(proc_dir / "exe", ec);
+  fs::path clean_exe;
   if (!ec) {
     std::string exe_str = exe.string();
     constexpr std::string_view kDel = " (deleted)";
     if (exe_str.ends_with(kDel)) exe_str.resize(exe_str.size() - kDel.size());
-    fs::path clean_exe(exe_str);
+    clean_exe = fs::path(exe_str);
 
     if (auto it = by_canonical.find(clean_exe); it != by_canonical.end()) {
       return it->second;
     }
-    for (const auto& [mp, id] : mount_to_app) {
-      if (path_starts_with(clean_exe, mp)) return id;
-    }
   }
 
   // Fast bounded POSIX read of /proc/<pid>/environ (avoids stream overhead across hundreds of PIDs).
+  // Check APPIMAGE= before falling back to basename-only FUSE mount matching so two different
+  // AppImage files sharing a filename never cross-match each other.
+  bool saw_appimage_env = false;
   constexpr size_t kMaxEnvironBytes = 128 * 1024;
   int fd = ::open((proc_dir / "environ").c_str(), O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
@@ -101,6 +102,7 @@ std::optional<std::string> match_pid_to_app(
         std::string_view entry = (end == std::string::npos) ? std::string_view(env_buf).substr(pos)
                                                             : std::string_view(env_buf).substr(pos, end - pos);
         if (entry.starts_with("APPIMAGE=")) {
+          saw_appimage_env = true;
           fs::path ap(std::string(entry.substr(9)));
           if (auto it = by_canonical.find(ap); it != by_canonical.end()) return it->second;
           fs::path canon = fs::canonical(ap, ec);
@@ -111,6 +113,12 @@ std::optional<std::string> match_pid_to_app(
         if (end == std::string::npos) break;
         pos = end + 1;
       }
+    }
+  }
+
+  if (!saw_appimage_env && !clean_exe.empty()) {
+    for (const auto& [mp, id] : mount_to_app) {
+      if (path_starts_with(clean_exe, mp)) return id;
     }
   }
   return std::nullopt;

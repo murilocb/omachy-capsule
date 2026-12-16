@@ -339,6 +339,25 @@ function dirnameOf(path) {
   return idx > 0 ? s.slice(0, idx) : s
 }
 
+var MAX_TIMER_MS = 2147483647
+
+function nextCheckDelayMs(lastCheckedAt, intervalMinutes, initialDelay, nowMs) {
+  var mins = Number(intervalMinutes)
+  if (!isFinite(mins) || mins <= 0) mins = 360
+  mins = Math.max(5, mins)
+  var intervalMs = Math.min(MAX_TIMER_MS, Math.round(mins * 60000))
+  if (!initialDelay) return intervalMs
+  var startupGraceMs = 2 * 60000
+  if (!lastCheckedAt) return startupGraceMs
+  var lastTs = Date.parse(String(lastCheckedAt))
+  if (!isFinite(lastTs)) return startupGraceMs
+  var now = (typeof nowMs === "number" && isFinite(nowMs)) ? nowMs : Date.now()
+  var elapsed = now - lastTs
+  if (elapsed < 0) return intervalMs
+  if (elapsed >= intervalMs) return startupGraceMs
+  return Math.min(MAX_TIMER_MS, Math.max(60000, Math.round(intervalMs - elapsed)))
+}
+
 function formatRelativeTime(isoStr) {
   if (!isoStr) return ""
   var ts = Date.parse(String(isoStr))
