@@ -27,6 +27,8 @@ Item {
   property bool noBackup: false
   property bool updateErrorSeen: false
   property string updateStderrTail: ""
+  property string updateBatchError: ""
+  property string actionBatchError: ""
   property var shell: null
   property var manifest: null
   onManifestChanged: {
@@ -184,6 +186,9 @@ Item {
       usedDelta: false,
       message: "Queued..."
     })
+    if (!updateProc.running && updateQueue.length === 0 && currentUpdateId === "") {
+      updateBatchError = ""
+    }
     updateQueue.push({ id: appId, allowUnverified: !!allowUnverified })
     pumpUpdateQueue()
   }
@@ -402,6 +407,9 @@ Item {
     if (!ready) {
       console.warn("Capsule runAction blocked (service not ready):", kind)
       return Store.setError(strings.t("service.requireCli"))
+    }
+    if (!actionProc.running && actionQueue.length === 0) {
+      actionBatchError = ""
     }
     actionQueue.push({ kind: kind, label: label, cmd: cmd })
     pumpActionQueue()
@@ -656,11 +664,13 @@ Item {
             })
           } else if (ev.event === "error" && ev.message) {
             root.updateErrorSeen = true
+            root.updateBatchError = ev.message
             Store.setError(ev.message)
           } else if (ev.ok && ev.data && ev.data.updated && ev.data.updated.length) {
             root.noBackup = ev.data.updated[0].backup_saved === false
           } else if (ev.ok === false && ev.error) {
             root.updateErrorSeen = true
+            root.updateBatchError = ev.error
             Store.setError(ev.error)
           }
         } catch (e) {}
@@ -671,10 +681,15 @@ Item {
       root.currentUpdateId = ""
       Store.setJobProgress(doneId, null)
       if (code === 0) {
-        Store.setNotice(strings.t(root.noBackup ? "service.noBackup" : "service.updated").arg(doneId))
+        if (root.updateBatchError === "") {
+          Store.setNotice(strings.t(root.noBackup ? "service.noBackup" : "service.updated").arg(doneId))
+        }
       } else if (!root.updateErrorSeen) {
-        Store.setError(root.updateStderrTail || strings.t("service.failed"))
+        var uerr = root.updateStderrTail || strings.t("service.failed")
+        root.updateBatchError = uerr
+        Store.setError(uerr)
       }
+      if (root.updateQueue.length === 0) root.updateBatchError = ""
       root.refreshList()
       root.pumpUpdateQueue()
     }
@@ -697,56 +712,62 @@ Item {
       root.actionStdout = ""
       root.actionStderrTail = ""
       if (code === 0 && env.ok) {
-        if (root.actionKind === "rollback") Store.setNotice(strings.t("service.reverted").arg(root.actionLabel))
+        var notice = ""
+        if (root.actionKind === "rollback") notice = strings.t("service.reverted").arg(root.actionLabel)
         else if (root.actionKind === "remove") {
           var cleaned = env.data && env.data.cleaned_data
-          Store.setNotice(strings.t(cleaned ? "service.cleaned" : "service.removed").arg(root.actionLabel))
+          notice = strings.t(cleaned ? "service.cleaned" : "service.removed").arg(root.actionLabel)
         } else if (root.actionKind === "extract") {
           var outDir = env.data && env.data.output_dir ? String(env.data.output_dir) : ""
           if (outDir) Quickshell.execDetached(["xdg-open", outDir])
-          Store.setNotice(strings.t("service.extracted").arg(root.actionLabel))
+          notice = strings.t("service.extracted").arg(root.actionLabel)
         } else if (root.actionKind === "doctor") {
           var issCount = env.data ? (env.data.issues_count || 0) : 0
           var fixCount = env.data ? (env.data.fixed_count || 0) : 0
           var remCount = env.data ? (env.data.unfixable_count || 0) : 0
-          if (issCount === 0) Store.setNotice(strings.t("service.healthy"))
-          else Store.setNotice(strings.t("service.repaired").arg(String(fixCount)).arg(String(issCount)).arg(String(remCount)))
-        } else if (root.actionKind === "integrate") Store.setNotice(strings.t("service.integrated").arg(env.data && env.data.name ? env.data.name : root.actionLabel))
-        else if (root.actionKind === "save-source" || root.actionKind === "save-config") Store.setNotice(strings.t("service.saved").arg(root.actionLabel))
+          if (issCount === 0) notice = strings.t("service.healthy")
+          else notice = strings.t("service.repaired").arg(String(fixCount)).arg(String(issCount)).arg(String(remCount))
+        } else if (root.actionKind === "integrate") notice = strings.t("service.integrated").arg(env.data && env.data.name ? env.data.name : root.actionLabel)
+        else if (root.actionKind === "save-source" || root.actionKind === "save-config") notice = strings.t("service.saved").arg(root.actionLabel)
         else if (root.actionKind === "save-settings") {
           if (env.data) root.applySettings(env.data, false)
-          Store.setNotice(strings.t("service.settings"))
+          notice = strings.t("service.settings")
         } else if (root.actionKind === "cleanup-backups") {
           var freed = env.data ? Store.formatBytes(env.data.freed_bytes || 0) : "0 B"
-          Store.setNotice(strings.t("service.freed").arg(freed))
+          notice = strings.t("service.freed").arg(freed)
         } else if (root.actionKind === "export") {
-          Store.setNotice(strings.t("service.exported").arg(env.data && env.data.output ? env.data.output : root.actionLabel))
+          notice = strings.t("service.exported").arg(env.data && env.data.output ? env.data.output : root.actionLabel)
         } else if (root.actionKind === "import") {
           var rest = env.data && env.data.restored ? env.data.restored.length : 0
           root.loadSettings()
-          if (!root.reportErrors(env.data)) Store.setNotice(strings.t("service.imported").arg(String(rest)))
+          if (root.reportErrors(env.data)) root.actionBatchError = Store.data.error
+          else notice = strings.t("service.imported").arg(String(rest))
         } else if (root.actionKind === "set-icon") {
-          Store.setNotice(strings.t("service.icon").arg(root.actionLabel))
+          notice = strings.t("service.icon").arg(root.actionLabel)
         } else if (root.actionKind === "reset-icon") {
-          Store.setNotice(strings.t("service.reset").arg(root.actionLabel))
+          notice = strings.t("service.reset").arg(root.actionLabel)
         } else if (root.actionKind === "rename") {
-          Store.setNotice(strings.t("service.renamed").arg(env.data && env.data.name ? env.data.name : root.actionLabel))
+          notice = strings.t("service.renamed").arg(env.data && env.data.name ? env.data.name : root.actionLabel)
         } else if (root.actionKind === "hide") {
-          Store.setNotice(strings.t("service.hidden").arg(root.actionLabel))
+          notice = strings.t("service.hidden").arg(root.actionLabel)
         } else if (root.actionKind === "unhide") {
-          Store.setNotice(strings.t("service.shown").arg(root.actionLabel))
-        } else if (root.actionKind === "quit") Store.setNotice(strings.t("service.stopped").arg(root.actionLabel))
+          notice = strings.t("service.shown").arg(root.actionLabel)
+        } else if (root.actionKind === "quit") notice = strings.t("service.stopped").arg(root.actionLabel)
+        if (notice && root.actionBatchError === "") Store.setNotice(notice)
       } else if (env.error) {
         console.warn("Capsule action failed:", root.actionKind, env.error)
+        root.actionBatchError = env.error
         Store.setError(env.error)
       } else if (code !== 0 || !env.ok) {
         var failMsg = stderrTail || strings.t("service.failed")
         console.warn("Capsule action exited:", root.actionKind, "code=", code, failMsg)
+        root.actionBatchError = failMsg
         Store.setError(failMsg)
       }
       if (root.actionQueue.length > 0) {
         Qt.callLater(root.pumpActionQueue)
       } else {
+        root.actionBatchError = ""
         root.refreshList()
       }
     }
@@ -820,6 +841,8 @@ Item {
     watchProc.running = false
     buildProc.running = false
     actionQueue = []
+    actionBatchError = ""
+    updateBatchError = ""
     actionProc.running = false
     resetTransient()
     Store.unregisterService(root)

@@ -10,6 +10,7 @@
 #include "watcher.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -212,7 +213,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
 
     if (target.starts_with("https://") || target.starts_with("http://"))
       return std::unexpected("preview is only available for local files or repositories");
-    fs::path file(target);
+    fs::path file = expand_tilde(target, paths.home_dir);
     auto extracted = extract_metadata(file);
     if (!extracted) return std::unexpected(extracted.error());
     auto preview = extracted->to_preview(file);
@@ -435,7 +436,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       opts.download_name = fname;
       local_path = tmp_path;
     } else {
-      local_path = fs::path(source);
+      local_path = expand_tilde(source, paths.home_dir);
     }
 
     auto rec = integrate_appimage(paths, db, local_path, opts);
@@ -839,7 +840,9 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         size_t eq = v->find('=');
         if (eq == std::string::npos || eq == 0) return std::unexpected("invalid --env (expected KEY=VALUE)");
-        prof.env[v->substr(0, eq)] = v->substr(eq + 1);
+        std::string key = v->substr(0, eq);
+        if (!is_valid_env_key(key)) return std::unexpected("invalid environment variable name: " + key);
+        prof.env[std::move(key)] = v->substr(eq + 1);
         mutated = true;
       } else if (a == "--unset-env") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
@@ -893,7 +896,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
 
   if (cmd == "set-icon") {
     if (args.size() < 3) return std::unexpected("usage: capsule set-icon <TARGET> <IMAGE_PATH>");
-    auto rec = set_app_custom_icon(paths, db, args[1], fs::path(args[2]));
+    auto rec = set_app_custom_icon(paths, db, args[1], expand_tilde(args[2], paths.home_dir));
     if (!rec) return std::unexpected(rec.error());
     if (json) print_json_ok(rec->to_json());
     else std::cout << "Updated icon for " << rec->name << " -> " << rec->icon_path.value_or("") << "\n";
@@ -1141,7 +1144,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         Settings s = *cur_s;
         if (auto b = sj->get_bool("auto_check_enabled")) s.auto_check_enabled = *b;
         if (auto n = sj->get_int("check_interval_minutes"); n && *n >= 5) {
-          s.check_interval_minutes = std::clamp(static_cast<uint32_t>(*n), 5u, 10080u);
+          s.check_interval_minutes = static_cast<uint32_t>(std::clamp<int64_t>(*n, 5, 10080));
         }
         if (auto b = sj->get_bool("move_on_integrate")) s.move_on_integrate = *b;
         if (auto b = sj->get_bool("keep_backup")) s.keep_backup = *b;
@@ -1342,13 +1345,13 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         s.appimages_dir = *v; mutated = true;
       } else if (a == "--interval") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
-        try {
-          uint32_t n = static_cast<uint32_t>(std::stoul(*v));
-          s.check_interval_minutes = std::clamp(n, 5u, 10080u);
-          mutated = true;
-        } catch (...) {
+        uint64_t n = 0;
+        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (res.ec != std::errc{} || res.ptr != v->data() + v->size()) {
           return std::unexpected("invalid --interval value: " + *v);
         }
+        s.check_interval_minutes = static_cast<uint32_t>(std::clamp<uint64_t>(n, 5, 10080));
+        mutated = true;
       } else if (a == "--auto-check" || a == "--move-on-integrate" || a == "--keep-backup" ||
                  a == "--create-symlinks" || a == "--watch-folder" || a == "--notify-updates") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());

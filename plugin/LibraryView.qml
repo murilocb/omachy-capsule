@@ -373,7 +373,9 @@ Item {
                   anchors.fill: parent
                   anchors.margins: Style.space(3)
                   visible: !!modelData.icon_path && status === Image.Ready
-                  source: modelData.icon_path ? ("file://" + modelData.icon_path) : ""
+                  source: modelData.icon_path
+                    ? ("file://" + modelData.icon_path + (modelData.updated_at ? ("?v=" + modelData.updated_at) : ""))
+                    : ""
                   fillMode: Image.PreserveAspectFit
                   asynchronous: true
                   smooth: true
@@ -577,7 +579,9 @@ Item {
               anchors.fill: parent
               anchors.margins: Style.space(5)
               visible: host.selectedApp && !!host.selectedApp.icon_path && status === Image.Ready
-              source: (host.selectedApp && host.selectedApp.icon_path) ? ("file://" + host.selectedApp.icon_path) : ""
+              source: (host.selectedApp && host.selectedApp.icon_path)
+                ? ("file://" + host.selectedApp.icon_path + (host.selectedApp.updated_at ? ("?v=" + host.selectedApp.updated_at) : ""))
+                : ""
               fillMode: Image.PreserveAspectFit
               asynchronous: true
               smooth: true

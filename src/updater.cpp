@@ -182,28 +182,34 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gh_like(
       }
     }
 
-    // 3. Companion SHA256SUMS / *.sha256
+    // 3. Companion SHA256SUMS / *.sha256 (try exact per-asset files before generic sums)
     std::string chosen_low = to_lower_ascii(chosen.name);
+    std::vector<const ReleaseAssetCandidate*> sum_assets;
     for (const auto& a : rel.assets) {
       std::string l = to_lower_ascii(a.name);
-      if (l == "sha256sums" || l == "sha256sums.txt" || l == chosen_low + ".sha256" ||
-          l == chosen_low + ".sha256sum" || l.ends_with("sha256sums.txt")) {
-        auto fetched = client.get_bytes(a.url, std::nullopt, std::nullopt, std::nullopt, 512 * 1024);
-        if (fetched && !fetched->not_modified) {
-          std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
-          if (auto found_sha = parse_sha256sums_for_file(sv, chosen.name); found_sha) {
-            return ResolvedRelease{
-                .version = rel.tag_name,
-                .asset_name = chosen.name,
-                .download_url = chosen.url,
-                .size = chosen.size,
-                .digest = "sha256:" + *found_sha,
-                .verification = "sha256sums",
-                .etag = std::move(etag),
-            };
-          }
+      if (l == chosen_low + ".sha256" || l == chosen_low + ".sha256sum") {
+        sum_assets.insert(sum_assets.begin(), &a);
+      } else if (l == "sha256sums" || l == "sha256sums.txt" || l.ends_with("sha256sums.txt")) {
+        sum_assets.push_back(&a);
+      }
+    }
+    size_t tried_sums = 0;
+    for (const auto* a : sum_assets) {
+      if (tried_sums++ >= 4) break;
+      auto fetched = client.get_bytes(a->url, std::nullopt, std::nullopt, std::nullopt, 512 * 1024);
+      if (fetched && !fetched->not_modified) {
+        std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
+        if (auto found_sha = parse_sha256sums_for_file(sv, chosen.name); found_sha) {
+          return ResolvedRelease{
+              .version = rel.tag_name,
+              .asset_name = chosen.name,
+              .download_url = chosen.url,
+              .size = chosen.size,
+              .digest = "sha256:" + *found_sha,
+              .verification = "sha256sums",
+              .etag = std::move(etag),
+          };
         }
-        break;
       }
     }
 

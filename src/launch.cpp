@@ -161,6 +161,8 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
         "--dev-bind", "/dev", "/dev",
         "--tmpfs", "/tmp",
     });
+    if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
+    if (fs::exists("/sbin", ec)) argv.insert(argv.end(), {"--ro-bind", "/sbin", "/sbin"});
     if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
     if (fs::exists("/sys", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys", "/sys"});
     if (const char* rtd = std::getenv("XDG_RUNTIME_DIR"); rtd && fs::exists(rtd, ec)) {

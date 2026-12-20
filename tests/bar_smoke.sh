@@ -210,6 +210,13 @@ case "$*" in
   "--json remove beta --trash --data-dir /tmp/cfg/beta")
     echo '{"ok":true,"data":{"removed":"beta","name":"Beta","trashed":true,"cleaned_data":true}}'
     ;;
+  "--json source alpha --kind github --repo bad --url  --glob  --tag-prefix  --prereleases false --allow-unverified false")
+    echo '{"ok":false,"error":"invalid repository format (expected owner/repo): bad"}'
+    exit 1
+    ;;
+  "--json config alpha --args  --env-clear --wrapper  --hidpi auto --wayland auto --gamemode false --mangohud false --sandbox false --extract-and-run false --autostart false")
+    echo '{"ok":true,"data":{"app_id":"alpha"}}'
+    ;;
   *) exit 2 ;;
 esac
 ACTCLI
@@ -319,6 +326,19 @@ ShellRoot {
       }
       if (step === 5) {
         if (Store.data.notice.indexOf("Beta") < 0) return
+        step = 6
+        // Verify a failed queued action (saveSource) is not masked by a subsequent succeeding saveConfig
+        svc.saveSource("alpha", "Alpha", { kind: "github", repo: "bad" })
+        svc.saveConfig("alpha", "Alpha", { args: "", envText: "", wrapper: "", hidpi: "auto", wayland: "auto" })
+        return
+      }
+      if (step === 6) {
+        if (svc.actionQueue.length > 0 || svc.actionBatchError !== "") return
+        if (Store.data.error.indexOf("invalid repository format") < 0 || Store.data.notice !== "") {
+          console.error("Batch error was masked:", Store.data.error, Store.data.notice)
+          Qt.quit()
+          return
+        }
         console.log("Capsule settings and review actions passed")
         Qt.quit()
       }
@@ -330,7 +350,8 @@ if ! HOME="$actwork/home" timeout 10s qs -p "$actwork/qs" --no-color >"$actwork/
     ! grep -q 'Capsule settings and review actions passed' "$actwork/results" ||
     ! grep -qx -- '--json cleanup-backups' "$actwork/home/actions.log" ||
     ! grep -qx -- '--json remove alpha --trash' "$actwork/home/actions.log" ||
-    ! grep -qx -- '--json remove beta --trash --data-dir /tmp/cfg/beta' "$actwork/home/actions.log"; then
+    ! grep -qx -- '--json remove beta --trash --data-dir /tmp/cfg/beta' "$actwork/home/actions.log" ||
+    ! grep -q -- '^--json config alpha ' "$actwork/home/actions.log"; then
   cat "$actwork/results"
   cat "$actwork/home/actions.log" 2>/dev/null || true
   exit 1

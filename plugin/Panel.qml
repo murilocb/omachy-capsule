@@ -48,7 +48,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.5.2"
+  property string expectedVersion: "0.5.3"
   property string noticeText: ""
   property string errorText: ""
 
@@ -247,8 +247,9 @@ Panel {
     if (typeof Store.canPreview === "function") return Store.canPreview(raw)
     var input = String(raw || "").trim()
     if (!/^https?:\/\//i.test(input)) return input.length > 0
-    return /^https:\/\/((?:www\.)?github\.com|gitlab\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+(?:\/releases)?\/?(?:[?#].*)?$/i.test(input)
-      && !/\.(appimage|zsync)(?:[?#]|$)/i.test(input)
+    if (/\.(appimage|zsync)(?:[?#]|$)/i.test(input)) return false
+    if (/\/releases\/download(?:\/|$)/i.test(input)) return false
+    return /^https:\/\/((?:www\.)?github\.com|gitlab\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+(?:\/(?:-\/)?releases(?:\/(?:latest|tag\/[^/?#]+))?)?\/?(?:[?#].*)?$/i.test(input)
   }
 
   function syncFromStore() {
@@ -276,7 +277,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.5.2"
+    expectedVersion = Store.data.expectedVersion || "0.5.3"
     if (noticeText !== Store.data.notice) {
       noticeText = Store.data.notice || ""
       if (noticeText) noticeClearTimer.restart()

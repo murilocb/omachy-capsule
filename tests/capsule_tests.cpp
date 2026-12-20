@@ -1125,6 +1125,66 @@ TEST_CASE(security_hardening_and_batch_queries) {
            "https://dl.example.com/v2/app.zsync");
     EXPECT(zsync_base_url("https://dl.example.com/latest/app.zsync", "https://dl.example.com/v2/app.zsync") ==
            "https://dl.example.com/v2/app.zsync");
+
+    // Tilde expansion works in preview, integrate, and set-icon; invalid --env keys are rejected
+    fs::path tilde_file = p.home_dir / "Downloads" / "tilde.AppImage";
+    fs::create_directories(tilde_file.parent_path());
+    write_synthetic_elf64(tilde_file, {65, 73, 2}, "DWARFS01", std::nullopt);
+    EXPECT(run_cli({"preview", "~/Downloads/tilde.AppImage"}, p, json).has_value());
+    EXPECT(run_cli({"integrate", "~/Downloads/tilde.AppImage", "--in-place"}, p, json).has_value());
+    fs::path tilde_icon = p.home_dir / "Downloads" / "tilde.png";
+    auto png = make_minimal_png(64, 64, false);
+    {
+      std::ofstream pf(tilde_icon, std::ios::binary);
+      pf.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    }
+    EXPECT(run_cli({"set-icon", "tilde", "~/Downloads/tilde.png"}, p, json).has_value());
+    EXPECT(!run_cli({"config", "tilde", "--env", "BAD-KEY=1"}, p, json).has_value());
+    EXPECT(run_cli({"config", "tilde", "--env", "GOOD_KEY=1"}, p, json).has_value());
+
+    // Crafted ELF64 with e_shoff near UINT64_MAX must not wrap around in read_upd_info_section
+    fs::path wrap_elf = tmp.path / "wrap.AppImage";
+    std::vector<uint8_t> elf(128, 0);
+    elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 2; elf[5] = 1; elf[6] = 1; elf[8] = 'A'; elf[9] = 'I'; elf[10] = 2;
+    uint16_t em = 62, shentsize = 64, shnum = 2, shstrndx = 1;
+    uint64_t shoff = UINT64_MAX - 10;
+    std::memcpy(elf.data() + 18, &em, 2);
+    std::memcpy(elf.data() + 40, &shoff, 8);
+    std::memcpy(elf.data() + 58, &shentsize, 2);
+    std::memcpy(elf.data() + 60, &shnum, 2);
+    std::memcpy(elf.data() + 62, &shstrndx, 2);
+    {
+      std::ofstream ef(wrap_elf, std::ios::binary);
+      ef.write(reinterpret_cast<const char*>(elf.data()), static_cast<std::streamsize>(elf.size()));
+    }
+    auto wrap_insp = inspect_appimage(wrap_elf);
+    EXPECT(wrap_insp.has_value() && !wrap_insp->upd_info.has_value());
+
+    // Desktop Action Exec with %U and literal %% must keep %U unquoted in .desktop and strip it for --action
+    auto act_df = DesktopFile::parse(
+        "[Desktop Entry]\nName=Browser\nExec=browser %U\n"
+        "[Desktop Action incognito]\nName=Private\nExec=browser --incognito --fmt \"100%%ok\" %U\n").value();
+    act_df.rewrite_for_capsule("/bin/capsule", "browser", file, std::nullopt, std::nullopt);
+    std::string act_rendered = act_df.render();
+    EXPECT(act_rendered.find("launch --new-instance browser -- --incognito --fmt \"100%%ok\" %U") != std::string::npos);
+    auto act_list = act_df.list_actions();
+    EXPECT(act_list.size() == 1);
+    auto act_words = split_shell_words(act_list[0].extra_args);
+    EXPECT(act_words.size() == 3 && act_words[0] == "--incognito" &&
+           act_words[1] == "--fmt" && act_words[2] == "100%ok");
+
+    // Out-of-range JSON doubles and large/invalid intervals must not UB or wrap
+    auto big_num = Json::parse(R"({"big":1e30,"wrap":4294967296})").value();
+    EXPECT(big_num.get_int("big").value_or(-1) == 0);
+    EXPECT(big_num.get_int("wrap").value_or(-1) == 4294967296LL);
+    fs::path wrap_bundle = tmp.path / "wrap_interval.json";
+    std::ofstream(wrap_bundle) << R"({"settings":{"check_interval_minutes":4294967296},"apps":[]})";
+    EXPECT(run_cli({"import", wrap_bundle.string()}, p, json).has_value());
+    EXPECT(db.get_settings(p)->check_interval_minutes == 10080u);
+    EXPECT(!run_cli({"settings", "--interval", "-5"}, p, json).has_value());
+    EXPECT(!run_cli({"settings", "--interval", "12abc"}, p, json).has_value());
+    EXPECT(run_cli({"settings", "--interval", "360"}, p, json).has_value());
   }
 }
 

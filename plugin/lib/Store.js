@@ -21,7 +21,7 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.5.2",
+  expectedVersion: "0.5.3",
   cliBuilding: false,
   autoBuildAttemptedFor: "",
   checking: false,
@@ -293,8 +293,9 @@ function canBulkUpdate(item) {
 function canPreview(raw) {
   var input = String(raw || "").trim()
   if (!/^https?:\/\//i.test(input)) return input.length > 0
-  return /^https:\/\/((?:www\.)?github\.com|gitlab\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+(?:\/releases)?\/?(?:[?#].*)?$/i.test(input)
-    && !/\.(appimage|zsync)(?:[?#]|$)/i.test(input)
+  if (/\.(appimage|zsync)(?:[?#]|$)/i.test(input)) return false
+  if (/\/releases\/download(?:\/|$)/i.test(input)) return false
+  return /^https:\/\/((?:www\.)?github\.com|gitlab\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+(?:\/(?:-\/)?releases(?:\/(?:latest|tag\/[^/?#]+))?)?\/?(?:[?#].*)?$/i.test(input)
 }
 
 function formatEnvMap(envObj) {
@@ -327,7 +328,7 @@ function parseEnvText(raw) {
   var out = []
   for (var i = 0; i < keys.length; i++) {
     var key = keys[i]
-    if (!key || /[=\0]/.test(key) || typeof env[key] !== "string" || env[key].indexOf("\0") >= 0) return null
+    if (!/^[A-Za-z0-9_]+$/.test(key) || typeof env[key] !== "string" || env[key].indexOf("\0") >= 0) return null
     out.push(key + "=" + env[key])
   }
   return out

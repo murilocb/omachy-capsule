@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <expected>
 #include <map>
@@ -54,7 +55,13 @@ public:
 
   int64_t as_int(int64_t fallback = 0) const {
     if (is_int()) return std::get<int64_t>(value_);
-    if (is_double()) return static_cast<int64_t>(std::get<double>(value_));
+    if (is_double()) {
+      double d = std::get<double>(value_);
+      if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+        return fallback;
+      }
+      return static_cast<int64_t>(d);
+    }
     return fallback;
   }
 

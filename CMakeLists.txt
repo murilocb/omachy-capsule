@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(capsule VERSION 0.5.2 LANGUAGES CXX)
+project(capsule VERSION 0.5.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

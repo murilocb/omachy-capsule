@@ -48,13 +48,69 @@ std::vector<std::string> split_exec_tokens(std::string_view exec) {
   return tokens;
 }
 
+bool is_desktop_field_code(std::string_view tok) {
+  return tok.size() == 2 && tok[0] == '%' &&
+         (tok[1] == 'u' || tok[1] == 'U' || tok[1] == 'f' || tok[1] == 'F' ||
+          tok[1] == 'i' || tok[1] == 'c' || tok[1] == 'k' || tok[1] == 'd' ||
+          tok[1] == 'D' || tok[1] == 'n' || tok[1] == 'N' || tok[1] == 'v' ||
+          tok[1] == 'm');
+}
+
+std::string unescape_desktop_percent(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '%' && i + 1 < s.size() && s[i + 1] == '%') {
+      out.push_back('%');
+      ++i;
+    } else {
+      out.push_back(s[i]);
+    }
+  }
+  return out;
+}
+
+std::string quote_shell_word(std::string_view arg) {
+  bool needs_quote = arg.empty();
+  if (!needs_quote) {
+    for (char c : arg) {
+      if (std::isspace(static_cast<unsigned char>(c)) || c == '"' || c == '\'' || c == '\\') {
+        needs_quote = true;
+        break;
+      }
+    }
+  }
+  if (!needs_quote) return std::string(arg);
+  std::string out;
+  out.reserve(arg.size() + 4);
+  out.push_back('"');
+  for (char c : arg) {
+    if (c == '"' || c == '\\') out.push_back('\\');
+    out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+std::string extract_action_shell_args(std::string_view args_str, size_t start_idx) {
+  auto parts = split_exec_tokens(args_str);
+  std::string out;
+  for (size_t i = start_idx; i < parts.size(); ++i) {
+    if (is_desktop_field_code(parts[i])) continue;
+    if (!out.empty()) out.push_back(' ');
+    out += quote_shell_word(unescape_desktop_percent(parts[i]));
+  }
+  return out;
+}
+
 std::string extract_action_args(std::string_view exec) {
   auto parts = split_exec_tokens(exec);
   if (parts.size() <= 1) return {};
   std::string out;
   for (size_t i = 1; i < parts.size(); ++i) {
-    if (i > 1) out.push_back(' ');
-    out += quote_exec_arg(parts[i]);
+    if (is_desktop_field_code(parts[i])) continue;
+    if (!out.empty()) out.push_back(' ');
+    out += quote_exec_arg(unescape_desktop_percent(parts[i]));
   }
   return out;
 }
@@ -228,9 +284,9 @@ std::vector<DesktopAction> DesktopFile::list_actions() const {
     std::string extra;
     size_t dd = exec_val.find(" -- ");
     if (dd != std::string::npos) {
-      extra = trim_ascii(std::string_view(exec_val).substr(dd + 4));
+      extra = extract_action_shell_args(std::string_view(exec_val).substr(dd + 4), 0);
     } else {
-      extra = extract_action_args(exec_val);
+      extra = extract_action_shell_args(exec_val, 1);
     }
     out.push_back(DesktopAction{.id = std::move(id), .name = std::move(name), .extra_args = std::move(extra)});
   }
@@ -269,10 +325,16 @@ void DesktopFile::rewrite_for_capsule(const fs::path& capsule_bin,
     if (!g.name.starts_with("Desktop Action ")) continue;
     for (auto& line : g.entries) {
       if (line.kind == DesktopLine::Kind::KeyValue && line.key == "Exec") {
+        auto act_fc = extract_field_code(line.value);
         std::string extra = extract_action_args(line.value);
-        line.value = extra.empty()
+        std::string tail = extra;
+        if (act_fc) {
+          if (!tail.empty()) tail.push_back(' ');
+          tail += std::string(*act_fc);
+        }
+        line.value = tail.empty()
                          ? (bin_q + " launch --new-instance " + id_q)
-                         : (bin_q + " launch --new-instance " + id_q + " -- " + extra);
+                         : (bin_q + " launch --new-instance " + id_q + " -- " + tail);
       }
     }
   }

@@ -107,6 +107,8 @@ std::optional<std::string> read_upd_info_section(std::ifstream& file, const ElfH
                                                  uint64_t file_size) {
   if (h.e_shoff == 0 || h.e_shnum == 0 || h.e_shstrndx >= h.e_shnum) return std::nullopt;
   if (h.e_shentsize < (h.is_64 ? 64u : 40u) || h.e_shnum > 4096) return std::nullopt;
+  uint64_t tbl = static_cast<uint64_t>(h.e_shnum) * h.e_shentsize;
+  if (h.e_shoff > file_size || tbl > file_size - h.e_shoff) return std::nullopt;
 
   uint64_t shstr_hdr_off = h.e_shoff + static_cast<uint64_t>(h.e_shstrndx) * h.e_shentsize;
   auto shstr = read_section_hdr(file, shstr_hdr_off, h, file_size);

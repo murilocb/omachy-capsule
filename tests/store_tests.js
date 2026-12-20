@@ -13,13 +13,18 @@ assert.deepEqual(Array.from(store.parseEnvText(store.formatEnvMap(env))),
 assert.deepEqual(Array.from(store.formatReviewEnvLines({ Z: "line1\nline2", A: "/tmp/evil.so" })),
   ['A="/tmp/evil.so"', 'Z="line1\\nline2"'])
 assert.deepEqual(Array.from(store.parseEnvText("TITLE=Demo App LIST=en,pt")), ["TITLE=Demo App", "LIST=en,pt"])
-for (const invalid of ["garbage", "{", '{"BAD":null}', '{"A=B":"ok"}']) {
+for (const invalid of ["garbage", "{", '{"BAD":null}', '{"A=B":"ok"}', '{"BAD-KEY":"ok"}']) {
   assert.equal(store.parseEnvText(invalid), null)
 }
 assert.equal(store.canPreview("https://example.org/app.AppImage?version=2"), false)
 assert.equal(store.canPreview("https://github.com/a/b/releases/download/v2/demo.AppImage"), false)
+assert.equal(store.canPreview("https://github.com/a/b/releases/download/v2/demo"), false)
 assert.equal(store.canPreview("https://github.com/a/b"), true)
+assert.equal(store.canPreview("https://github.com/a/b/releases/latest"), true)
+assert.equal(store.canPreview("https://github.com/a/b/releases/tag/v1.2.3"), true)
+assert.equal(store.canPreview("https://gitlab.com/g/p/-/releases"), true)
 assert.equal(store.canPreview("/path/to/demo.AppImage"), true)
+assert.equal(store.canPreview("~/Downloads/demo.AppImage"), true)
 store.setStatusMeta({ total: 42, updates_available: 3 })
 assert.equal(store.data.countReady, true)
 assert.equal(store.data.installedCount, 42)
