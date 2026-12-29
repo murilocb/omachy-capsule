@@ -14,6 +14,8 @@ REGISTER_MIME=false
 IMPORT_LEGACY=false
 SYMLINK_PLUGIN=false
 BINARY_ONLY=false
+INSTALL_COMPLETIONS=false
+UNINSTALL=false
 
 _BIN_STAGE=""
 _PLUGIN_STAGE=""
@@ -54,6 +56,8 @@ for arg in "$@"; do
     --import-legacy) IMPORT_LEGACY=true ;;
     --dev-link) SYMLINK_PLUGIN=true ;;
     --binary-only) BINARY_ONLY=true ;;
+    --completions) INSTALL_COMPLETIONS=true ;;
+    --uninstall) UNINSTALL=true ;;
     -h|--help)
       cat <<EOF
 Usage: ./install.sh [OPTIONS]
@@ -67,6 +71,8 @@ Options:
   --dev-link        Symlink plugin directory instead of copying (for local dev)
   --import-legacy   Sync ~/AppImages and import update sources from legacy apps.ini
   --register-mime   Register Capsule as default desktop handler for .AppImage files
+  --completions     Install shell completions for bash, zsh, and fish
+  --uninstall       Remove Capsule CLI, plugin, daemon units, completions, and MIME handler
 EOF
       exit 0
       ;;
@@ -189,6 +195,41 @@ install_plugin_dir() {
   fi
 }
 
+install_completions() {
+  local data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
+  local cfg_home="${XDG_CONFIG_HOME:-${HOME}/.config}"
+  mkdir -p "${data_home}/bash-completion/completions" "${data_home}/zsh/site-functions" "${cfg_home}/fish/completions"
+  "${BIN_DIR}/capsule" completions bash > "${data_home}/bash-completion/completions/capsule"
+  "${BIN_DIR}/capsule" completions zsh > "${data_home}/zsh/site-functions/_capsule"
+  "${BIN_DIR}/capsule" completions fish > "${cfg_home}/fish/completions/capsule.fish"
+}
+
+run_uninstall() {
+  local data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
+  local cfg_home="${XDG_CONFIG_HOME:-${HOME}/.config}"
+  if [ -x "${BIN_DIR}/capsule" ]; then
+    "${BIN_DIR}/capsule" daemon uninstall >/dev/null 2>&1 || true
+  fi
+  rm -f "${BIN_DIR}/capsule"
+  rm -f "${data_home}/applications/capsule-handler.desktop"
+  rm -f "${data_home}/bash-completion/completions/capsule"
+  rm -f "${data_home}/zsh/site-functions/_capsule"
+  rm -f "${cfg_home}/fish/completions/capsule.fish"
+  if [ -e "${PLUGIN_DIR}" ] || [ -L "${PLUGIN_DIR}" ]; then
+    rm -rf "${PLUGIN_DIR}"
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${data_home}/applications" >/dev/null 2>&1 || true
+  fi
+  echo "Capsule uninstalled (CLI, plugin, daemon units, completions, MIME handler)."
+  echo "Your AppImages and state directory (~/.local/state/capsule, ~/.config/capsule) were preserved."
+}
+
+if [ "${UNINSTALL}" = true ]; then
+  run_uninstall
+  exit 0
+fi
+
 build_from_source
 
 if [ "${BINARY_ONLY}" = false ]; then
@@ -203,6 +244,11 @@ fi
 if [ "${REGISTER_MIME}" = true ]; then
   echo "Registering MIME handler..."
   "${BIN_DIR}/capsule" register-mime
+fi
+
+if [ "${INSTALL_COMPLETIONS}" = true ]; then
+  echo "Installing bash, zsh, and fish completions..."
+  install_completions
 fi
 
 echo

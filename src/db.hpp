@@ -228,6 +228,7 @@ public:
   std::expected<std::vector<UpdateHistoryEntry>, std::string> list_update_history(
       std::optional<std::string_view> app_id = std::nullopt,
       size_t limit = 30) const;
+  std::expected<bool, std::string> integrity_check() const;
 
   std::expected<void, std::string> upsert_update_source(const UpdateSource& src);
   std::expected<std::optional<UpdateSource>, std::string> get_update_source(std::string_view app_id) const;

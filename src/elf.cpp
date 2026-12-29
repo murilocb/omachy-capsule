@@ -1,10 +1,12 @@
 #include "elf.hpp"
 #include "paths.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <openssl/evp.h>
 #include <vector>
 
 namespace capsule {
@@ -107,6 +109,8 @@ struct ElfSectionInfo {
   std::optional<std::string> upd_info;
   bool has_embedded_signature = false;
   bool has_embedded_sig_key = false;
+  std::optional<ElfSectionSpan> sig_section;
+  std::optional<ElfSectionSpan> sig_key_section;
 };
 
 ElfSectionInfo read_appimage_sections(std::ifstream& file, const ElfHeader& h, uint64_t file_size) {
@@ -161,9 +165,15 @@ ElfSectionInfo read_appimage_sections(std::ifstream& file, const ElfHeader& h, u
       std::string trimmed = trim_ascii(raw);
       if (!trimmed.empty()) out.upd_info = std::move(trimmed);
     } else if (name == ".sha256_sig") {
-      out.has_embedded_signature = section_has_nonzero(*sec, 8192);
+      if (sec->sh_size > 0 && sec->sh_offset < file_size && sec->sh_size <= file_size - sec->sh_offset) {
+        out.sig_section = ElfSectionSpan{.offset = sec->sh_offset, .size = sec->sh_size};
+        out.has_embedded_signature = section_has_nonzero(*sec, 8192);
+      }
     } else if (name == ".sig_key") {
-      out.has_embedded_sig_key = section_has_nonzero(*sec, 32768);
+      if (sec->sh_size > 0 && sec->sh_offset < file_size && sec->sh_size <= file_size - sec->sh_offset) {
+        out.sig_key_section = ElfSectionSpan{.offset = sec->sh_offset, .size = sec->sh_size};
+        out.has_embedded_sig_key = section_has_nonzero(*sec, 32768);
+      }
     }
   }
   return out;
@@ -339,10 +349,80 @@ std::expected<ElfInspection, std::string> inspect_appimage(const fs::path& path)
   res.upd_info = std::move(secs.upd_info);
   res.has_embedded_signature = secs.has_embedded_signature;
   res.has_embedded_sig_key = secs.has_embedded_sig_key;
+  res.sig_section = secs.sig_section;
+  res.sig_key_section = secs.sig_key_section;
   if (res.upd_info) {
     res.parsed_upd_info = parse_upd_info(*res.upd_info);
   }
   return res;
+}
+
+std::expected<std::string, std::string> read_elf_section_trimmed(const fs::path& path,
+                                                                 const ElfSectionSpan& span,
+                                                                 size_t max_bytes) {
+  std::error_code ec;
+  uint64_t fsize = fs::file_size(path, ec);
+  if (ec || span.offset >= fsize || span.size == 0 || span.size > fsize - span.offset) {
+    return std::unexpected("ELF section out of bounds");
+  }
+  size_t to_read = static_cast<size_t>(std::min<uint64_t>(span.size, max_bytes));
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return std::unexpected("failed to open " + path.string());
+  in.seekg(static_cast<std::streamoff>(span.offset));
+  std::string out(to_read, '\0');
+  if (!in.read(out.data(), static_cast<std::streamsize>(to_read))) {
+    return std::unexpected("failed to read ELF section");
+  }
+  while (!out.empty() && out.back() == '\0') out.pop_back();
+  return out;
+}
+
+std::expected<std::string, std::string> sha256_appimage_payload_for_sig(const fs::path& path,
+                                                                        const ElfInspection& insp) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return std::unexpected("failed to open " + path.string());
+
+  std::vector<ElfSectionSpan> zero_spans;
+  if (insp.sig_section) zero_spans.push_back(*insp.sig_section);
+  if (insp.sig_key_section) zero_spans.push_back(*insp.sig_key_section);
+
+  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+  if (!ctx) return std::unexpected("EVP_MD_CTX_new failed");
+  if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+    EVP_MD_CTX_free(ctx);
+    return std::unexpected("EVP_DigestInit_ex failed");
+  }
+
+  std::vector<uint8_t> buf(64 * 1024);
+  uint64_t file_off = 0;
+  while (in) {
+    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    std::streamsize n = in.gcount();
+    if (n <= 0) break;
+    uint64_t chunk_len = static_cast<uint64_t>(n);
+    uint64_t chunk_end = file_off + chunk_len;
+    for (const auto& sp : zero_spans) {
+      uint64_t sp_end = sp.offset + sp.size;
+      uint64_t ov_start = std::max(file_off, sp.offset);
+      uint64_t ov_end = std::min(chunk_end, sp_end);
+      if (ov_start < ov_end) {
+        std::memset(buf.data() + (ov_start - file_off), 0, static_cast<size_t>(ov_end - ov_start));
+      }
+    }
+    if (EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(chunk_len)) != 1) {
+      EVP_MD_CTX_free(ctx);
+      return std::unexpected("EVP_DigestUpdate failed");
+    }
+    file_off = chunk_end;
+  }
+  uint8_t digest[EVP_MAX_MD_SIZE];
+  unsigned int dlen = 0;
+  if (in.bad() || EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) {
+    EVP_MD_CTX_free(ctx);
+    return std::unexpected("failed finalizing signature digest");
+  }
+  EVP_MD_CTX_free(ctx);
+  return hex_encode(std::span<const uint8_t>(digest, dlen));
 }
 
 } // namespace capsule

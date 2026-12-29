@@ -261,5 +261,13 @@
   "service.verifiedOk": "%1 AppImage(s) verificado(s): todos íntegros",
   "service.verifiedFail": "%1 de %2 AppImage(s) falharam na verificação",
   "service.daemonInstalled": "Unidades systemd em segundo plano instaladas",
-  "service.daemonRemoved": "Unidades systemd em segundo plano removidas"
+  "service.daemonRemoved": "Unidades systemd em segundo plano removidas",
+  "inspector.updateError": "Último erro de atualização",
+  "inspector.retryCheck": "Tentar novamente",
+  "inspector.editSource": "Editar fonte",
+  "settings.historySection": "Histórico recente de atualizações",
+  "settings.historyEmpty": "Nenhuma atualização registrada ainda.",
+  "settings.historySaved": "economizou %1",
+  "settings.verifyDetailOk": "%1 íntegros · %2 assinados",
+  "settings.verifyDetailFail": "%1 com falha (%2) · %3 assinados"
 }

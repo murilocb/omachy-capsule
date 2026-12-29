@@ -116,6 +116,25 @@ std::optional<std::string> match_pid_to_app(
       env_buf.append(chunk, take);
     }
     ::close(fd);
+    if (env_buf.find("CAPSULE_APP_PATH=") != std::string::npos) {
+      size_t pos = 0;
+      while (pos < env_buf.size()) {
+        size_t end = env_buf.find('\0', pos);
+        std::string_view entry = (end == std::string::npos) ? std::string_view(env_buf).substr(pos)
+                                                            : std::string_view(env_buf).substr(pos, end - pos);
+        if (entry.starts_with("CAPSULE_APP_PATH=")) {
+          fs::path ap(std::string(entry.substr(17)));
+          if (auto it = by_canonical.find(ap); it != by_canonical.end()) return it->second;
+          fs::path canon = fs::canonical(ap, ec);
+          if (!ec) {
+            if (auto it = by_canonical.find(canon); it != by_canonical.end()) return it->second;
+          }
+          return std::nullopt;
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+      }
+    }
     if (env_buf.find("APPIMAGE=") != std::string::npos) {
       size_t pos = 0;
       while (pos < env_buf.size()) {

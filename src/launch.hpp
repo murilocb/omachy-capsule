@@ -28,6 +28,11 @@ struct BwrapLaunchOptions {
   std::optional<std::string> wayland_hint;
   std::optional<fs::path> dbus_proxy_socket;
   const std::map<std::string, std::string>* host_env_override = nullptr;
+  std::optional<std::string> app_id;
+  bool gamemode = false;
+  bool mangohud = false;
+  std::optional<fs::path> gamemode_bin;
+  std::optional<fs::path> mangohud_bin;
 };
 
 bool has_fuse2();

@@ -71,6 +71,9 @@ std::expected<void, std::string> Paths::ensure_dirs() const {
       return std::unexpected("failed to create directory " + dir.string() + ": " + ec.message());
     }
   }
+  (void)set_file_mode(state_dir, 0700);
+  (void)set_file_mode(backups_dir(), 0700);
+  (void)set_file_mode(locks_dir(), 0700);
   return {};
 }
 

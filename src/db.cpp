@@ -313,6 +313,7 @@ std::expected<Database, std::string> Database::open(const fs::path& path) {
     std::string msg = db.conn_ ? sqlite3_errmsg(db.conn_) : "out of memory";
     return std::unexpected("failed to open SQLite DB: " + msg);
   }
+  (void)set_file_mode(path, 0600);
   if (auto ok = db.exec_sql(
           "PRAGMA busy_timeout = 5000;"
           "PRAGMA journal_mode = WAL;"
@@ -933,7 +934,21 @@ std::expected<void, std::string> Database::record_update_history(const UpdateHis
   sqlite3_bind_int64(g.stmt, 7, static_cast<sqlite3_int64>(entry.bytes_saved));
   bind_text(g.stmt, 8, ts);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  (void)exec_sql(
+      "DELETE FROM update_history WHERE id NOT IN ("
+      "SELECT id FROM update_history ORDER BY id DESC LIMIT 500);");
   return {};
+}
+
+std::expected<bool, std::string> Database::integrity_check() const {
+  StmtGuard g;
+  if (sqlite3_prepare_v2(conn_, "PRAGMA quick_check(1);", -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  if (sqlite3_step(g.stmt) == SQLITE_ROW) {
+    return to_lower_ascii(trim_ascii(col_text(g.stmt, 0))) == "ok";
+  }
+  return false;
 }
 
 std::expected<std::vector<UpdateHistoryEntry>, std::string> Database::list_update_history(

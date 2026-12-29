@@ -48,7 +48,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.8.0"
+  property string expectedVersion: "0.9.0"
   property string noticeText: ""
   property string errorText: ""
 
@@ -88,6 +88,10 @@ Panel {
   property bool daemonInstalled: false
   property bool daemonWatchInstalled: false
   property string daemonStdout: ""
+  property var verifySummary: null
+  property var historyList: []
+  property bool historyLoading: false
+  property string historyStdout: ""
 
   // File picker process state
   property string pickStdout: ""
@@ -343,7 +347,10 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.8.0"
+    expectedVersion = Store.data.expectedVersion || "0.9.0"
+    daemonInstalled = !!Store.data.daemonInstalled
+    daemonWatchInstalled = !!Store.data.daemonWatchInstalled
+    verifySummary = Store.data.verifySummary || null
     if (noticeText !== Store.data.notice) {
       noticeText = Store.data.notice || ""
       if (noticeText) noticeClearTimer.restart()
@@ -515,6 +522,7 @@ Panel {
     if (viewName === "settings") {
       loadSettingsForm()
       loadDaemonStatus()
+      loadHistory()
     } else if (viewName === "add") {
       Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
     } else if (viewName === "library") {
@@ -606,6 +614,14 @@ Panel {
     daemonStdout = ""
     daemonStatusProc.command = [capsuleBin, "--json", "daemon", "status"]
     daemonStatusProc.running = true
+  }
+
+  function loadHistory() {
+    if (cliMissing || cliOutdated || historyProc.running) return
+    historyStdout = ""
+    historyLoading = true
+    historyProc.command = [capsuleBin, "--json", "history", "--limit", "10"]
+    historyProc.running = true
   }
 
   function loadVersions(appId) {
@@ -718,8 +734,27 @@ Panel {
       var env = Store.parseEnvelope(root.daemonStdout)
       root.daemonStdout = ""
       if (code === 0 && env.ok && env.data) {
-        root.daemonInstalled = !!env.data.check_timer_installed
-        root.daemonWatchInstalled = !!env.data.watch_service_installed
+        if (typeof Store.setDaemonStatus === "function") {
+          Store.setDaemonStatus(!!env.data.check_timer_installed, !!env.data.watch_service_installed)
+        } else {
+          root.daemonInstalled = !!env.data.check_timer_installed
+          root.daemonWatchInstalled = !!env.data.watch_service_installed
+        }
+      }
+    }
+  }
+
+  Process {
+    id: historyProc
+    stdout: SplitParser {
+      onRead: function(line) { root.historyStdout += line + "\n" }
+    }
+    onExited: function(code) {
+      root.historyLoading = false
+      var env = Store.parseEnvelope(root.historyStdout)
+      root.historyStdout = ""
+      if (code === 0 && env.ok && Array.isArray(env.data)) {
+        root.historyList = env.data
       }
     }
   }

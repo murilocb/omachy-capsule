@@ -18,11 +18,11 @@ omarchy bar put io.github.murilocb.capsule --section right
 
 - **Anchored Omarchy Bar Widget & 2-Pane Panel**:
   - Uses Omarchy's native `KeyboardPanel` anchored directly to the Capsule bar icon with live count, urgent update indicator, smooth morphing across neighbouring bar panels, drag-and-drop `.AppImage` inspection, and `en` / `pt-BR` translations.
-  - Dedicated **Library** (2-pane Master-Detail with instant search, sort modes for `Name`, `Recent`, `Most used`, `Size`, `Updated`, and filter chips for `All`, `Favorites`, `Running`, `Updates`, `No source`, `Pinned`, `Sandboxed`, `Errors`, and `Hidden`), **Add** (live SQLite FTS5 AppImageHub catalog search across 5,500+ apps, local file browser, ephemeral **Try in sandbox**, side-by-side installs, HTTPS URL, or GitHub/GitLab/Codeberg repository), and **Settings** (masked GitHub/GitLab tokens, SHA-256 verification, systemd background daemon toggle, maintenance & export/import).
+  - Dedicated **Library** (2-pane Master-Detail with instant search, sort modes for `Name`, `Recent`, `Most used`, `Size`, `Updated`, filter chips for `All`, `Favorites`, `Running`, `Updates`, `No source`, `Pinned`, `Sandboxed`, `Errors`, and `Hidden`, plus persistent error diagnostics with 1-click retry/edit), **Add** (live SQLite FTS5 AppImageHub catalog search across 5,500+ apps, local file browser, ephemeral **Try in sandbox**, side-by-side installs, HTTPS URL, or GitHub/GitLab/Codeberg repository), and **Settings** (masked GitHub/GitLab tokens sent over stdin, detailed SHA-256 & signature verification, recent update history, systemd background daemon toggle, maintenance & export/import).
   - Visual release notes and **Versions & downgrade picker**, live download speed (MB/s), ETA, and **Cancel** button, persistent custom display names (`rename`), hide/show (`NoDisplay=true`), custom & resettable icons, Desktop Actions, and 1-click CLI setup.
 - **Zero-execution, hardened C++23 inspection**:
   - Pure-C++ ELF32/ELF64 parser (`AI\x01`, `AI\x02`, SquashFS, DwarFS, magicless images, `.upd_info`, embedded `.sha256_sig`/`.sig_key` detection).
-  - Hardened in-process SquashFS v4.0 reader (`zlib`, `libzstd`, `liblzma`, `liblz4`) with overflow/cap guards and automatic `unsquashfs` fallback, plus optional sandboxed `bwrap` + `dwarfsextract` for DwarFS.
+  - Hardened in-process SquashFS v4.0 reader (`zlib`, `libzstd`, `liblzma`, `liblz4`) with overflow/cap guards and `bwrap`-sandboxed `unsquashfs`/`dwarfsextract` extraction and fallback.
   - Highest-resolution PNG/SVG icon selection + strict sanitizer (validates IHDR bounds & CRCs, strips ancillary PNG chunks; blocks SVG `<script>`, `<foreignObject>`, `<animate>`, `<feImage>`, `on*=` handlers, XML entities, CSS escapes, XXE `<!ENTITY>`, and external `href`/`url(...)`).
   - Smart update-source auto-detection (`capsule source --detect`) from `.upd_info`, Electron `resources/app-update.yml` (with active `latest-linux.yml` probing), FreeDesktop AppStream metainfo XML, `.desktop` metadata, reverse-DNS IDs, and direct HTTPS download URLs.
   - Release binaries compiled with PIE, Full RELRO (`-Wl,-z,relro,-z,now`), `-Wl,-z,noexecstack`, `-fstack-protector-strong`, `-fstack-clash-protection`, `-D_FORTIFY_SOURCE=3`, and `-D_GLIBCXX_ASSERTIONS`.
@@ -30,12 +30,12 @@ omarchy bar put io.github.murilocb.capsule --section right
   - Parallel update checks with persistent `libcurl` HTTP/2 handles, TLS 1.2+ minimum, single-lookup DNS pinning (`CURLOPT_RESOLVE`) + `CURLOPT_OPENSOCKETFUNCTION` anti-SSRF, `ETag` / `If-None-Match` (`304 Not Modified`), exponential-backoff retries, `Range`/`If-Range` download resume, free disk-space preflight, and clean `SIGINT`/`SIGTERM` cancellation.
   - Supports GitHub (monorepo pagination, `tag_prefix`, prereleases, native `sha256` digests & `SHA256SUMS`), GitLab (including self-hosted `--url`), Codeberg/Forgejo, `electron-yml` (`latest-linux.yml` + SHA-512), `.zsync`, and static HTTPS — plus version pinning (`--pin`), release listing (`versions`), targeted version switch (`update --version`), and `update_history` audit logging.
   - Pure-C++ `.zsync` byte-by-byte rolling checksum delta downloader (64 KiB bloom filter + zero-copy MD4 + dual `zsync+sha256` cross-check when upstream provides SHA-256).
-  - Local API token store (`~/.config/capsule/tokens.json`, mode `0600`, never exported or echoed) to raise GitHub API limits to 5,000 req/h.
-  - Atomic replace with per-app `flock`, PID-verified graceful quit, 1-click rollback, and on-disk `capsule verify` (SHA-256 + embedded/GPG signature check).
+  - Local API token store (`~/.config/capsule/tokens.json`, mode `0600`, accepted via `--tokens-stdin` / `--github-token-stdin` so secrets never appear in `argv`, never exported or echoed) to raise GitHub API limits to 5,000 req/h.
+  - Atomic replace with per-app `flock`, PID-verified graceful quit, 1-click rollback, private `0700`/`0600` state & SQLite permissions, and on-disk `capsule verify` (SHA-256 + cryptographic OpenPGP verification of embedded Type 2 `.sha256_sig`/`.sig_key` and companion `.asc`/`.sig` signatures).
 - **Native Hyprland & Hardened Bubblewrap Lifecycle**:
-  - Direct Hyprland UNIX socket IPC (<1 ms focus/monitor scale without spawning `hyprctl`), custom `StartupWMClass` overrides, and launch usage tracking (`last_launched_at`, `launch_count`).
-  - Hardened Bubblewrap (`bwrap`) sandbox: `--unshare-pid/ipc/uts/cgroup`, `--new-session`, `--cap-drop ALL`, `--clearenv` allowlist, isolated `--tmpfs $XDG_RUNTIME_DIR` (binding only Wayland, PipeWire, PulseAudio, and filtered `xdg-dbus-proxy` portal bus — never exposing Hyprland, raw D-Bus, SSH, or GPG sockets), read-only user fonts/icons/themes, plus per-app `--sandbox-net`, `--sandbox-strict-dev`, and `--sandbox-paths`.
-  - Portable home mode (`--portable-home` using `.home`/`.config`), autostart with delay (`--autostart-delay`), automatic FUSE2 fallback, HiDPI scaling, Wayland/Ozone hints, GameMode, MangoHud, custom wrappers, parallel `inotify` sync, `capsule doctor --fix --refresh-icons`, `capsule daemon` (`systemd --user` timer/watcher), `capsule extract`, FreeDesktop Trash cleanup, shell completions, and portable JSON `export`/`import`.
+  - Direct Hyprland UNIX socket IPC (<1 ms focus/monitor scale without spawning `hyprctl`), custom `StartupWMClass` overrides, launch usage tracking (`last_launched_at`, `launch_count`), and `CAPSULE_APP_PATH`/`CAPSULE_APP_ID` process tracking across sandboxed and nested launches.
+  - Hardened Bubblewrap (`bwrap`) sandbox: `--unshare-pid/ipc/uts/cgroup`, `--new-session`, `--cap-drop ALL`, `--clearenv` allowlist, symlink-aware `/etc/resolv.conf` DNS binding (`systemd-resolved` / NetworkManager), NVIDIA + `/dev/dri` GPU pass-through in `--sandbox-strict-dev`, isolated `--tmpfs $XDG_RUNTIME_DIR` (binding only Wayland, PipeWire, PulseAudio, and filtered `xdg-dbus-proxy` portal bus — never exposing Hyprland, raw D-Bus, SSH, or GPG sockets), prefix-guarded `--sandbox-paths`, read-only user fonts/icons/themes, in-sandbox GameMode & MangoHud support, and per-app `--sandbox-net`.
+  - Complete portable home mode (`--portable-home` isolating `HOME` and all `XDG_*_HOME` dirs inside `.home`/`.config`), autostart with delay (`--autostart-delay`), automatic FUSE2 fallback, HiDPI scaling, Wayland/Ozone hints, GameMode, MangoHud, custom wrappers, parallel `inotify` sync, `capsule doctor --fix --refresh-icons` (including SQLite integrity & permission checks), `capsule daemon` (`systemd --user` timer/watcher), `capsule extract`, FreeDesktop Trash cleanup, shell completions, and portable JSON `export`/`import`.
 
 ## Dependencies
 
@@ -77,6 +77,8 @@ Then either click **Build & install CLI** inside the Capsule panel, or run:
 #   --dev-link        symlink plugin directory for local development
 #   --import-legacy   sync ~/AppImages and import legacy apps.ini update sources
 #   --register-mime   register Capsule as default desktop handler for .AppImage files
+#   --completions     install shell completions for bash, zsh, and fish
+#   --uninstall       remove CLI, plugin, daemon units, completions, and MIME handler
 ```
 
 ## CLI Quick Reference
@@ -97,7 +99,7 @@ capsule history [APP] [--limit N]            # Show update history and zsync del
 capsule source <APP> [--detect | --pin true|false | --kind ... ]
 capsule config <APP> [--sandbox true --sandbox-net false --sandbox-strict-dev true --sandbox-paths ~/Downloads:ro]
 capsule config <APP> [--portable-home true | --wm-class <CLASS> | --autostart-delay <SECS>]
-capsule settings [--github-token <TOK>] [--gitlab-token <TOK>]
+capsule settings [--tokens-stdin | --github-token-stdin | --gitlab-token-stdin]
 capsule daemon [status|install|uninstall] [--watch]
 capsule completions <bash|zsh|fish>          # Print shell completion script
 capsule rename <APP> [NEW_NAME | --reset]    # Set persistent custom display name

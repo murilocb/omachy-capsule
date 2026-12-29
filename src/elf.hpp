@@ -48,6 +48,11 @@ struct ParsedUpdInfo {
   std::optional<std::string> zsync_url;
 };
 
+struct ElfSectionSpan {
+  uint64_t offset = 0;
+  uint64_t size = 0;
+};
+
 struct ElfInspection {
   AppImageFormat format = AppImageFormat::Unknown;
   AppImageArch arch = AppImageArch::Unknown;
@@ -57,9 +62,16 @@ struct ElfInspection {
   std::optional<ParsedUpdInfo> parsed_upd_info;
   bool has_embedded_signature = false;
   bool has_embedded_sig_key = false;
+  std::optional<ElfSectionSpan> sig_section;
+  std::optional<ElfSectionSpan> sig_key_section;
 };
 
 std::expected<ElfInspection, std::string> inspect_appimage(const fs::path& path);
+std::expected<std::string, std::string> sha256_appimage_payload_for_sig(const fs::path& path,
+                                                                        const ElfInspection& insp);
+std::expected<std::string, std::string> read_elf_section_trimmed(const fs::path& path,
+                                                                 const ElfSectionSpan& span,
+                                                                 size_t max_bytes);
 std::optional<ParsedUpdInfo> parse_upd_info(std::string_view raw);
 
 } // namespace capsule

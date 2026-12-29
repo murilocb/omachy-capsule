@@ -44,9 +44,12 @@ std::string percent_encode_trash_path(std::string_view path) {
   return out;
 }
 
-void spawn_detached_quiet(const std::vector<std::string>& argv) {
-  if (argv.empty()) return;
+bool run_cmd_checked(const std::vector<std::string>& argv,
+                     int timeout_secs = 20,
+                     const std::optional<std::pair<std::string, std::string>>& extra_env = std::nullopt) {
+  if (argv.empty()) return false;
   pid_t pid = ::fork();
+  if (pid < 0) return false;
   if (pid == 0) {
     int devnull = ::open("/dev/null", O_RDWR);
     if (devnull >= 0) {
@@ -55,15 +58,34 @@ void spawn_detached_quiet(const std::vector<std::string>& argv) {
       ::dup2(devnull, STDERR_FILENO);
       if (devnull > 2) ::close(devnull);
     }
+    if (extra_env) {
+      ::setenv(extra_env->first.c_str(), extra_env->second.c_str(), 1);
+    }
     std::vector<char*> cargv;
     for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
     cargv.push_back(nullptr);
     ::execv(cargv[0], cargv.data());
     ::_exit(127);
-  } else if (pid > 0) {
-    int status = 0;
-    ::waitpid(pid, &status, 0);
   }
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_secs);
+  int status = 0;
+  while (true) {
+    pid_t w = ::waitpid(pid, &status, WNOHANG);
+    if (w == pid) {
+      return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    if (w < 0) return false;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      ::kill(pid, SIGKILL);
+      ::waitpid(pid, &status, 0);
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+}
+
+void spawn_detached_quiet(const std::vector<std::string>& argv) {
+  (void)run_cmd_checked(argv, 15);
 }
 
 } // namespace
@@ -1295,9 +1317,14 @@ namespace {
 
 uint64_t dir_size_bytes(const fs::path& dir) {
   uint64_t total = 0;
+  size_t entries_seen = 0;
+  constexpr size_t kMaxEntries = 50000;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
   std::error_code ec;
   for (const auto& entry : fs::recursive_directory_iterator(
            dir, fs::directory_options::skip_permission_denied, ec)) {
+    if (++entries_seen > kMaxEntries) break;
+    if ((entries_seen & 511u) == 0 && std::chrono::steady_clock::now() >= deadline) break;
     if (entry.is_regular_file(ec)) {
       uint64_t sz = entry.file_size(ec);
       if (!ec) total += sz;
@@ -1389,6 +1416,13 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
                                                     Database& db,
                                                     bool fix,
                                                     bool refresh_icons) {
+  bool state_dir_was_broad = false;
+  {
+    struct stat st{};
+    if (::lstat(paths.state_dir.c_str(), &st) == 0 && (st.st_mode & 0077) != 0) {
+      state_dir_was_broad = true;
+    }
+  }
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
   auto settings_res = db.get_settings(paths);
   if (!settings_res) return std::unexpected(settings_res.error());
@@ -1657,8 +1691,36 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
     }
   }
 
+  if (auto ok_db = db.integrity_check(); !ok_db || !*ok_db) {
+    rep.issues.push_back({"_", "db_integrity",
+                          ok_db ? "SQLite database integrity check failed" : ok_db.error(), false});
+  }
+
+  auto check_private_mode = [&](const fs::path& p, uint32_t want_mode, std::string_view label) {
+    struct stat st{};
+    if (::lstat(p.c_str(), &st) == 0 && (st.st_mode & 0077) != 0) {
+      bool repaired = false;
+      if (fix) repaired = set_file_mode(p, want_mode).has_value();
+      rep.issues.push_back({"_", "permissions",
+                            std::string(label) + " has overly broad permissions", repaired});
+      if (repaired) ++rep.fixed_count;
+    }
+  };
+  if (state_dir_was_broad) {
+    struct stat st{};
+    bool tightened = (::lstat(paths.state_dir.c_str(), &st) == 0 && (st.st_mode & 0077) == 0);
+    rep.issues.push_back({"_", "permissions", "Capsule state directory has overly broad permissions", tightened});
+    if (tightened) ++rep.fixed_count;
+  } else {
+    check_private_mode(paths.state_dir, 0700, "Capsule state directory");
+  }
+  check_private_mode(paths.db_path(), 0600, "Capsule state database");
+
   if (any_sandbox && !which_in_path("bwrap")) {
     rep.issues.push_back({"_", "missing_runtime", "Bubblewrap ('bwrap') is not installed but sandboxed apps are configured", false});
+  }
+  if (any_sandbox && !which_in_path("xdg-dbus-proxy")) {
+    rep.issues.push_back({"_", "missing_runtime", "'xdg-dbus-proxy' is not installed (sandboxed apps will lack filtered D-Bus portals)", false});
   }
   if (any_gamemode && !which_in_path("gamemoderun")) {
     rep.issues.push_back({"_", "missing_runtime", "'gamemoderun' is not installed but GameMode is enabled on an app", false});
@@ -1709,60 +1771,73 @@ std::expected<ExtractReport, std::string> extract_appimage_to_dir(
     fs::path base = s ? s->resolved_appimages_dir(paths) : paths.default_appimages_dir;
     out_dir = base / "extracted" / label;
   }
-  if (fs::is_symlink(fs::symlink_status(out_dir, ec))) {
-    return std::unexpected("refusing to extract into symlink destination: " + out_dir.string());
-  }
-  fs::create_directories(out_dir.parent_path(), ec);
-
-  auto run_sync_quiet = [](std::vector<std::string> argv) -> std::expected<void, std::string> {
-    pid_t pid = ::fork();
-    if (pid < 0) return std::unexpected("fork failed");
-    if (pid == 0) {
-      int devnull = ::open("/dev/null", O_RDWR);
-      if (devnull >= 0) {
-        ::dup2(devnull, STDIN_FILENO);
-        ::dup2(devnull, STDOUT_FILENO);
-        ::dup2(devnull, STDERR_FILENO);
-        if (devnull > 2) ::close(devnull);
+  auto out_st = fs::symlink_status(out_dir, ec);
+  if (!ec && fs::exists(out_st)) {
+    if (fs::is_symlink(out_st) || !fs::is_directory(out_st)) {
+      return std::unexpected("refusing to extract into non-directory or symlink destination: " + out_dir.string());
+    }
+    for (const auto& entry : fs::recursive_directory_iterator(
+             out_dir, fs::directory_options::skip_permission_denied, ec)) {
+      if (fs::is_symlink(entry.symlink_status(ec))) {
+        return std::unexpected("refusing to extract into directory containing symlinks: " + out_dir.string());
       }
-      std::vector<char*> cargv;
-      for (auto& s : argv) cargv.push_back(s.data());
-      cargv.push_back(nullptr);
-      ::execv(cargv[0], cargv.data());
-      ::_exit(127);
     }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-      return std::unexpected("extraction command failed");
-    }
-    return {};
+  }
+  fs::create_directories(out_dir, ec);
+  if (ec) return std::unexpected("failed to create extraction directory: " + ec.message());
+  fs::path canon_out = fs::canonical(out_dir, ec);
+  if (ec) return std::unexpected("failed to resolve extraction directory: " + out_dir.string());
+
+  auto wrap_bwrap = [&](std::vector<std::string> inner) {
+    auto bwrap = which_in_path("bwrap");
+    if (!bwrap) return inner;
+    std::vector<std::string> argv = {
+        bwrap->string(),
+        "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/lib", "/lib",
+    };
+    if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
+    if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
+    argv.insert(argv.end(), {
+        "--ro-bind", app_path.string(), "/in.AppImage",
+        "--bind", canon_out.string(), "/out",
+        "--tmpfs", "/tmp",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--chdir", "/out",
+        "--",
+    });
+    argv.insert(argv.end(), inner.begin(), inner.end());
+    return argv;
   };
+  bool use_bwrap = which_in_path("bwrap").has_value();
+  std::string in_arg = use_bwrap ? "/in.AppImage" : app_path.string();
+  std::string dst_arg = use_bwrap ? "/out" : canon_out.string();
 
   if (format_is_squashfs(insp->format)) {
     auto bin = which_in_path("unsquashfs");
     if (!bin) return std::unexpected("'unsquashfs' (squashfs-tools) is required for full extraction");
-    if (auto ok = run_sync_quiet({
-            bin->string(),
-            "-f", "-n", "-no-xattrs",
-            "-o", std::to_string(*insp->payload_offset),
-            "-d", out_dir.string(),
-            app_path.string(),
-        });
-        !ok) {
+    auto argv = wrap_bwrap({
+        bin->string(),
+        "-f", "-n", "-no-xattrs",
+        "-o", std::to_string(*insp->payload_offset),
+        "-d", dst_arg,
+        in_arg,
+    });
+    if (!run_cmd_checked(argv, 60)) {
       return std::unexpected("unsquashfs extraction failed");
     }
   } else if (format_is_dwarfs(insp->format)) {
     auto dw = which_in_path("dwarfsextract");
     if (!dw) return std::unexpected("'dwarfsextract' is required to extract DwarFS AppImages");
-    fs::create_directories(out_dir, ec);
-    if (auto ok = run_sync_quiet({
-            dw->string(),
-            "-i", app_path.string(),
-            "-o", out_dir.string(),
-            "-O", std::to_string(*insp->payload_offset),
-        });
-        !ok) {
+    auto argv = wrap_bwrap({
+        dw->string(),
+        "-i", in_arg,
+        "-o", dst_arg,
+        "-O", std::to_string(*insp->payload_offset),
+    });
+    if (!run_cmd_checked(argv, 60)) {
       return std::unexpected("dwarfsextract extraction failed");
     }
   } else {
@@ -1989,7 +2064,7 @@ std::expected<DaemonStatus, std::string> install_systemd_daemon(const Paths& pat
         "Description=Capsule AppImages folder watcher\n\n"
         "[Service]\n"
         "Type=simple\n"
-        "ExecStart=" + quote_exec_arg(bin.string()) + " watch\n"
+        "ExecStart=" + quote_exec_arg(bin.string()) + " sync --watch\n"
         "Restart=on-failure\n"
         "RestartSec=5\n\n"
         "[Install]\n"
@@ -2002,10 +2077,15 @@ std::expected<DaemonStatus, std::string> install_systemd_daemon(const Paths& pat
   }
 
   if (auto sc = which_in_path("systemctl"); sc && can_talk_systemd_user(paths)) {
-    spawn_detached_quiet({sc->string(), "--user", "daemon-reload"});
-    spawn_detached_quiet({sc->string(), "--user", "enable", "--now", "capsule-check.timer"});
-    if (include_watch) {
-      spawn_detached_quiet({sc->string(), "--user", "enable", "--now", "capsule-watch.service"});
+    if (!run_cmd_checked({sc->string(), "--user", "daemon-reload"}, 15)) {
+      return std::unexpected("systemctl --user daemon-reload failed");
+    }
+    if (!run_cmd_checked({sc->string(), "--user", "enable", "--now", "capsule-check.timer"}, 15)) {
+      return std::unexpected("systemctl --user enable capsule-check.timer failed");
+    }
+    if (include_watch &&
+        !run_cmd_checked({sc->string(), "--user", "enable", "--now", "capsule-watch.service"}, 15)) {
+      return std::unexpected("systemctl --user enable capsule-watch.service failed");
     }
   }
   return systemd_daemon_status(paths, db);
@@ -2015,15 +2095,17 @@ std::expected<DaemonStatus, std::string> uninstall_systemd_daemon(const Paths& p
                                                                   const Database& db) {
   fs::path udir = systemd_user_units_dir(paths);
   if (auto sc = which_in_path("systemctl"); sc && can_talk_systemd_user(paths)) {
-    spawn_detached_quiet({sc->string(), "--user", "disable", "--now", "capsule-check.timer"});
-    spawn_detached_quiet({sc->string(), "--user", "disable", "--now", "capsule-watch.service"});
+    (void)run_cmd_checked({sc->string(), "--user", "disable", "--now", "capsule-check.timer"}, 15);
+    (void)run_cmd_checked({sc->string(), "--user", "disable", "--now", "capsule-watch.service"}, 15);
   }
   std::error_code ec;
   fs::remove(udir / "capsule-check.timer", ec);
   fs::remove(udir / "capsule-check.service", ec);
   fs::remove(udir / "capsule-watch.service", ec);
   if (auto sc = which_in_path("systemctl"); sc && can_talk_systemd_user(paths)) {
-    spawn_detached_quiet({sc->string(), "--user", "daemon-reload"});
+    if (!run_cmd_checked({sc->string(), "--user", "daemon-reload"}, 15)) {
+      return std::unexpected("systemctl --user daemon-reload failed after uninstall");
+    }
   }
   return systemd_daemon_status(paths, db);
 }
@@ -2090,9 +2172,11 @@ std::expected<std::vector<VerifyItemResult>, std::string> verify_installed_apps(
       r.status = "mismatch";
     }
 
+    std::optional<ElfInspection> elf_insp;
     if (auto insp = inspect_appimage(p); insp) {
       r.has_embedded_signature = insp->has_embedded_signature;
       r.has_embedded_sig_key = insp->has_embedded_sig_key;
+      elf_insp = std::move(*insp);
     }
 
     if (gpg_bin) {
@@ -2105,28 +2189,57 @@ std::expected<std::vector<VerifyItemResult>, std::string> verify_installed_apps(
         }
       }
       if (sig_file) {
-        pid_t pid = ::fork();
-        if (pid == 0) {
-          int devnull = ::open("/dev/null", O_RDWR);
-          if (devnull >= 0) {
-            ::dup2(devnull, STDIN_FILENO);
-            ::dup2(devnull, STDOUT_FILENO);
-            ::dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) ::close(devnull);
+        bool ok_gpg = run_cmd_checked({
+            gpg_bin->string(), "--batch", "--no-tty", "--verify",
+            sig_file->string(), p.string(),
+        }, 15);
+        r.gpg_status = ok_gpg ? "valid" : "untrusted_or_failed";
+      } else if (elf_insp && elf_insp->has_embedded_signature && elf_insp->sig_section) {
+        auto sig_txt = read_elf_section_trimmed(p, *elf_insp->sig_section, 16384);
+        auto payload_sha = sha256_appimage_payload_for_sig(p, *elf_insp);
+        if (sig_txt && payload_sha && !sig_txt->empty()) {
+          std::string tmpl = (fs::temp_directory_path() / "capsule-gpg-XXXXXX").string();
+          if (char* td = ::mkdtemp(tmpl.data()); td) {
+            fs::path tmp_dir(td);
+            (void)set_file_mode(tmp_dir, 0700);
+            fs::path sf = tmp_dir / "sig.asc";
+            fs::path df = tmp_dir / "digest.txt";
+            {
+              std::ofstream os(sf, std::ios::binary);
+              os.write(sig_txt->data(), static_cast<std::streamsize>(sig_txt->size()));
+            }
+            {
+              std::ofstream od(df, std::ios::binary);
+              od.write(payload_sha->data(), static_cast<std::streamsize>(payload_sha->size()));
+            }
+            if (run_cmd_checked({gpg_bin->string(), "--batch", "--no-tty", "--verify", sf.string(), df.string()}, 15)) {
+              r.gpg_status = "embedded_trusted";
+            } else if (elf_insp->has_embedded_sig_key && elf_insp->sig_key_section) {
+              auto key_txt = read_elf_section_trimmed(p, *elf_insp->sig_key_section, 32768);
+              if (key_txt && !key_txt->empty()) {
+                fs::path gnupg_dir = tmp_dir / "gnupg";
+                fs::create_directories(gnupg_dir, ec);
+                (void)set_file_mode(gnupg_dir, 0700);
+                fs::path kf = tmp_dir / "key.asc";
+                {
+                  std::ofstream ok(kf, std::ios::binary);
+                  ok.write(key_txt->data(), static_cast<std::streamsize>(key_txt->size()));
+                }
+                std::pair<std::string, std::string> env_pair{"GNUPGHOME", gnupg_dir.string()};
+                (void)run_cmd_checked({gpg_bin->string(), "--batch", "--no-tty", "--import", kf.string()}, 15, env_pair);
+                if (run_cmd_checked({gpg_bin->string(), "--batch", "--no-tty", "--verify", sf.string(), df.string()}, 15, env_pair)) {
+                  r.gpg_status = "embedded_self_signed";
+                } else {
+                  r.gpg_status = "embedded_invalid";
+                }
+              } else {
+                r.gpg_status = "embedded_untrusted";
+              }
+            } else {
+              r.gpg_status = "embedded_untrusted";
+            }
+            fs::remove_all(tmp_dir, ec);
           }
-          std::vector<std::string> argv = {
-              gpg_bin->string(), "--batch", "--no-tty", "--verify",
-              sig_file->string(), p.string(),
-          };
-          std::vector<char*> cargv;
-          for (auto& s : argv) cargv.push_back(s.data());
-          cargv.push_back(nullptr);
-          ::execv(cargv[0], cargv.data());
-          ::_exit(127);
-        } else if (pid > 0) {
-          int status = 0;
-          ::waitpid(pid, &status, 0);
-          r.gpg_status = (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? "valid" : "untrusted_or_failed";
         }
       }
     }

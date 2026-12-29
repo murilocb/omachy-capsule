@@ -525,18 +525,48 @@ extract_squashfs_via_unsquashfs(const fs::path& path, uint64_t offset, const Elf
   auto bin = which_in_path("unsquashfs");
   if (!bin) return std::nullopt;
 
+  std::error_code ec;
+  fs::path canon = fs::canonical(path, ec);
+  if (ec) return std::nullopt;
+
   std::string tmpl = (fs::temp_directory_path() / "capsule-sq-XXXXXX").string();
   char* created = ::mkdtemp(tmpl.data());
   if (!created) return std::nullopt;
   fs::path tmp_dir(created);
   fs::path out_dir = tmp_dir / "sq";
 
-  std::vector<std::string> argv = {
+  std::vector<std::string> argv;
+  auto bwrap = which_in_path("bwrap");
+  std::string in_arg = canon.string();
+  std::string dst_arg = out_dir.string();
+  if (bwrap) {
+    argv = {
+        bwrap->string(),
+        "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/lib", "/lib",
+    };
+    if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
+    if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
+    argv.insert(argv.end(), {
+        "--ro-bind", canon.string(), "/in.AppImage",
+        "--bind", tmp_dir.string(), "/out",
+        "--tmpfs", "/tmp",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--chdir", "/out",
+        "--",
+    });
+    in_arg = "/in.AppImage";
+    dst_arg = "/out/sq";
+  }
+
+  argv.insert(argv.end(), {
       bin->string(),
       "-f", "-n", "-q", "-no-xattrs",
       "-o", std::to_string(offset),
-      "-d", out_dir.string(),
-      path.string(),
+      "-d", dst_arg,
+      in_arg,
       "-wildcards",
       "*.desktop",
       "usr/share/applications/*.desktop",
@@ -551,10 +581,9 @@ extract_squashfs_via_unsquashfs(const fs::path& path, uint64_t offset, const Elf
       "resources/app-update.yml",
       "usr/share/metainfo/*.xml",
       "share/metainfo/*.xml",
-  };
+  });
   run_process_with_timeout(argv, 15);
   auto res = extract_from_temp_dir(path, out_dir, insp);
-  std::error_code ec;
   fs::remove_all(tmp_dir, ec);
   return res;
 }

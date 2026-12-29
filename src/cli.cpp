@@ -531,6 +531,9 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
       sj["has_gitlab_token"] = stored_tok.gitlab.has_value();
       payload["settings"] = std::move(sj);
       payload["last_checked_at"] = Json::from_optional(db.latest_checked_at());
+      auto dst = systemd_daemon_status(paths, db);
+      payload["daemon_check_installed"] = dst.check_timer_installed;
+      payload["daemon_watch_installed"] = dst.watch_service_installed;
       print_json_ok(payload);
       return {};
     }
@@ -1052,7 +1055,10 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     size_t failures = 0;
     Json arr = Json::array();
     for (const auto& r : *res) {
-      if (r.status == "mismatch" || r.status == "missing" || r.status == "error") ++failures;
+      if (r.status == "mismatch" || r.status == "missing" || r.status == "error" ||
+          r.gpg_status == "embedded_invalid") {
+        ++failures;
+      }
       arr.push_back(r.to_json());
     }
     if (json) {
@@ -1840,6 +1846,19 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     TokenStore tokens = load_stored_tokens(paths);
     bool mutated = false;
     bool tokens_mutated = false;
+    bool interval_changed = false;
+
+    auto read_stdin_bounded = [](size_t max_bytes) -> std::string {
+      std::string out;
+      char buf[1024];
+      while (std::cin && out.size() < max_bytes) {
+        std::cin.read(buf, static_cast<std::streamsize>(std::min<size_t>(sizeof(buf), max_bytes - out.size())));
+        std::streamsize n = std::cin.gcount();
+        if (n <= 0) break;
+        out.append(buf, static_cast<size_t>(n));
+      }
+      return out;
+    };
 
     for (size_t i = 1; i < args.size(); ++i) {
       const auto& a = args[i];
@@ -1854,6 +1873,30 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         tokens.gitlab = v->empty() ? std::nullopt : std::optional<std::string>(*v);
         tokens_mutated = true;
+      } else if (a == "--github-token-stdin") {
+        std::string v = trim_ascii(read_stdin_bounded(8192));
+        tokens.github = v.empty() ? std::nullopt : std::optional<std::string>(std::move(v));
+        tokens_mutated = true;
+      } else if (a == "--gitlab-token-stdin") {
+        std::string v = trim_ascii(read_stdin_bounded(8192));
+        tokens.gitlab = v.empty() ? std::nullopt : std::optional<std::string>(std::move(v));
+        tokens_mutated = true;
+      } else if (a == "--tokens-stdin") {
+        std::string raw = read_stdin_bounded(16384);
+        auto parsed = Json::parse(raw);
+        if (!parsed || !parsed->is_object()) {
+          return std::unexpected("invalid JSON payload for --tokens-stdin");
+        }
+        if (auto gh = parsed->get_string("github"); gh) {
+          std::string t = trim_ascii(*gh);
+          tokens.github = t.empty() ? std::nullopt : std::optional<std::string>(std::move(t));
+          tokens_mutated = true;
+        }
+        if (auto gl = parsed->get_string("gitlab"); gl) {
+          std::string t = trim_ascii(*gl);
+          tokens.gitlab = t.empty() ? std::nullopt : std::optional<std::string>(std::move(t));
+          tokens_mutated = true;
+        }
       } else if (a == "--interval") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         uint64_t n = 0;
@@ -1861,7 +1904,9 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         if (res.ec != std::errc{} || res.ptr != v->data() + v->size()) {
           return std::unexpected("invalid --interval value: " + *v);
         }
-        s.check_interval_minutes = static_cast<uint32_t>(std::clamp<uint64_t>(n, 5, 10080));
+        uint32_t next_interval = static_cast<uint32_t>(std::clamp<uint64_t>(n, 5, 10080));
+        if (next_interval != s.check_interval_minutes) interval_changed = true;
+        s.check_interval_minutes = next_interval;
         mutated = true;
       } else if (a == "--auto-check" || a == "--move-on-integrate" || a == "--keep-backup" ||
                  a == "--create-symlinks" || a == "--watch-folder" || a == "--notify-updates") {
@@ -1881,6 +1926,12 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
 
     if (mutated) {
       if (auto ok = db.save_settings(s); !ok) return std::unexpected(ok.error());
+      if (interval_changed) {
+        auto dst = systemd_daemon_status(paths, db);
+        if (dst.check_timer_installed) {
+          (void)install_systemd_daemon(paths, db, dst.watch_service_installed);
+        }
+      }
     }
     if (tokens_mutated) {
       if (auto ok = save_stored_tokens(paths, tokens); !ok) return std::unexpected(ok.error());

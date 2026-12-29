@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  release-linux-x86_64:
+  build-x86_64:
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
@@ -18,20 +18,76 @@ jobs:
       - name: Install build and runtime dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            git cmake ninja gcc pkgconf \
+            git cmake ninja gcc pkgconf tar \
             sqlite curl openssl zlib zstd xz lz4
 
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build Release binary and run tests
+      - name: Build Release binary, verify hardening, and run tests
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
           ctest --test-dir build --output-on-failure
+          readelf -hW build/capsule | grep -q 'Type:.*DYN'
+          readelf -lW build/capsule | grep -q 'GNU_RELRO'
+          readelf -dW build/capsule | grep -q 'BIND_NOW'
+          ! readelf -lW build/capsule | grep 'GNU_STACK' | grep -q 'RWE'
           mkdir -p dist
           install -m 0755 build/capsule dist/capsule-linux-x86_64
-          (cd dist && sha256sum capsule-linux-x86_64 > SHA256SUMS)
+          tar -czf dist/capsule-plugin.tar.gz manifest.json LICENSE install.sh CMakeLists.txt plugin src
+
+      - name: Upload x86_64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-x86_64
+          path: dist/*
+
+  build-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Install build and runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config \
+            libsqlite3-dev libcurl4-openssl-dev libssl-dev \
+            zlib1g-dev libzstd-dev liblzma-dev liblz4-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Release binary, verify hardening, and run tests
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          readelf -hW build/capsule | grep -q 'Type:.*DYN'
+          readelf -lW build/capsule | grep -q 'GNU_RELRO'
+          readelf -dW build/capsule | grep -q 'BIND_NOW'
+          ! readelf -lW build/capsule | grep 'GNU_STACK' | grep -q 'RWE'
+          mkdir -p dist
+          install -m 0755 build/capsule dist/capsule-linux-aarch64
+
+      - name: Upload aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-aarch64
+          path: dist/capsule-linux-aarch64
+
+  publish:
+    needs: [build-x86_64, build-aarch64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          (cd dist && sha256sum capsule-linux-x86_64 capsule-linux-aarch64 capsule-plugin.tar.gz > SHA256SUMS)
           cat dist/SHA256SUMS
 
       - name: Publish GitHub Release
@@ -40,4 +96,6 @@ jobs:
           generate_release_notes: true
           files: |
             dist/capsule-linux-x86_64
+            dist/capsule-linux-aarch64
+            dist/capsule-plugin.tar.gz
             dist/SHA256SUMS

@@ -438,13 +438,22 @@ Item {
     args.push("--keep-backup", s.keep_backup ? "true" : "false")
     args.push("--create-symlinks", s.create_symlinks ? "true" : "false")
     args.push("--watch-folder", s.watch_folder ? "true" : "false")
+    var tokObj = {}
+    var hasTok = false
     if (s.github_token !== undefined && s.github_token !== null) {
-      args.push("--github-token", String(s.github_token))
+      tokObj.github = String(s.github_token)
+      hasTok = true
     }
     if (s.gitlab_token !== undefined && s.gitlab_token !== null) {
-      args.push("--gitlab-token", String(s.gitlab_token))
+      tokObj.gitlab = String(s.gitlab_token)
+      hasTok = true
     }
-    runAction("save-settings", "settings", args)
+    var stdinPayload = ""
+    if (hasTok) {
+      args.push("--tokens-stdin")
+      stdinPayload = JSON.stringify(tokObj)
+    }
+    runAction("save-settings", "settings", args, stdinPayload)
   }
 
   function cleanupBackups() {
@@ -467,7 +476,7 @@ Item {
     runAction("import", inputPath, args)
   }
 
-  function runAction(kind, label, cmd) {
+  function runAction(kind, label, cmd, stdinPayload) {
     if (!ready) {
       console.warn("Capsule runAction blocked (service not ready):", kind)
       return Store.setError(strings.t("service.requireCli"))
@@ -475,7 +484,7 @@ Item {
     if (!actionProc.running && actionQueue.length === 0) {
       actionBatchError = ""
     }
-    actionQueue.push({ kind: kind, label: label, cmd: cmd })
+    actionQueue.push({ kind: kind, label: label, cmd: cmd, stdinPayload: String(stdinPayload || "") })
     pumpActionQueue()
   }
 
@@ -486,7 +495,16 @@ Item {
     actionLabel = next.label
     actionStdout = ""
     actionStderrTail = ""
-    actionProc.exec(next.cmd)
+    if (next.stdinPayload && next.stdinPayload.length > 0) {
+      actionProc.pendingStdin = next.stdinPayload
+      actionProc.stdinEnabled = true
+      actionProc.command = next.cmd
+      actionProc.running = true
+    } else {
+      actionProc.pendingStdin = ""
+      actionProc.stdinEnabled = false
+      actionProc.exec(next.cmd)
+    }
   }
 
   function armCheckTimer(initialDelay) {
@@ -504,7 +522,7 @@ Item {
     watcherRetry.stop()
     Store.setSettings(settings)
     armCheckTimer(initial)
-    restartWatcher = !!settings.watch_folder && ready && cliCompatible
+    restartWatcher = !!settings.watch_folder && !Store.data.daemonWatchInstalled && ready && cliCompatible
     if (watchProc.running) {
       if (!restartWatcher || watchedFolder !== settings.appimages_dir) watchProc.running = false
       else restartWatcher = false
@@ -771,6 +789,14 @@ Item {
 
   Process {
     id: actionProc
+    property string pendingStdin: ""
+    onStarted: {
+      if (stdinEnabled) {
+        write(pendingStdin)
+        pendingStdin = ""
+        stdinEnabled = false
+      }
+    }
     stdout: SplitParser {
       onRead: function(line) { root.actionStdout += line + "\n" }
     }
@@ -803,12 +829,40 @@ Item {
           else notice = strings.t("service.repaired").arg(String(fixCount)).arg(String(issCount)).arg(String(remCount))
         } else if (root.actionKind === "verify") {
           var fails = env.data ? (env.data.failures || 0) : 0
-          var total = env.data && Array.isArray(env.data.items) ? env.data.items.length : 0
+          var itemsArr = env.data && Array.isArray(env.data.items) ? env.data.items : []
+          var total = itemsArr.length
+          var signedCount = 0
+          var failedIds = []
+          for (var vi = 0; vi < itemsArr.length; vi++) {
+            var vr = itemsArr[vi]
+            if (vr.gpg_status === "valid" || vr.gpg_status === "embedded_trusted" || vr.gpg_status === "embedded_self_signed") {
+              signedCount += 1
+            }
+            if (vr.status === "mismatch" || vr.status === "missing" || vr.status === "error" || vr.gpg_status === "embedded_invalid") {
+              failedIds.push(vr.app_id || vr.name || "?")
+            }
+          }
+          if (typeof Store.setVerifySummary === "function") {
+            Store.setVerifySummary({
+              total: total,
+              failures: fails,
+              signedCount: signedCount,
+              failedApps: failedIds
+            })
+          }
           if (fails === 0) notice = strings.t("service.verifiedOk").arg(String(total))
           else Store.setError(strings.t("service.verifiedFail").arg(String(fails)).arg(String(total)))
         } else if (root.actionKind === "daemon-install") {
+          if (env.data && typeof Store.setDaemonStatus === "function") {
+            Store.setDaemonStatus(!!env.data.check_timer_installed, !!env.data.watch_service_installed)
+            root.applySettings(Store.data.settings, false)
+          }
           notice = strings.t("service.daemonInstalled")
         } else if (root.actionKind === "daemon-uninstall") {
+          if (env.data && typeof Store.setDaemonStatus === "function") {
+            Store.setDaemonStatus(!!env.data.check_timer_installed, !!env.data.watch_service_installed)
+            root.applySettings(Store.data.settings, false)
+          }
           notice = strings.t("service.daemonRemoved")
         } else if (root.actionKind === "integrate") notice = strings.t("service.integrated").arg(env.data && env.data.name ? env.data.name : root.actionLabel)
         else if (root.actionKind === "save-source" || root.actionKind === "save-config") notice = strings.t("service.saved").arg(root.actionLabel)

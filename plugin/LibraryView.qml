@@ -1015,6 +1015,79 @@ Item {
                   }
                 }
 
+                Rectangle {
+                  Layout.fillWidth: true
+                  visible: host.selectedApp && host.selectedApp.update_source && !!host.selectedApp.update_source.last_error
+                  implicitHeight: errCardCol.implicitHeight + Style.space(14)
+                  radius: Style.cornerRadius
+                  color: Util.alpha(host.urgentCol, 0.12)
+                  border.width: 1
+                  border.color: Util.alpha(host.urgentCol, 0.42)
+
+                  ColumnLayout {
+                    id: errCardCol
+                    anchors.fill: parent
+                    anchors.margins: Style.space(7)
+                    spacing: Style.space(5)
+
+                    Text {
+                      Layout.fillWidth: true
+                      Layout.minimumWidth: 0
+                      text: "󰀪 " + catalog.t("inspector.updateError")
+                      textFormat: Text.PlainText
+                      font.family: host.fontFam
+                      font.pixelSize: Style.font.caption
+                      font.weight: Font.DemiBold
+                      color: host.urgentCol
+                    }
+
+                    Text {
+                      Layout.fillWidth: true
+                      Layout.minimumWidth: 0
+                      wrapMode: Text.WordWrap
+                      text: (host.selectedApp && host.selectedApp.update_source && host.selectedApp.update_source.last_error)
+                        ? String(host.selectedApp.update_source.last_error)
+                        : ""
+                      textFormat: Text.PlainText
+                      font.family: host.fontFam
+                      font.pixelSize: Style.font.caption
+                      color: host.fg
+                    }
+
+                    RowLayout {
+                      Layout.fillWidth: true
+                      spacing: Style.space(6)
+                      Button {
+                        iconText: "󰔪"
+                        iconSize: Style.font.caption
+                        text: catalog.t("inspector.retryCheck")
+                        fontSize: Style.font.caption
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(3)
+                        bordered: true
+                        onClicked: {
+                          var svc = host.service ? host.service() : Store.service()
+                          if (svc && host.selectedApp) svc.checkUpdates(host.selectedApp.id, false)
+                        }
+                      }
+                      Button {
+                        iconText: "󰒓"
+                        iconSize: Style.font.caption
+                        text: catalog.t("inspector.editSource")
+                        fontSize: Style.font.caption
+                        horizontalPadding: Style.space(8)
+                        verticalPadding: Style.space(3)
+                        bordered: true
+                        onClicked: {
+                          if (host.selectedApp) host.loadConfigFormFor(host.selectedApp)
+                          host.inspectorTab = "config"
+                        }
+                      }
+                      Item { Layout.fillWidth: true }
+                    }
+                  }
+                }
+
                 PanelSectionHeader {
                   text: catalog.t("inspector.actions")
                   foreground: host.fg

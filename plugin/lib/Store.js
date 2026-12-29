@@ -21,11 +21,14 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.8.0",
+  expectedVersion: "0.9.0",
   cliBuilding: false,
   autoBuildAttemptedFor: "",
   checking: false,
   syncing: false,
+  daemonInstalled: false,
+  daemonWatchInstalled: false,
+  verifySummary: null,
   // Map appId -> { stage, percent, downloaded, total, usedDelta, message }
   activeJobs: {},
   settings: {
@@ -190,8 +193,25 @@ function setStatusMeta(meta, deferNotify) {
   if (typeof meta.backups_count === "number") data.backupsCount = meta.backups_count
   if (typeof meta.backups_total_bytes === "number") data.backupsTotalBytes = meta.backups_total_bytes
   if (meta.last_checked_at !== undefined) data.lastCheckedAt = meta.last_checked_at || ""
+  if (typeof meta.daemon_check_installed === "boolean") data.daemonInstalled = meta.daemon_check_installed
+  if (typeof meta.daemon_watch_installed === "boolean") data.daemonWatchInstalled = meta.daemon_watch_installed
   data.cliMissing = false
   if (!deferNotify) notify()
+}
+
+function setDaemonStatus(checkInstalled, watchInstalled) {
+  var c = !!checkInstalled
+  var w = !!watchInstalled
+  if (data.daemonInstalled !== c || data.daemonWatchInstalled !== w) {
+    data.daemonInstalled = c
+    data.daemonWatchInstalled = w
+    notify()
+  }
+}
+
+function setVerifySummary(summary) {
+  data.verifySummary = summary || null
+  notify()
 }
 
 function setSettings(s) {

@@ -87,6 +87,7 @@ std::optional<ZsyncDownloadReport> try_delta_download(
   };
 
   while (matched_count < num_blocks) {
+    if (is_net_cancelled()) return std::nullopt;
     seed.read(reinterpret_cast<char*>(win.data() + carry),
               static_cast<std::streamsize>(chunk_cap - carry));
     size_t got = static_cast<size_t>(seed.gcount());
@@ -101,6 +102,7 @@ std::optional<ZsyncDownloadReport> try_delta_download(
       bool need_init = true;
 
       while (pos <= limit && matched_count < num_blocks) {
+        if ((pos & 0xFFFFu) == 0 && is_net_cancelled()) return std::nullopt;
         if (need_init) {
           a = 0;
           b = 0;
@@ -445,6 +447,7 @@ std::expected<ZsyncDownloadReport, std::string> download_with_zsync(
     if (auto delta = try_delta_download(client, control, *seed_path, dest_path, on_progress); delta) {
       return *delta;
     }
+    if (is_net_cancelled()) return std::unexpected("cancelled by user");
   }
 
   auto summary = client.download_to_file(control.target_url, dest_path, kMaxDownloadBytes, on_progress,

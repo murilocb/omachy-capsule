@@ -8,11 +8,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -635,11 +637,14 @@ std::expected<ResolvedRelease, std::string> resolve_specific_tag(
   probe.allow_prereleases = true;
   probe.tag_prefix.reset();
 
+  auto enc_tag = encode_url_path_segment(tag);
+  if (!enc_tag) return std::unexpected(enc_tag.error());
+
   if (src.kind == "github") {
     if (!src.repo || !is_valid_repo_slug(*src.repo, false)) {
       return std::unexpected("invalid GitHub repository");
     }
-    std::string api_url = "https://api.github.com/repos/" + *src.repo + "/releases/tags/" + std::string(tag);
+    std::string api_url = "https://api.github.com/repos/" + *src.repo + "/releases/tags/" + *enc_tag;
     auto fetched = client.get_bytes(api_url, std::nullopt, github_token,
                                     "application/vnd.github+json", kMaxMetadataBytes);
     if (!fetched) return std::unexpected(fetched.error());
@@ -658,7 +663,7 @@ std::expected<ResolvedRelease, std::string> resolve_specific_tag(
     }
     std::string base = (src.url && !src.url->empty()) ? *src.url : "https://codeberg.org";
     while (!base.empty() && base.back() == '/') base.pop_back();
-    std::string api_url = base + "/api/v1/repos/" + *src.repo + "/releases/tags/" + std::string(tag);
+    std::string api_url = base + "/api/v1/repos/" + *src.repo + "/releases/tags/" + *enc_tag;
     auto fetched = client.get_bytes(api_url, std::nullopt, std::nullopt, std::nullopt, kMaxMetadataBytes);
     if (!fetched) return std::unexpected(fetched.error());
     std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
@@ -681,7 +686,7 @@ std::expected<ResolvedRelease, std::string> resolve_specific_tag(
       if (c == '/') encoded += "%2F";
       else encoded.push_back(c);
     }
-    std::string api_url = base + "/api/v4/projects/" + encoded + "/releases/" + std::string(tag);
+    std::string api_url = base + "/api/v4/projects/" + encoded + "/releases/" + *enc_tag;
     auto fetched = client.get_bytes(api_url, std::nullopt, std::nullopt, std::nullopt,
                                     kMaxMetadataBytes, false, gitlab_token);
     if (!fetched) return std::unexpected(fetched.error());
@@ -912,6 +917,27 @@ Json UpdateApplyResult::to_json() const {
   j["downloaded_bytes"] = downloaded_bytes;
   j["backup_saved"] = backup_saved;
   return j;
+}
+
+std::expected<std::string, std::string> encode_url_path_segment(std::string_view raw) {
+  std::string trimmed = trim_ascii(raw);
+  if (trimmed.empty() || trimmed.size() > 256 || trimmed == "." || trimmed == "..") {
+    return std::unexpected("invalid URL path segment");
+  }
+  std::string out;
+  out.reserve(trimmed.size() + 8);
+  for (char raw_c : trimmed) {
+    unsigned char c = static_cast<unsigned char>(raw_c);
+    if (c < 0x20 || c == 0x7F) return std::unexpected("control character in URL path segment");
+    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out.push_back(static_cast<char>(c));
+    } else {
+      char buf[4];
+      std::snprintf(buf, sizeof(buf), "%%%02X", static_cast<unsigned>(c));
+      out += buf;
+    }
+  }
+  return out;
 }
 
 std::string escape_pango_markup(std::string_view input) {
@@ -1200,9 +1226,26 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   std::error_code ec;
   fs::create_directories(app_path.parent_path(), ec);
 
+  auto pre_settings = db.get_settings(paths);
+  if (!pre_settings) return std::unexpected(pre_settings.error());
+
   uint64_t need_bytes = expected_size
                             ? (*expected_size + 64ULL * 1024ULL * 1024ULL)
                             : (256ULL * 1024ULL * 1024ULL);
+  if (pre_settings->keep_backup && fs::is_regular_file(app_path, ec)) {
+    uint64_t old_sz = fs::file_size(app_path, ec);
+    if (!ec && old_sz > 0) {
+      struct stat dst_st{}, bak_st{};
+      fs::create_directories(paths.backups_dir(), ec);
+      if (::stat(app_path.parent_path().c_str(), &dst_st) == 0 &&
+          ::stat(paths.backups_dir().c_str(), &bak_st) == 0 &&
+          dst_st.st_dev == bak_st.st_dev) {
+        need_bytes += old_sz;
+      } else if (auto bsp = check_free_disk_space(paths.backups_dir(), old_sz + 32ULL * 1024ULL * 1024ULL); !bsp) {
+        return std::unexpected(bsp.error());
+      }
+    }
+  }
   if (auto sp = check_free_disk_space(app_path.parent_path(), need_bytes); !sp) {
     return std::unexpected(sp.error());
   }
@@ -1775,6 +1818,11 @@ std::expected<AppRecord, std::string> install_from_repo(
       if (to_lower_ascii(summary.sha256) != exp) {
         return std::unexpected("SHA-256 mismatch downloading " + resolved->asset_name);
       }
+    } else if (resolved->digest->starts_with("sha512:")) {
+      std::string exp = to_lower_ascii(resolved->digest->substr(7));
+      if (to_lower_ascii(summary.sha512) != exp) {
+        return std::unexpected("SHA-512 mismatch downloading " + resolved->asset_name);
+      }
     } else if (resolved->digest->starts_with("sha1:")) {
       std::string exp = to_lower_ascii(resolved->digest->substr(5));
       if (to_lower_ascii(summary.sha1) != exp) {
@@ -2253,7 +2301,9 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
         prev_etag ? std::optional<std::string_view>(*prev_etag) : std::nullopt,
         std::nullopt, "application/json", kMaxCatalogBytes);
     if (fetched) {
-      if (!fetched->not_modified) {
+      if (fetched->not_modified) {
+        fs::last_write_time(cache_file, fs::file_time_type::clock::now(), ec);
+      } else {
         raw_json.assign(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
         (void)atomic_write_bytes(cache_file, fetched->body, 0644);
         updated_cache = true;

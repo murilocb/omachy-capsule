@@ -1724,6 +1724,208 @@ TEST_CASE(v080_parser_hardening_verify_history_themes_and_completions) {
   }
 }
 
+TEST_CASE(v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening) {
+  TempDir tmp;
+  Paths p = Paths::in_dir(tmp.path);
+  EXPECT(p.ensure_dirs().has_value());
+  fs::create_directories(p.default_appimages_dir);
+
+  EXPECT((fs::status(p.state_dir).permissions() & fs::perms::group_all) == fs::perms::none);
+  EXPECT((fs::status(p.state_dir).permissions() & fs::perms::others_all) == fs::perms::none);
+  EXPECT((fs::status(p.backups_dir()).permissions() & fs::perms::others_all) == fs::perms::none);
+  EXPECT((fs::status(p.locks_dir()).permissions() & fs::perms::others_all) == fs::perms::none);
+
+  auto db = Database::open(p.db_path()).value();
+  EXPECT((fs::status(p.db_path()).permissions() & fs::perms::others_all) == fs::perms::none);
+  EXPECT(db.integrity_check().value() == true);
+
+  (void)set_file_mode(p.state_dir, 0755);
+  (void)set_file_mode(p.db_path(), 0644);
+  auto perm_doc = run_doctor(p, db, true).value();
+  EXPECT(perm_doc.fixed_count >= 2);
+  EXPECT((fs::status(p.state_dir).permissions() & fs::perms::others_all) == fs::perms::none);
+  EXPECT((fs::status(p.db_path()).permissions() & fs::perms::others_all) == fs::perms::none);
+
+  fs::create_directories(p.home_dir / "Downloads");
+  fs::create_directories(p.home_dir / ".ssh");
+  fs::create_directories(p.home_dir / ".config/capsule");
+  auto binds = parse_sandbox_extra_paths(
+      "~/Downloads:ro, ~:rw, ~/.ssh:ro, ~/.config/capsule:rw, /etc/passwd:rw, /etc/shadow:ro",
+      p.home_dir);
+  EXPECT(binds.size() == 1 && binds[0].host_path == fs::canonical(p.home_dir / "Downloads") && !binds[0].read_write);
+
+  fs::path fake_xauth = p.home_dir / ".Xauthority";
+  { std::ofstream xf(fake_xauth); xf << "xauth"; }
+  fs::path fake_x11_sock = "/tmp/.X11-unix/X0";
+  std::map<std::string, std::string> x_env = {
+      {"DISPLAY", ":0"},
+      {"XAUTHORITY", fake_xauth.string()},
+      {"LANG", "C.UTF-8"},
+  };
+  BwrapLaunchOptions bopts{
+      .bwrap_bin = "/usr/bin/bwrap",
+      .app_path = tmp.path / "demo.AppImage",
+      .sandbox_home = tmp.path / "sbhome",
+      .host_home = p.home_dir,
+      .allow_net = true,
+      .strict_dev = true,
+      .wayland_hint = "x11",
+      .host_env_override = &x_env,
+      .app_id = "demo-app",
+      .gamemode = true,
+      .mangohud = true,
+      .gamemode_bin = fs::path("/usr/bin/gamemoderun"),
+      .mangohud_bin = fs::path("/usr/bin/mangohud"),
+  };
+  auto argv = build_bwrap_argv(bopts);
+  auto find_pair = [&](std::string_view a, std::string_view b) -> size_t {
+    for (size_t i = 0; i + 1 < argv.size(); ++i) {
+      if (argv[i] == a && argv[i + 1] == b) return i;
+    }
+    return argv.size();
+  };
+  EXPECT(find_pair("--setenv", "CAPSULE_APP_PATH") < argv.size());
+  EXPECT(find_pair("--setenv", "CAPSULE_APP_ID") < argv.size());
+  size_t dd_idx = static_cast<size_t>(std::find(argv.begin(), argv.end(), "--") - argv.begin());
+  EXPECT(dd_idx + 3 < argv.size());
+  EXPECT(argv[dd_idx + 1] == "/usr/bin/gamemoderun");
+  EXPECT(argv[dd_idx + 2] == "/usr/bin/mangohud");
+  EXPECT(argv[dd_idx + 3] == "/app.AppImage");
+  if (fs::exists(fake_x11_sock)) {
+    size_t home_bind = find_pair("--bind", bopts.sandbox_home.string());
+    size_t xauth_bind = find_pair("--ro-bind", fake_xauth.string());
+    EXPECT(home_bind < xauth_bind && xauth_bind < argv.size());
+  }
+  {
+    std::error_code rec;
+    if (fs::is_symlink(fs::symlink_status("/etc/resolv.conf", rec))) {
+      fs::path rcanon = fs::canonical("/etc/resolv.conf", rec);
+      if (!rec && !rcanon.string().starts_with("/etc/")) {
+        fs::path expect_bind = (rcanon.parent_path() == "/run/systemd/resolve")
+                                   ? rcanon.parent_path()
+                                   : rcanon;
+        EXPECT(find_pair("--ro-bind", expect_bind.string()) < argv.size());
+      }
+    }
+  }
+
+  EXPECT(encode_url_path_segment("desktop/v1.2.3").value() == "desktop%2Fv1.2.3");
+  EXPECT(encode_url_path_segment("1.0+build 2").value() == "1.0%2Bbuild%202");
+  EXPECT(!encode_url_path_segment("..").has_value());
+  EXPECT(!encode_url_path_segment("bad\ntag").has_value());
+
+  auto d_inst = install_systemd_daemon(p, db, true).value();
+  EXPECT(d_inst.watch_service_installed);
+  {
+    std::ifstream wf(fs::path(d_inst.units_dir) / "capsule-watch.service");
+    std::string wtxt((std::istreambuf_iterator<char>(wf)), std::istreambuf_iterator<char>());
+    EXPECT(wtxt.find(" sync --watch") != std::string::npos);
+  }
+  {
+    bool j = false;
+    EXPECT(run_cli({"settings", "--interval", "120"}, p, j).has_value());
+    std::ifstream tf(fs::path(d_inst.units_dir) / "capsule-check.timer");
+    std::string ttxt((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+    EXPECT(ttxt.find("OnUnitActiveSec=120min") != std::string::npos);
+  }
+  EXPECT(uninstall_systemd_daemon(p, db).has_value());
+
+  {
+    std::istringstream in_tok(R"({"github":"ghp_from_stdin","gitlab":"glpat_from_stdin"})");
+    auto* old_in = std::cin.rdbuf(in_tok.rdbuf());
+    bool j = false;
+    auto ok = run_cli({"settings", "--tokens-stdin"}, p, j);
+    std::cin.rdbuf(old_in);
+    EXPECT(ok.has_value());
+    auto loaded = load_stored_tokens(p);
+    EXPECT(loaded.github == "ghp_from_stdin" && loaded.gitlab == "glpat_from_stdin");
+  }
+  {
+    std::istringstream in_clr(R"({"github":""})");
+    auto* old_in = std::cin.rdbuf(in_clr.rdbuf());
+    bool j = false;
+    auto ok = run_cli({"settings", "--tokens-stdin"}, p, j);
+    std::cin.rdbuf(old_in);
+    EXPECT(ok.has_value());
+    auto loaded = load_stored_tokens(p);
+    EXPECT(!loaded.github.has_value() && loaded.gitlab == "glpat_from_stdin");
+  }
+
+  for (int i = 0; i < 510; ++i) {
+    EXPECT(db.record_update_history(UpdateHistoryEntry{
+        .app_id = "cap-test",
+        .from_version = std::to_string(i),
+        .to_version = std::to_string(i + 1),
+        .verification = "sha256",
+    }).has_value());
+  }
+  auto capped = db.list_update_history("cap-test", 200).value();
+  EXPECT(capped.size() == 200 && capped[0].to_version == "510");
+
+  auto write_signed_elf = [](const fs::path& out_path, std::string_view sig_content, std::string_view key_content) {
+    std::vector<uint8_t> data(64, 0);
+    data[0] = 0x7F; data[1] = 'E'; data[2] = 'L'; data[3] = 'F';
+    data[4] = 2; data[5] = 1; data[6] = 1;
+    data[8] = 0x41; data[9] = 0x49; data[10] = 0x02;
+    data[18] = 62;
+    std::string shstr;
+    shstr.push_back('\0');
+    uint32_t shstr_name = static_cast<uint32_t>(shstr.size()); shstr += ".shstrtab"; shstr.push_back('\0');
+    uint32_t sig_name = static_cast<uint32_t>(shstr.size()); shstr += ".sha256_sig"; shstr.push_back('\0');
+    uint32_t key_name = static_cast<uint32_t>(shstr.size()); shstr += ".sig_key"; shstr.push_back('\0');
+
+    uint64_t shstr_off = data.size();
+    data.insert(data.end(), shstr.begin(), shstr.end());
+    uint64_t sig_off = data.size();
+    data.insert(data.end(), sig_content.begin(), sig_content.end());
+    data.resize(static_cast<size_t>(sig_off) + 64, 0);
+    uint64_t key_off = data.size();
+    data.insert(data.end(), key_content.begin(), key_content.end());
+    data.resize(static_cast<size_t>(key_off) + 64, 0);
+
+    uint64_t shoff = data.size();
+    auto put64 = [&](size_t pos, uint64_t v) {
+      for (int i = 0; i < 8; ++i) data[pos + static_cast<size_t>(i)] = static_cast<uint8_t>((v >> (i * 8)) & 0xFF);
+    };
+    auto put32 = [&](size_t pos, uint32_t v) {
+      for (int i = 0; i < 4; ++i) data[pos + static_cast<size_t>(i)] = static_cast<uint8_t>((v >> (i * 8)) & 0xFF);
+    };
+    auto put16 = [&](size_t pos, uint16_t v) {
+      data[pos] = static_cast<uint8_t>(v & 0xFF);
+      data[pos + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    };
+    put64(40, shoff);
+    put16(58, 64);
+    put16(60, 4);
+    put16(62, 1);
+
+    data.resize(static_cast<size_t>(shoff) + 4 * 64, 0);
+    put32(static_cast<size_t>(shoff) + 64 + 0, shstr_name);
+    put64(static_cast<size_t>(shoff) + 64 + 24, shstr_off);
+    put64(static_cast<size_t>(shoff) + 64 + 32, shstr.size());
+    put32(static_cast<size_t>(shoff) + 128 + 0, sig_name);
+    put64(static_cast<size_t>(shoff) + 128 + 24, sig_off);
+    put64(static_cast<size_t>(shoff) + 128 + 32, 64);
+    put32(static_cast<size_t>(shoff) + 192 + 0, key_name);
+    put64(static_cast<size_t>(shoff) + 192 + 24, key_off);
+    put64(static_cast<size_t>(shoff) + 192 + 32, 64);
+
+    std::string payload = "DWARFS01payload";
+    data.insert(data.end(), payload.begin(), payload.end());
+    std::ofstream out(out_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+  };
+  fs::path elf_a = tmp.path / "sig_a.AppImage";
+  fs::path elf_b = tmp.path / "sig_b.AppImage";
+  write_signed_elf(elf_a, "SIG_DATA_ONE", "KEY_DATA_ONE");
+  write_signed_elf(elf_b, "SIG_DATA_TWO", "KEY_DATA_TWO");
+  auto ia = inspect_appimage(elf_a).value();
+  auto ib = inspect_appimage(elf_b).value();
+  EXPECT(ia.has_embedded_signature && ia.has_embedded_sig_key && ia.sig_section && ia.sig_key_section);
+  EXPECT(read_elf_section_trimmed(elf_a, *ia.sig_section, 1024).value() == "SIG_DATA_ONE");
+  EXPECT(sha256_appimage_payload_for_sig(elf_a, ia).value() == sha256_appimage_payload_for_sig(elf_b, ib).value());
+}
+
 } // namespace
 
 int main() {
@@ -1755,6 +1957,7 @@ int main() {
   Reg_v060_tokens_electron_yml_catalog_pin_sandbox_and_side_by_side t24;
   Reg_v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon t25;
   Reg_v080_parser_hardening_verify_history_themes_and_completions t26;
+  Reg_v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening t27;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

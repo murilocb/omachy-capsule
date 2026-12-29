@@ -84,22 +84,39 @@ std::vector<std::string> split_shell_words(std::string_view input) {
 
 std::vector<SandboxPathBind> parse_sandbox_extra_paths(std::string_view raw, const fs::path& home_dir) {
   std::vector<SandboxPathBind> out;
+  std::error_code home_ec;
+  fs::path home_canon = fs::weakly_canonical(home_dir, home_ec);
   std::optional<fs::path> rtd_canon;
   if (const char* rtd = std::getenv("XDG_RUNTIME_DIR"); rtd && *rtd) {
     std::error_code ec;
     fs::path c = fs::canonical(rtd, ec);
     if (!ec) rtd_canon = std::move(c);
   }
-  auto is_denied = [&](const fs::path& p) {
+  auto is_same_or_subpath = [](const fs::path& p, const fs::path& prefix) {
+    auto pi = p.begin();
+    for (auto qi = prefix.begin(); qi != prefix.end(); ++qi, ++pi) {
+      if (pi == p.end() || *pi != *qi) return false;
+    }
+    return true;
+  };
+  auto is_denied = [&](const fs::path& p, bool rw) {
     std::string s = p.string();
     if (s.empty() || s == "/") return true;
-    for (std::string_view d : {"/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/run"}) {
-      if (s == d) return true;
+    if (!home_ec && p == home_canon) return true;
+    for (const char* d : {"/proc", "/sys", "/dev", "/boot", "/root"}) {
+      if (is_same_or_subpath(p, fs::path(d))) return true;
     }
-    if (rtd_canon) {
-      std::string rs = rtd_canon->string();
-      if (s == rs || s == rs + "/hypr" || s == rs + "/gnupg" || s == rs + "/keyring" || s == rs + "/bus") {
-        return true;
+    for (std::string_view d : {"/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/run"}) {
+      if (s == d) return true;
+      if (rw && is_same_or_subpath(p, fs::path(d))) return true;
+    }
+    for (const char* sens : {"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d"}) {
+      if (is_same_or_subpath(p, fs::path(sens))) return true;
+    }
+    if (rtd_canon && is_same_or_subpath(p, *rtd_canon)) return true;
+    if (!home_ec) {
+      for (const char* rel : {".ssh", ".gnupg", ".pki", ".config/capsule", ".local/state/capsule"}) {
+        if (is_same_or_subpath(p, home_canon / rel)) return true;
       }
     }
     return false;
@@ -124,7 +141,7 @@ std::vector<SandboxPathBind> parse_sandbox_extra_paths(std::string_view raw, con
         std::error_code ec;
         if (expanded.is_absolute() && fs::exists(expanded, ec)) {
           fs::path canon = fs::canonical(expanded, ec);
-          if (!ec && !is_denied(canon)) {
+          if (!ec && !is_denied(canon, rw)) {
             out.push_back(SandboxPathBind{.host_path = std::move(canon), .read_write = rw});
           }
         }
@@ -165,7 +182,8 @@ std::optional<std::string> parse_x11_display_num(std::string_view disp) {
 std::optional<fs::path> start_dbus_proxy(const Paths& paths,
                                          std::string_view label,
                                          int& keepalive_wr_fd,
-                                         pid_t& proxy_pid) {
+                                         pid_t& proxy_pid,
+                                         bool allow_gamemode = false) {
   keepalive_wr_fd = -1;
   proxy_pid = -1;
   auto proxy_bin = which_in_path("xdg-dbus-proxy");
@@ -209,6 +227,7 @@ std::optional<fs::path> start_dbus_proxy(const Paths& paths,
         "--talk=org.freedesktop.Notifications",
         "--talk=org.kde.StatusNotifierWatcher",
     };
+    if (allow_gamemode) argv.push_back("--talk=com.feralinteractive.GameMode");
     std::vector<char*> cargv;
     for (auto& s : argv) cargv.push_back(s.data());
     cargv.push_back(nullptr);
@@ -252,10 +271,36 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
       "--proc", "/proc",
       "--tmpfs", "/tmp",
   });
-  if (!opts.allow_net) argv.push_back("--unshare-net");
+  if (!opts.allow_net) {
+    argv.push_back("--unshare-net");
+  } else {
+    std::error_code res_ec;
+    auto rst = fs::symlink_status("/etc/resolv.conf", res_ec);
+    if (!res_ec && fs::is_symlink(rst)) {
+      fs::path rcanon = fs::canonical("/etc/resolv.conf", res_ec);
+      if (!res_ec && !rcanon.empty() && !rcanon.string().starts_with("/etc/")) {
+        fs::path rparent = rcanon.parent_path();
+        if (rparent == "/run/systemd/resolve" && fs::is_directory(rparent, res_ec)) {
+          argv.insert(argv.end(), {"--ro-bind", rparent.string(), rparent.string()});
+        } else {
+          argv.insert(argv.end(), {"--ro-bind", rcanon.string(), rcanon.string()});
+        }
+      }
+    }
+  }
   if (opts.strict_dev) {
     argv.insert(argv.end(), {"--dev", "/dev"});
     if (fs::exists("/dev/dri", ec)) argv.insert(argv.end(), {"--dev-bind", "/dev/dri", "/dev/dri"});
+    std::vector<fs::path> nvidia_devs;
+    std::error_code dev_ec;
+    for (const auto& entry : fs::directory_iterator("/dev", dev_ec)) {
+      std::string fname = entry.path().filename().string();
+      if (fname.starts_with("nvidia")) nvidia_devs.push_back(entry.path());
+    }
+    std::sort(nvidia_devs.begin(), nvidia_devs.end());
+    for (const auto& nd : nvidia_devs) {
+      argv.insert(argv.end(), {"--dev-bind", nd.string(), nd.string()});
+    }
     if (fs::exists("/sys/dev/char", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys/dev/char", "/sys/dev/char"});
     if (fs::exists("/sys/devices", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys/devices", "/sys/devices"});
   } else {
@@ -307,8 +352,9 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
           argv.insert(argv.end(), {"--dir", "/tmp/.X11-unix", "--bind", xsock.string(), xsock.string()});
           bound_x11 = true;
           x11_disp = *disp;
-          if (auto xa = get_host_env(opts, "XAUTHORITY"); xa && fs::is_regular_file(*xa, ec)) {
-            argv.insert(argv.end(), {"--ro-bind", *xa, *xa});
+          if (auto xa = get_host_env(opts, "XAUTHORITY");
+              xa && fs::path(*xa).is_absolute() && xa->find("..") == std::string::npos &&
+              fs::is_regular_file(*xa, ec)) {
             x11_auth = *xa;
           }
         }
@@ -317,6 +363,9 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
   }
 
   argv.insert(argv.end(), {"--bind", opts.sandbox_home.string(), opts.host_home.string()});
+  if (x11_auth) {
+    argv.insert(argv.end(), {"--ro-bind", *x11_auth, *x11_auth});
+  }
   static constexpr std::string_view kThemeDirs[] = {
       ".local/share/fonts",
       ".fonts",
@@ -332,6 +381,14 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
     if (fs::is_directory(host_sub, ec)) {
       if (auto contained = ensure_contained(host_sub, opts.host_home); contained) {
         argv.insert(argv.end(), {"--ro-bind", contained->string(), host_sub.string()});
+      }
+    }
+  }
+  if (opts.mangohud) {
+    fs::path mh_cfg = opts.host_home / ".config/MangoHud";
+    if (fs::is_directory(mh_cfg, ec)) {
+      if (auto contained = ensure_contained(mh_cfg, opts.host_home); contained) {
+        argv.insert(argv.end(), {"--ro-bind", contained->string(), mh_cfg.string()});
       }
     }
   }
@@ -370,7 +427,11 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
       "--setenv", "HOME", opts.host_home.string(),
       "--setenv", "DESKTOPINTEGRATION", "1",
       "--setenv", "APPIMAGE_EXTRACT_AND_RUN", "1",
+      "--setenv", "CAPSULE_APP_PATH", opts.app_path.string(),
   });
+  if (opts.app_id && !opts.app_id->empty()) {
+    argv.insert(argv.end(), {"--setenv", "CAPSULE_APP_ID", *opts.app_id});
+  }
 
   if (opts.hidpi_scale && !opts.hidpi_scale->empty()) {
     argv.insert(argv.end(), {"--setenv", "GDK_SCALE", *opts.hidpi_scale});
@@ -397,8 +458,11 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
 
   argv.insert(argv.end(), {
       "--ro-bind", opts.app_path.string(), "/app.AppImage",
-      "--", "/app.AppImage",
+      "--",
   });
+  if (opts.gamemode && opts.gamemode_bin) argv.push_back(opts.gamemode_bin->string());
+  if (opts.mangohud && opts.mangohud_bin) argv.push_back(opts.mangohud_bin->string());
+  argv.push_back("/app.AppImage");
   return argv;
 }
 
@@ -462,12 +526,17 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
   args.insert(args.end(), action_args.begin(), action_args.end());
   args.insert(args.end(), extra_args.begin(), extra_args.end());
 
+  fs::path canon_app = fs::canonical(app_path, ec);
+  if (ec) canon_app = app_path;
+
   std::vector<std::string> argv;
-  if (prof.gamemode) {
-    if (auto gm = which_in_path("gamemoderun")) argv.push_back(gm->string());
-  }
-  if (prof.mangohud) {
-    if (auto mh = which_in_path("mangohud")) argv.push_back(mh->string());
+  if (!prof.sandbox) {
+    if (prof.gamemode) {
+      if (auto gm = which_in_path("gamemoderun")) argv.push_back(gm->string());
+    }
+    if (prof.mangohud) {
+      if (auto mh = which_in_path("mangohud")) argv.push_back(mh->string());
+    }
   }
 
   if (prof.sandbox && !trim_ascii(prof.custom_wrapper).empty())
@@ -490,8 +559,6 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
     fs::path sandbox_home = paths.state_dir / "sandboxes" / app.id;
     fs::create_directories(sandbox_home, ec);
     (void)set_file_mode(sandbox_home, 0700);
-    fs::path canon_app = fs::canonical(app_path, ec);
-    if (ec) canon_app = app_path;
 
     std::optional<std::string> resolved_hidpi;
     if (prof.hidpi_scale == "auto") {
@@ -504,7 +571,7 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
       resolved_hidpi = trim_ascii(prof.hidpi_scale);
     }
 
-    dbus_sock = start_dbus_proxy(paths, app.id, dbus_keepalive_fd, dbus_proxy_pid);
+    dbus_sock = start_dbus_proxy(paths, app.id, dbus_keepalive_fd, dbus_proxy_pid, prof.gamemode);
 
     BwrapLaunchOptions bopts{
         .bwrap_bin = *bwrap,
@@ -518,6 +585,11 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
         .hidpi_scale = resolved_hidpi,
         .wayland_hint = prof.wayland_hint,
         .dbus_proxy_socket = dbus_sock,
+        .app_id = app.id,
+        .gamemode = prof.gamemode,
+        .mangohud = prof.mangohud,
+        .gamemode_bin = prof.gamemode ? which_in_path("gamemoderun") : std::nullopt,
+        .mangohud_bin = prof.mangohud ? which_in_path("mangohud") : std::nullopt,
     };
     auto bwrap_argv = build_bwrap_argv(bopts);
     argv.insert(argv.end(), bwrap_argv.begin(), bwrap_argv.end());
@@ -527,16 +599,26 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
 
   argv.insert(argv.end(), args.begin(), args.end());
 
+  ::unsetenv("APPIMAGE");
+  ::setenv("CAPSULE_APP_ID", app.id.c_str(), 1);
+  ::setenv("CAPSULE_APP_PATH", canon_app.c_str(), 1);
+
   if (!prof.sandbox) {
     if (prof.portable_home) {
       fs::path portable_home = fs::path(app.file_path + ".home");
       fs::path portable_cfg = fs::path(app.file_path + ".config");
-      fs::create_directories(portable_home, ec);
-      fs::create_directories(portable_cfg, ec);
-      (void)set_file_mode(portable_home, 0700);
-      (void)set_file_mode(portable_cfg, 0700);
+      fs::path portable_data = portable_home / ".local/share";
+      fs::path portable_cache = portable_home / ".cache";
+      fs::path portable_state = portable_home / ".local/state";
+      for (const auto& d : {portable_home, portable_cfg, portable_data, portable_cache, portable_state}) {
+        fs::create_directories(d, ec);
+        (void)set_file_mode(d, 0700);
+      }
       ::setenv("HOME", portable_home.c_str(), 1);
       ::setenv("XDG_CONFIG_HOME", portable_cfg.c_str(), 1);
+      ::setenv("XDG_DATA_HOME", portable_data.c_str(), 1);
+      ::setenv("XDG_CACHE_HOME", portable_cache.c_str(), 1);
+      ::setenv("XDG_STATE_HOME", portable_state.c_str(), 1);
     }
 
     ::setenv("DESKTOPINTEGRATION", "1", 1);
