@@ -36,13 +36,6 @@ bool is_valid_sha256_hex(std::string_view s) {
   return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
 }
 
-bool is_newer_or_different(const std::optional<std::string>& current,
-                           std::string_view available,
-                           const std::optional<std::string>& tag_prefix) {
-  auto change = compare_versions(current.value_or(""), available, tag_prefix);
-  return change == VersionChange::Newer || change == VersionChange::Different;
-}
-
 bool matches_arch(std::string_view low, AppImageArch arch) {
   switch (arch) {
     case AppImageArch::X86_64:
@@ -234,12 +227,14 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_github(
   if (!src.repo || !is_valid_repo_slug(*src.repo, false)) {
     return std::unexpected("invalid GitHub repository (expected owner/repo)");
   }
+  constexpr size_t kGhPageSize = 50;
+  constexpr int kGhMaxPages = 3;
   bool use_list = src.allow_prereleases || (src.tag_prefix && !src.tag_prefix->empty());
   bool bypass_etag = src.last_error && src.last_error->starts_with("no matching ");
   std::optional<std::string_view> send_etag =
       (src.etag && !bypass_etag) ? std::optional<std::string_view>(*src.etag) : std::nullopt;
   std::string api_url = use_list
-                            ? ("https://api.github.com/repos/" + *src.repo + "/releases?per_page=25")
+                            ? ("https://api.github.com/repos/" + *src.repo + "/releases?per_page=50")
                             : ("https://api.github.com/repos/" + *src.repo + "/releases/latest");
   auto fetched = client.get_bytes(api_url,
                                   send_etag,
@@ -252,13 +247,38 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_github(
   std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
   auto json = Json::parse(sv);
   if (!json) return std::unexpected("failed parsing GitHub JSON: " + json.error());
-  std::optional<std::string> latest_etag = fetched->etag;
-  auto res = resolve_gh_like(client, parse_gh_releases(*json), src, arch, std::move(fetched->etag));
-  if (res || use_list) return res;
+  std::optional<std::string> first_etag = fetched->etag;
+  auto first_releases = parse_gh_releases(*json);
+  auto res = resolve_gh_like(client, first_releases, src, arch, first_etag);
+  if (res) return res;
+
+  if (use_list) {
+    if (first_releases.size() >= kGhPageSize) {
+      for (int page = 2; page <= kGhMaxPages; ++page) {
+        std::string page_url = "https://api.github.com/repos/" + *src.repo +
+                               "/releases?per_page=50&page=" + std::to_string(page);
+        auto pf = client.get_bytes(page_url,
+                                   std::nullopt,
+                                   github_token,
+                                   "application/vnd.github+json",
+                                   kMaxMetadataBytes);
+        if (!pf || pf->not_modified) break;
+        std::string_view psv(reinterpret_cast<const char*>(pf->body.data()), pf->body.size());
+        auto pjson = Json::parse(psv);
+        if (!pjson) break;
+        auto prels = parse_gh_releases(*pjson);
+        if (prels.empty()) break;
+        auto pres = resolve_gh_like(client, prels, src, arch, first_etag);
+        if (pres) return pres;
+        if (prels.size() < kGhPageSize) break;
+      }
+    }
+    return res;
+  }
 
   // Some repositories publish a source-only / assetless latest release (or upload assets later).
   // Fall back to the recent releases list so we resolve the newest stable release with a matching AppImage.
-  std::string list_url = "https://api.github.com/repos/" + *src.repo + "/releases?per_page=25";
+  std::string list_url = "https://api.github.com/repos/" + *src.repo + "/releases?per_page=50";
   auto list_fetched = client.get_bytes(list_url,
                                        std::nullopt,
                                        github_token,
@@ -268,7 +288,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_github(
   std::string_view lsv(reinterpret_cast<const char*>(list_fetched->body.data()), list_fetched->body.size());
   auto ljson = Json::parse(lsv);
   if (!ljson) return res;
-  auto fallback = resolve_gh_like(client, parse_gh_releases(*ljson), src, arch, std::move(latest_etag));
+  auto fallback = resolve_gh_like(client, parse_gh_releases(*ljson), src, arch, std::move(first_etag));
   if (fallback) return fallback;
   return res;
 }
@@ -280,7 +300,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_forgejo(
   }
   std::string base = (src.url && !src.url->empty()) ? *src.url : "https://codeberg.org";
   while (!base.empty() && base.back() == '/') base.pop_back();
-  std::string api_url = base + "/api/v1/repos/" + *src.repo + "/releases?limit=15";
+  std::string api_url = base + "/api/v1/repos/" + *src.repo + "/releases?limit=30";
 
   bool bypass_etag = src.last_error && src.last_error->starts_with("no matching ");
   std::optional<std::string_view> send_etag =
@@ -309,7 +329,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
     if (c == '/') encoded += "%2F";
     else encoded.push_back(c);
   }
-  std::string api_url = base + "/api/v4/projects/" + encoded + "/releases?per_page=15";
+  std::string api_url = base + "/api/v4/projects/" + encoded + "/releases?per_page=30";
 
   bool bypass_etag = src.last_error && src.last_error->starts_with("no matching ");
   std::optional<std::string_view> send_etag =
@@ -450,24 +470,24 @@ CheckItemResult check_single_app(const HttpClient& client,
   if (!resolved->has_value()) {
     // HTTP 304 Not Modified
     src.last_error.reset();
-    bool avail = src.available_version.has_value() &&
-                 is_newer_or_different(app.version, *src.available_version, src.tag_prefix);
-    item.status = avail ? "update_available" : "not_modified";
+    auto st = evaluate_update_status(
+        app.version, app.sha256, src.available_version, src.available_digest, src.tag_prefix);
+    item.status = st.available ? "update_available" : "not_modified";
     item.available_version = src.available_version;
     item.available_url = src.available_url;
     item.available_size = src.available_size;
     item.verification = src.verification;
     item.cached_304 = true;
-    item.version_differs = avail && compare_versions(app.version.value_or(""), *src.available_version,
-                                                      src.tag_prefix) == VersionChange::Different;
+    item.version_differs = st.version_differs;
     return item;
   }
 
   const auto& r = **resolved;
   src.last_error.reset();
   src.etag = r.etag;
-  bool has_update = is_newer_or_different(app.version, r.version, src.tag_prefix);
-  if (has_update) {
+  auto st = evaluate_update_status(
+      app.version, app.sha256, r.version, r.digest, src.tag_prefix);
+  if (st.available) {
     src.available_version = r.version;
     src.available_url = r.download_url;
     src.available_size = r.size;
@@ -481,9 +501,9 @@ CheckItemResult check_single_app(const HttpClient& client,
     src.verification = r.verification;
   }
 
-  item.version_differs = compare_versions(app.version.value_or(""), r.version, src.tag_prefix) == VersionChange::Different;
-  item.status = has_update ? "update_available" : "up_to_date";
-  if (has_update) {
+  item.version_differs = st.version_differs;
+  item.status = st.available ? "update_available" : "up_to_date";
+  if (st.available) {
     item.available_version = r.version;
     item.available_url = r.download_url;
   }
@@ -809,7 +829,8 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   std::optional<std::string> expected_digest = src.available_digest;
   std::string verification = src.verification.value_or("none");
 
-  if (target_version && !is_newer_or_different(app.version, *target_version, src.tag_prefix))
+  if (target_version &&
+      !evaluate_update_status(app.version, app.sha256, target_version, expected_digest, src.tag_prefix).available)
     return std::unexpected("available version is not newer");
   bool is_zsync_url = verification == "zsync-sha1";
   bool has_crypto = is_zsync_url || expected_digest.has_value();
@@ -1123,6 +1144,83 @@ std::optional<RepoSpec> parse_repo_input(std::string_view raw) {
         }
       }
     }
+  }
+  return std::nullopt;
+}
+
+std::optional<UpdateSource> infer_source_from_download_url(std::string_view url, bool allow_unverified) {
+  std::string s = trim_ascii(url);
+  std::string low = to_lower_ascii(s);
+  if (!low.starts_with("https://")) return std::nullopt;
+  std::string_view after_scheme = std::string_view(s).substr(8);
+  size_t host_end = after_scheme.find_first_of("/?#");
+  std::string_view authority =
+      (host_end == std::string_view::npos) ? after_scheme : after_scheme.substr(0, host_end);
+  if (authority.empty() || authority.find('@') != std::string_view::npos) return std::nullopt;
+
+  std::string_view no_qf = s;
+  size_t qf = no_qf.find_first_of("?#");
+  if (qf != std::string_view::npos) no_qf = no_qf.substr(0, qf);
+  std::string no_qf_low = to_lower_ascii(no_qf);
+
+  auto split_path = [](std::string_view p) {
+    std::vector<std::string_view> parts;
+    size_t i = 0;
+    while (i < p.size()) {
+      while (i < p.size() && p[i] == '/') ++i;
+      size_t st = i;
+      while (i < p.size() && p[i] != '/') ++i;
+      if (i > st) parts.push_back(p.substr(st, i - st));
+    }
+    return parts;
+  };
+
+  for (auto [prefix, kind] : std::vector<std::pair<std::string_view, std::string_view>>{
+           {"https://github.com/", "github"},
+           {"https://www.github.com/", "github"},
+           {"https://codeberg.org/", "codeberg"},
+       }) {
+    if (!no_qf_low.starts_with(prefix)) continue;
+    auto parts = split_path(no_qf.substr(prefix.size()));
+    if (parts.size() >= 6 && parts[2] == "releases" && parts[3] == "download") {
+      std::string slug = std::string(parts[0]) + "/" + std::string(parts[1]);
+      if (is_valid_repo_slug(slug, false)) {
+        UpdateSource src;
+        src.kind = std::string(kind);
+        src.repo = std::move(slug);
+        return src;
+      }
+    }
+  }
+
+  for (std::string_view gl_prefix : {"https://gitlab.com/", "https://www.gitlab.com/"}) {
+    if (!no_qf_low.starts_with(gl_prefix)) continue;
+    std::string_view rest = no_qf.substr(gl_prefix.size());
+    size_t rel_pos = rest.find("/-/releases/");
+    if (rel_pos != std::string_view::npos && rel_pos > 0) {
+      std::string slug(rest.substr(0, rel_pos));
+      if (is_valid_repo_slug(slug, true)) {
+        UpdateSource src;
+        src.kind = "gitlab";
+        src.repo = std::move(slug);
+        return src;
+      }
+    }
+  }
+
+  if (no_qf_low.ends_with(".zsync")) {
+    UpdateSource src;
+    src.kind = "zsync";
+    src.url = s;
+    return src;
+  }
+
+  if (allow_unverified) {
+    UpdateSource src;
+    src.kind = "static";
+    src.url = s;
+    src.allow_unverified = true;
+    return src;
   }
   return std::nullopt;
 }

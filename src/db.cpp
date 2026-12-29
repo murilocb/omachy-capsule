@@ -531,8 +531,9 @@ Database::find_app_by_target(std::string_view target) const {
 // The bar does not need launch profiles, desktop files or a scan of /proc.
 std::expected<LibraryCounts, std::string> Database::library_counts() const {
   StmtGuard g;
-  constexpr auto sql = "SELECT a.hidden,a.version,u.available_version,u.tag_prefix FROM apps a "
-                       "LEFT JOIN update_sources u ON u.app_id=a.id";
+  constexpr auto sql =
+      "SELECT a.hidden,a.version,a.sha256,u.available_version,u.available_digest,u.tag_prefix FROM apps a "
+      "LEFT JOIN update_sources u ON u.app_id=a.id";
   if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK)
     return std::unexpected(sqlite3_errmsg(conn_));
   LibraryCounts counts;
@@ -540,9 +541,14 @@ std::expected<LibraryCounts, std::string> Database::library_counts() const {
   while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) {
     ++counts.total;
     if (sqlite3_column_int(g.stmt, 0)) { ++counts.hidden; continue; }
-    if (auto available = col_opt_text(g.stmt, 2)) {
-      auto change = compare_versions(col_text(g.stmt, 1), *available, col_opt_text(g.stmt, 3));
-      if (change == VersionChange::Newer || change == VersionChange::Different) ++counts.updates;
+    auto cur_ver = col_opt_text(g.stmt, 1);
+    auto cur_sha = col_opt_text(g.stmt, 2);
+    auto avail_ver = col_opt_text(g.stmt, 3);
+    auto avail_dig = col_opt_text(g.stmt, 4);
+    auto tag_pfx = col_opt_text(g.stmt, 5);
+    if (avail_ver) {
+      auto st = evaluate_update_status(cur_ver, cur_sha, *avail_ver, avail_dig, tag_pfx);
+      if (st.available) ++counts.updates;
     }
   }
   if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
@@ -962,9 +968,10 @@ AppView Database::build_app_view(AppRecord app,
           ? std::optional<std::string_view>(*src->tag_prefix)
           : std::nullopt;
   if (src && src->available_version) {
-    auto change = compare_versions(app.version.value_or(""), *src->available_version, tp);
-    v.update_available = change == VersionChange::Newer || change == VersionChange::Different;
-    v.version_differs = change == VersionChange::Different;
+    auto st = evaluate_update_status(
+        app.version, app.sha256, src->available_version, src->available_digest, tp);
+    v.update_available = st.available;
+    v.version_differs = st.version_differs;
   }
 
   std::error_code ec;

@@ -325,6 +325,19 @@ ColumnLayout {
     }
 
     Button {
+      iconText: "󰍉"
+      iconSize: Style.font.caption
+      text: catalog.t("editor.detectSource")
+      fontSize: Style.font.caption
+      bordered: true
+      onClicked: {
+        var svc = host.service ? host.service() : Store.service()
+        if (svc && host.selectedApp) svc.detectSource(host.selectedApp.id, host.selectedApp.name)
+        host.inspectorTab = "overview"
+      }
+    }
+
+    Button {
       visible: host.selectedApp && !!host.selectedApp.update_source
       text: catalog.t("editor.clearSource")
       fontSize: Style.font.caption

@@ -340,16 +340,38 @@ std::string normalize_version(std::string_view v, std::optional<std::string_view
   return to_lower_ascii(s);
 }
 
+namespace {
+
+bool is_numeric_version_str(const std::string& s) {
+  return !s.empty() && s.front() != '.' && s.back() != '.' &&
+         s.find("..") == std::string::npos &&
+         s.find_first_not_of("0123456789.") == std::string::npos;
+}
+
+std::optional<std::string> extract_sha256_hex(std::optional<std::string_view> raw, bool require_prefix) {
+  if (!raw) return std::nullopt;
+  std::string s = to_lower_ascii(trim_ascii(*raw));
+  if (require_prefix) {
+    if (!s.starts_with("sha256:")) return std::nullopt;
+    s.erase(0, 7);
+  } else if (s.starts_with("sha256:")) {
+    s.erase(0, 7);
+  }
+  if (s.size() != 64) return std::nullopt;
+  if (!std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) {
+    return std::nullopt;
+  }
+  return s;
+}
+
+}
+
 VersionChange compare_versions(std::string_view current, std::string_view available,
                                std::optional<std::string_view> prefix) {
   auto a = normalize_version(current, prefix);
   auto b = normalize_version(available, prefix);
   if (a == b) return VersionChange::Same;
-  auto numeric = [](const std::string& s) {
-    return !s.empty() && s.front() != '.' && s.back() != '.' &&
-           s.find("..") == std::string::npos && s.find_first_not_of("0123456789.") == std::string::npos;
-  };
-  if (!numeric(a) || !numeric(b)) return VersionChange::Different;
+  if (!is_numeric_version_str(a) || !is_numeric_version_str(b)) return VersionChange::Different;
   auto part = [](std::string_view& s) {
     auto dot = s.find('.');
     auto val = s.substr(0, dot);
@@ -365,6 +387,28 @@ VersionChange compare_versions(std::string_view current, std::string_view availa
     return newer ? VersionChange::Newer : VersionChange::Older;
   }
   return VersionChange::Same;
+}
+
+UpdateStatus evaluate_update_status(std::optional<std::string_view> current_version,
+                                    std::optional<std::string_view> current_sha256,
+                                    std::optional<std::string_view> available_version,
+                                    std::optional<std::string_view> available_digest,
+                                    std::optional<std::string_view> tag_prefix) {
+  if (!available_version || trim_ascii(*available_version).empty()) return {};
+
+  auto cur_sha = extract_sha256_hex(current_sha256, false);
+  auto avail_sha = extract_sha256_hex(available_digest, true);
+  if (cur_sha && avail_sha && *cur_sha == *avail_sha) return {};
+
+  auto change = compare_versions(current_version.value_or(""), *available_version, tag_prefix);
+  if (change == VersionChange::Newer) return {.available = true, .version_differs = false};
+  if (change == VersionChange::Different) return {.available = true, .version_differs = true};
+  if (change == VersionChange::Same && cur_sha && avail_sha && *cur_sha != *avail_sha) {
+    if (!is_numeric_version_str(normalize_version(*available_version, tag_prefix))) {
+      return {.available = true, .version_differs = false};
+    }
+  }
+  return {};
 }
 
 } // namespace capsule

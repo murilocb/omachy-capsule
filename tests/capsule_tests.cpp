@@ -1188,6 +1188,120 @@ TEST_CASE(security_hardening_and_batch_queries) {
   }
 }
 
+TEST_CASE(v054_autodetect_digest_and_url_inference) {
+  auto yml_gh = parse_app_update_yml(
+      "owner: hydralauncher\n"
+      "repo: 'hydra' # comment\n"
+      "provider: github\n"
+      "updaterCacheDirName: hydralauncher-updater\n");
+  EXPECT(yml_gh.has_value() && yml_gh->kind == "github" &&
+         yml_gh->repo == "hydralauncher/hydra" && !yml_gh->allow_prereleases &&
+         yml_gh->origin == "app_update_yml");
+
+  auto yml_pre = parse_app_update_yml("provider: github\nowner: acme\nrepo: app\nreleaseType: prerelease\n");
+  EXPECT(yml_pre.has_value() && yml_pre->allow_prereleases);
+
+  EXPECT(!parse_app_update_yml("provider: generic\nurl: https://example.com/latest\n").has_value());
+  EXPECT(!parse_app_update_yml("provider: github\nowner: ..\nrepo: evil\n").has_value());
+
+  std::string ente_xml =
+      R"XML(<component type="desktop-application">
+        <id>enteauth</id>
+        <url type="homepage">https://ente.com/auth</url>
+        <url type="vcs-browser">https://github.com/ente/ente</url>
+        <developer id="io.github.ente-io.ente"><name>Ente</name></developer>
+      </component>)XML";
+  auto as_ente = parse_appstream_source(ente_xml);
+  EXPECT(as_ente.has_value() && as_ente->kind == "github" &&
+         as_ente->repo == "ente/ente" && as_ente->origin == "appstream");
+
+  std::string gl_xml =
+      R"XML(<component><url type="bugtracker">https://gitlab.com/group/sub/proj/-/issues</url></component>)XML";
+  auto as_gl = parse_appstream_source(gl_xml);
+  EXPECT(as_gl.has_value() && as_gl->kind == "gitlab" && as_gl->repo == "group/sub/proj");
+
+  std::string rdns_xml =
+      R"XML(<component><developer id="io.github.acme.demo"><name>Acme</name></developer></component>)XML";
+  auto as_rdns = parse_appstream_source(rdns_xml);
+  EXPECT(as_rdns.has_value() && as_rdns->kind == "github" && as_rdns->repo == "acme/demo");
+
+  auto df_empty = DesktopFile::parse("[Desktop Entry]\nName=Demo\n").value();
+  auto upd_pre = parse_upd_info("gh-releases-zsync|acme|demo|latest-pre|demo-*x86_64.AppImage.ZSYNC");
+  EXPECT(upd_pre.has_value());
+  auto ss_pre = detect_suggested_source(df_empty, "demo.desktop", upd_pre);
+  EXPECT(ss_pre.has_value() && ss_pre->allow_prereleases &&
+         ss_pre->filename_glob == "demo-*x86_64.AppImage" && !ss_pre->tag_prefix.has_value());
+
+  auto upd_cont = parse_upd_info("gh-releases-zsync|acme|demo|continuous|*x86_64.AppImage.zsync");
+  auto ss_cont = detect_suggested_source(df_empty, "demo.desktop", upd_cont);
+  EXPECT(ss_cont.has_value() && ss_cont->allow_prereleases && ss_cont->tag_prefix == "continuous");
+
+  auto inf_gh = infer_source_from_download_url(
+      "https://github.com/owner/repo/releases/download/v1.2.3/App-1.2.3-x86_64.AppImage", true);
+  EXPECT(inf_gh.has_value() && inf_gh->kind == "github" &&
+         inf_gh->repo == "owner/repo" && !inf_gh->allow_unverified);
+
+  auto inf_cb = infer_source_from_download_url(
+      "https://codeberg.org/owner/repo/releases/download/v1.0/app.AppImage", true);
+  EXPECT(inf_cb.has_value() && inf_cb->kind == "codeberg" && inf_cb->repo == "owner/repo");
+
+  auto inf_gl = infer_source_from_download_url(
+      "https://gitlab.com/group/sub/app/-/releases/v2.0/downloads/app.AppImage", true);
+  EXPECT(inf_gl.has_value() && inf_gl->kind == "gitlab" && inf_gl->repo == "group/sub/app");
+
+  auto inf_zs = infer_source_from_download_url("https://dl.example.com/app.AppImage.zsync", false);
+  EXPECT(inf_zs.has_value() && inf_zs->kind == "zsync" && !inf_zs->allow_unverified);
+
+  auto inf_st = infer_source_from_download_url("https://releases.example.com/App-latest.AppImage", true);
+  EXPECT(inf_st.has_value() && inf_st->kind == "static" && inf_st->allow_unverified);
+  EXPECT(!infer_source_from_download_url("https://releases.example.com/App-latest.AppImage", false).has_value());
+  EXPECT(!infer_source_from_download_url("http://releases.example.com/App.AppImage", true).has_value());
+  EXPECT(!infer_source_from_download_url("https://user:pass@releases.example.com/App.AppImage", true).has_value());
+
+  const std::string sha_a(64, 'a');
+  const std::string sha_b(64, 'b');
+  auto same_sha = evaluate_update_status(std::nullopt, sha_a, "v1.0.0", "sha256:" + sha_a);
+  EXPECT(!same_sha.available && !same_sha.version_differs);
+
+  auto rolling = evaluate_update_status("nightly", sha_a, "nightly", "sha256:" + sha_b);
+  EXPECT(rolling.available && !rolling.version_differs);
+
+  auto same_num = evaluate_update_status("1.5.5", sha_a, "1.5.5", "sha256:" + sha_b);
+  EXPECT(!same_num.available);
+
+  TempDir tmp;
+  Paths p = Paths::in_dir(tmp.path);
+  auto db = Database::open(p.db_path()).value();
+  p.ensure_dirs().value();
+  fs::create_directories(p.default_appimages_dir);
+  auto file = p.default_appimages_dir / "preapp.AppImage";
+  write_synthetic_elf64(file, {65, 73, 2}, "DWARFS01",
+                        "gh-releases-zsync|acme|preapp|latest-pre|*x86_64.AppImage.zsync");
+  auto app = integrate_appimage(p, db, file, {}).value();
+  auto auto_src = db.get_update_source(app.id).value();
+  EXPECT(auto_src.has_value() && auto_src->kind == "github" &&
+         auto_src->repo == "acme/preapp" && auto_src->allow_prereleases);
+
+  bool json = false;
+  EXPECT(run_cli({"source", app.id, "--clear"}, p, json).has_value());
+  EXPECT(!db.get_update_source(app.id).value().has_value());
+  EXPECT(run_cli({"source", app.id, "--detect"}, p, json).has_value());
+  auto redetected = db.get_update_source(app.id).value();
+  EXPECT(redetected.has_value() && redetected->repo == "acme/preapp" && redetected->allow_prereleases);
+
+  UpdateSource digest_src = *redetected;
+  digest_src.available_version = "v9.9.9";
+  digest_src.available_digest = "sha256:" + app.sha256.value();
+  db.upsert_update_source(digest_src).value();
+  EXPECT(db.library_counts().value().updates == 0);
+  EXPECT(!db.build_app_view(app, {}).value().update_available);
+
+  auto plain_file = p.default_appimages_dir / "plain.AppImage";
+  write_synthetic_elf64(plain_file, {65, 73, 2}, "DWARFS01", std::nullopt);
+  auto plain_app = integrate_appimage(p, db, plain_file, {}).value();
+  EXPECT(!run_cli({"source", plain_app.id, "--detect"}, p, json).has_value());
+}
+
 } // namespace
 
 int main() {
@@ -1215,6 +1329,7 @@ int main() {
   Reg_concurrent_initialization_and_versions t20;
   Reg_selective_cleanup_and_autostart_ownership t21;
   Reg_security_hardening_and_batch_queries t22;
+  Reg_v054_autodetect_digest_and_url_inference t23;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

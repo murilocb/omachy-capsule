@@ -52,7 +52,7 @@ Commands:
   inspect-data <TARGET>             Show sandbox and XDG config/cache directories for an app
   extract <TARGET> [--output <DIR>] Extract AppImage contents to a directory without executing it
   doctor [--fix] [--refresh-icons]  Verify and repair .desktop files, icons, symlinks, and orphans
-  source <TARGET> [opts]            Inspect or edit update source
+  source <TARGET> [--detect | opts] Inspect, auto-detect, or edit update source
   config <TARGET> [opts]            Inspect or edit launch profile, wrapper, autostart, favorite
   set-icon <TARGET> <IMAGE>         Install a sanitized custom PNG/SVG icon for an app
   reset-icon <TARGET>               Restore the embedded icon from the AppImage
@@ -408,6 +408,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       opts.source = *src;
     }
     fs::path local_path;
+    std::optional<std::string> downloaded_url;
+    std::optional<std::string> downloaded_etag;
     if (source.starts_with("https://") || source.starts_with("http://")) {
       if (!allow_unverified)
         return std::unexpected("direct links lack a trusted digest (use --allow-unverified for a trusted download)");
@@ -433,6 +435,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         fs::remove(tmp_path, ec);
         return std::unexpected(dl.error());
       }
+      downloaded_url = *valid;
+      downloaded_etag = dl->etag;
       opts.download_name = fname;
       local_path = tmp_path;
     } else {
@@ -445,6 +449,26 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       fs::remove(local_path, ec);
     }
     if (!rec) return std::unexpected(rec.error());
+
+    if (!opts.source && downloaded_url) {
+      auto cur_src = db.get_update_source(rec->id);
+      if (cur_src && !cur_src->has_value()) {
+        if (auto inferred = infer_source_from_download_url(*downloaded_url, allow_unverified); inferred) {
+          inferred->app_id = rec->id;
+          if (inferred->kind == "static" && downloaded_etag) {
+            inferred->etag = downloaded_etag;
+            std::string ver = trim_ascii(*downloaded_etag);
+            while (!ver.empty() && ver.front() == '"') ver.erase(ver.begin());
+            while (!ver.empty() && ver.back() == '"') ver.pop_back();
+            if (!rec->version && !ver.empty()) {
+              rec->version = ver;
+              (void)db.upsert_app(*rec);
+            }
+          }
+          (void)db.upsert_update_source(*inferred);
+        }
+      }
+    }
 
     auto view = db.build_app_view(*rec, {});
     if (!view) return std::unexpected(view.error());
@@ -738,13 +762,14 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (!app) return std::unexpected(app.error());
     if (!*app) return std::unexpected("AppImage '" + target + "' not found");
 
-    bool clear = false, mutated = false;
+    bool clear = false, detect = false, mutated = false;
     std::optional<std::string> kind, repo, url, glob, tag_prefix;
     std::optional<bool> prereleases, allow_unverified;
 
     for (size_t i = 2; i < args.size(); ++i) {
       const auto& a = args[i];
       if (a == "--clear") clear = true;
+      else if (a == "--detect") detect = true;
       else if (a == "--kind") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); kind = *v; mutated = true; }
       else if (a == "--repo") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); repo = *v; mutated = true; }
       else if (a == "--url") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); url = *v; mutated = true; }
@@ -763,6 +788,9 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       }
     }
 
+    if (clear && (detect || mutated)) return std::unexpected("--clear cannot be combined with other options");
+    if (detect && mutated) return std::unexpected("--detect cannot be combined with manual source options");
+
     auto lock = AppLock::acquire(paths, (*app)->id);
     if (!lock) return std::unexpected(lock.error());
     if (clear) {
@@ -774,6 +802,38 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         print_json_ok(o);
       } else {
         std::cout << "Cleared update source for " << (*app)->name << "\n";
+      }
+      return {};
+    }
+
+    if (detect) {
+      auto extracted = extract_metadata(fs::path((*app)->file_path));
+      if (!extracted) return std::unexpected(extracted.error());
+      if (!extracted->suggested_source) {
+        return std::unexpected("no embedded update source detected for '" + (*app)->name + "'");
+      }
+      const auto& ss = *extracted->suggested_source;
+      auto cur = db.get_update_source((*app)->id);
+      if (!cur) return std::unexpected(cur.error());
+      UpdateSource src;
+      src.app_id = (*app)->id;
+      src.kind = ss.kind;
+      src.repo = ss.repo;
+      src.url = ss.url;
+      src.filename_glob = ss.filename_glob;
+      src.tag_prefix = ss.tag_prefix;
+      src.allow_prereleases = ss.allow_prereleases;
+      if (*cur && src.same_origin(**cur)) {
+        src = **cur;
+      }
+      if (auto ok = db.upsert_update_source(src); !ok) return std::unexpected(ok.error());
+      if (json) {
+        Json out = src.to_json();
+        out["origin"] = ss.origin;
+        print_json_ok(out);
+      } else {
+        std::cout << "Detected update source for " << (*app)->name << ": " << src.kind << ":"
+                  << src.repo.value_or(src.url.value_or("")) << " (" << ss.origin << ")\n";
       }
       return {};
     }

@@ -350,6 +350,12 @@ Item {
     runAction("save-source", appName || appId, args)
   }
 
+  function detectSource(appId, appName) {
+    if (!appId) return
+    if (!cliCompatible) return Store.setError(strings.t("service.requireCli"))
+    runAction("detect-source", appName || appId, [capsuleBin, "--json", "source", appId, "--detect"])
+  }
+
   function saveConfig(appId, appName, cfg) {
     var args = [capsuleBin, "--json", "config", appId]
     args.push("--args", cfg.args || "")
@@ -729,6 +735,7 @@ Item {
           else notice = strings.t("service.repaired").arg(String(fixCount)).arg(String(issCount)).arg(String(remCount))
         } else if (root.actionKind === "integrate") notice = strings.t("service.integrated").arg(env.data && env.data.name ? env.data.name : root.actionLabel)
         else if (root.actionKind === "save-source" || root.actionKind === "save-config") notice = strings.t("service.saved").arg(root.actionLabel)
+        else if (root.actionKind === "detect-source") notice = strings.t("service.detected").arg(root.actionLabel)
         else if (root.actionKind === "save-settings") {
           if (env.data) root.applySettings(env.data, false)
           notice = strings.t("service.settings")

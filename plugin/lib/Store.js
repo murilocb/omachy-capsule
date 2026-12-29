@@ -21,7 +21,7 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.5.3",
+  expectedVersion: "0.5.4",
   cliBuilding: false,
   autoBuildAttemptedFor: "",
   checking: false,

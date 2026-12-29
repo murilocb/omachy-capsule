@@ -1,6 +1,7 @@
 #include "extract.hpp"
 #include "paths.hpp"
 #include "squashfs.hpp"
+#include "updater.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -17,6 +18,153 @@ namespace capsule {
 namespace {
 
 constexpr size_t kMaxDesktopBytes = 256 * 1024;
+constexpr size_t kMaxUpdateYmlBytes = 64 * 1024;
+constexpr size_t kMaxAppstreamFiles = 8;
+
+bool is_appstream_filename(std::string_view name) {
+  std::string low = to_lower_ascii(name);
+  return low.ends_with(".metainfo.xml") || low.ends_with(".appdata.xml");
+}
+
+void sort_appstream_candidates(std::vector<std::string>& paths, std::optional<std::string_view> desktop_fname) {
+  std::string stem;
+  if (desktop_fname) {
+    stem = to_lower_ascii(fs::path(*desktop_fname).stem().string());
+  }
+  std::sort(paths.begin(), paths.end(), [&](const std::string& a, const std::string& b) {
+    if (!stem.empty()) {
+      bool am = to_lower_ascii(fs::path(a).filename().string()).find(stem) != std::string::npos;
+      bool bm = to_lower_ascii(fs::path(b).filename().string()).find(stem) != std::string::npos;
+      if (am != bm) return am;
+    }
+    return a < b;
+  });
+}
+
+std::optional<SuggestedSource> extract_url_repo(std::string_view raw, std::string origin) {
+  std::string s = trim_ascii(raw);
+  std::string low = to_lower_ascii(s);
+  for (auto [prefix, kind] : std::vector<std::pair<std::string_view, std::string_view>>{
+           {"https://github.com/", "github"},
+           {"https://www.github.com/", "github"},
+           {"https://gitlab.com/", "gitlab"},
+           {"https://www.gitlab.com/", "gitlab"},
+           {"https://codeberg.org/", "codeberg"},
+       }) {
+    if (!low.starts_with(prefix)) continue;
+    std::string_view rest = std::string_view(s).substr(prefix.size());
+    size_t q = rest.find_first_of("?#");
+    if (q != std::string_view::npos) rest = rest.substr(0, q);
+    if (kind == "gitlab") {
+      size_t dash = rest.find("/-/");
+      if (dash != std::string_view::npos) rest = rest.substr(0, dash);
+      std::vector<std::string> segs;
+      size_t idx = 0;
+      while (idx < rest.size()) {
+        while (idx < rest.size() && rest[idx] == '/') ++idx;
+        size_t st = idx;
+        while (idx < rest.size() && rest[idx] != '/') ++idx;
+        if (idx > st) segs.emplace_back(rest.substr(st, idx - st));
+      }
+      while (segs.size() > 2) {
+        std::string tail = to_lower_ascii(segs.back());
+        if (tail == "releases" || tail == "issues" || tail == "merge_requests" ||
+            tail == "tags" || tail == "packages" || tail == "wikis" ||
+            tail == "commits" || tail == "tree" || tail == "blob") {
+          segs.pop_back();
+        } else {
+          break;
+        }
+      }
+      if (segs.size() >= 2) {
+        if (segs.back().ends_with(".git")) segs.back().resize(segs.back().size() - 4);
+        std::string slug;
+        for (size_t k = 0; k < segs.size(); ++k) {
+          if (k > 0) slug.push_back('/');
+          slug += segs[k];
+        }
+        if (is_valid_repo_slug(slug, true)) {
+          return SuggestedSource{
+              .kind = std::string(kind),
+              .repo = std::move(slug),
+              .origin = std::move(origin),
+          };
+        }
+      }
+      continue;
+    }
+    size_t s1 = rest.find('/');
+    if (s1 == std::string_view::npos || s1 == 0) continue;
+    std::string_view owner = rest.substr(0, s1);
+    std::string_view rem = rest.substr(s1 + 1);
+    size_t s2 = rem.find('/');
+    std::string repo(s2 == std::string_view::npos ? rem : rem.substr(0, s2));
+    if (repo.ends_with(".git")) repo.resize(repo.size() - 4);
+    std::string slug = std::string(owner) + "/" + repo;
+    if (!repo.empty() && is_valid_repo_slug(slug, false)) {
+      return SuggestedSource{
+          .kind = std::string(kind),
+          .repo = std::move(slug),
+          .origin = std::move(origin),
+      };
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<SuggestedSource> parse_rdns_repo(std::string_view id, std::string origin) {
+  std::string clean = trim_ascii(id);
+  if (to_lower_ascii(clean).ends_with(".desktop")) clean.resize(clean.size() - 8);
+  std::string low = to_lower_ascii(clean);
+  for (auto [prefix, kind] : std::vector<std::pair<std::string_view, std::string_view>>{
+           {"io.github.", "github"},
+           {"org.codeberg.", "codeberg"},
+           {"com.gitlab.", "gitlab"},
+       }) {
+    if (!low.starts_with(prefix)) continue;
+    std::string_view rest = std::string_view(clean).substr(prefix.size());
+    size_t dot = rest.find('.');
+    if (dot != std::string_view::npos && dot > 0 && dot + 1 < rest.size()) {
+      std::string owner(rest.substr(0, dot));
+      std::string repo(rest.substr(dot + 1));
+      if (repo.find('.') == std::string::npos) {
+        std::string slug = owner + "/" + repo;
+        if (is_valid_repo_slug(slug, false)) {
+          return SuggestedSource{
+              .kind = std::string(kind),
+              .repo = std::move(slug),
+              .origin = std::move(origin),
+          };
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> xml_attr_value(std::string_view attrs, std::string_view name) {
+  std::string low = to_lower_ascii(attrs);
+  std::string target = to_lower_ascii(name);
+  size_t pos = 0;
+  while (pos < low.size()) {
+    size_t hit = low.find(target, pos);
+    if (hit == std::string::npos) return std::nullopt;
+    bool left_ok = hit == 0 || std::isspace(static_cast<unsigned char>(low[hit - 1]));
+    size_t i = hit + target.size();
+    while (i < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[i]))) ++i;
+    if (left_ok && i < attrs.size() && attrs[i] == '=') {
+      ++i;
+      while (i < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[i]))) ++i;
+      if (i < attrs.size() && (attrs[i] == '"' || attrs[i] == '\'')) {
+        char q = attrs[i++];
+        size_t end = attrs.find(q, i);
+        if (end != std::string_view::npos) return trim_ascii(attrs.substr(i, end - i));
+      }
+    }
+    pos = hit + target.size();
+  }
+  return std::nullopt;
+}
 
 std::expected<std::vector<uint8_t>, std::string> read_bounded_file(const fs::path& p, size_t cap) {
   std::ifstream in(p, std::ios::binary);
@@ -204,6 +352,32 @@ extract_squashfs_in_process(const fs::path& path, uint64_t offset, const ElfInsp
     }
   }
 
+  std::optional<std::string> app_update_yml;
+  if (auto yml_bytes = sq->read_file("/resources/app-update.yml", kMaxUpdateYmlBytes); yml_bytes) {
+    app_update_yml = std::string(reinterpret_cast<const char*>(yml_bytes->data()), yml_bytes->size());
+  }
+
+  std::vector<std::string> metainfo_cands;
+  for (std::string_view dir : {"/usr/share/metainfo", "/share/metainfo"}) {
+    if (auto entries = sq->list_dir(dir); entries) {
+      for (const auto& e : *entries) {
+        if (is_appstream_filename(e.name)) {
+          metainfo_cands.push_back(std::string(dir) + "/" + e.name);
+        }
+      }
+    }
+  }
+  sort_appstream_candidates(
+      metainfo_cands,
+      chosen_fname ? std::optional<std::string_view>(*chosen_fname) : std::nullopt);
+  std::vector<std::string> appstream_xmls;
+  for (const auto& mc : metainfo_cands) {
+    if (appstream_xmls.size() >= kMaxAppstreamFiles) break;
+    if (auto bytes = sq->read_file(mc, kMaxDesktopBytes); bytes) {
+      appstream_xmls.emplace_back(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+    }
+  }
+
   ExtractedAppImage out;
   out.inspection = insp;
   out.desktop = std::move(*chosen_df);
@@ -213,7 +387,9 @@ extract_squashfs_in_process(const fs::path& path, uint64_t offset, const ElfInsp
   out.suggested_source = detect_suggested_source(
       out.desktop,
       out.desktop_filename ? std::optional<std::string_view>(*out.desktop_filename) : std::nullopt,
-      insp.parsed_upd_info);
+      insp.parsed_upd_info,
+      app_update_yml ? std::optional<std::string_view>(*app_update_yml) : std::nullopt,
+      appstream_xmls);
   out.warnings = std::move(warnings);
   return out;
 }
@@ -289,6 +465,38 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
     }
   }
 
+  std::optional<std::string> app_update_yml;
+  fs::path yml_cand = canon_root / "resources" / "app-update.yml";
+  if (auto contained = ensure_contained(yml_cand, canon_root);
+      contained && fs::is_regular_file(*contained, ec)) {
+    if (auto bytes = read_bounded_file(*contained, kMaxUpdateYmlBytes); bytes) {
+      app_update_yml = std::string(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+    }
+  }
+
+  std::vector<std::string> metainfo_cands;
+  for (std::string_view rel_dir : {"usr/share/metainfo", "share/metainfo"}) {
+    fs::path md = canon_root / rel_dir;
+    if (!fs::is_directory(md, ec)) continue;
+    for (const auto& entry : fs::directory_iterator(md, ec)) {
+      auto contained = ensure_contained(entry.path(), canon_root);
+      if (!contained || !fs::is_regular_file(*contained, ec)) continue;
+      if (is_appstream_filename(contained->filename().string())) {
+        metainfo_cands.push_back(contained->string());
+      }
+    }
+  }
+  sort_appstream_candidates(
+      metainfo_cands,
+      fname ? std::optional<std::string_view>(*fname) : std::nullopt);
+  std::vector<std::string> appstream_xmls;
+  for (const auto& mc : metainfo_cands) {
+    if (appstream_xmls.size() >= kMaxAppstreamFiles) break;
+    if (auto bytes = read_bounded_file(mc, kMaxDesktopBytes); bytes) {
+      appstream_xmls.emplace_back(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+    }
+  }
+
   ExtractedAppImage out;
   out.inspection = insp;
   if (df) {
@@ -304,7 +512,9 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
   out.suggested_source = detect_suggested_source(
       out.desktop,
       out.desktop_filename ? std::optional<std::string_view>(*out.desktop_filename) : std::nullopt,
-      insp.parsed_upd_info);
+      insp.parsed_upd_info,
+      app_update_yml ? std::optional<std::string_view>(*app_update_yml) : std::nullopt,
+      appstream_xmls);
   return out;
 }
 
@@ -336,6 +546,9 @@ extract_squashfs_via_unsquashfs(const fs::path& path, uint64_t offset, const Elf
       "usr/share/icons/hicolor/*/apps/*.svg",
       "usr/share/pixmaps/*.png",
       "usr/share/pixmaps/*.svg",
+      "resources/app-update.yml",
+      "usr/share/metainfo/*.xml",
+      "share/metainfo/*.xml",
   };
   run_process_with_timeout(argv, 15);
   auto res = extract_from_temp_dir(path, out_dir, insp);
@@ -384,6 +597,9 @@ extract_dwarfs_sandboxed(const fs::path& path, uint64_t offset, const ElfInspect
       "--pattern", ".DirIcon",
       "--pattern", "*.png",
       "--pattern", "*.svg",
+      "--pattern", "resources/app-update.yml",
+      "--pattern", "usr/share/metainfo/*.xml",
+      "--pattern", "share/metainfo/*.xml",
   });
 
   bool ok = run_process_with_timeout(argv, 15);
@@ -395,18 +611,154 @@ extract_dwarfs_sandboxed(const fs::path& path, uint64_t offset, const ElfInspect
 
 } // namespace
 
+std::optional<SuggestedSource> parse_app_update_yml(std::string_view content) {
+  std::string provider;
+  std::string owner;
+  std::string repo;
+  std::string release_type;
+
+  size_t pos = 0;
+  while (pos <= content.size()) {
+    size_t nl = content.find('\n', pos);
+    std::string_view raw = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+    if (!raw.empty() && raw.back() == '\r') raw.remove_suffix(1);
+    if (!raw.empty() && raw.front() != ' ' && raw.front() != '\t' && raw.front() != '#') {
+      size_t colon = raw.find(':');
+      if (colon != std::string_view::npos && colon > 0) {
+        std::string key = to_lower_ascii(trim_ascii(raw.substr(0, colon)));
+        std::string val = trim_ascii(raw.substr(colon + 1));
+        if (!val.empty() && (val.front() == '\'' || val.front() == '"')) {
+          char q = val.front();
+          size_t end_q = val.find(q, 1);
+          val = (end_q != std::string::npos) ? val.substr(1, end_q - 1) : val.substr(1);
+        } else {
+          size_t hash = val.find('#');
+          if (hash != std::string::npos) val.resize(hash);
+          val = trim_ascii(val);
+        }
+        if (key == "provider") provider = to_lower_ascii(val);
+        else if (key == "owner") owner = val;
+        else if (key == "repo") repo = val;
+        else if (key == "releasetype") release_type = to_lower_ascii(val);
+      }
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+  }
+
+  if ((provider == "github" || provider == "gitlab" || provider == "codeberg") &&
+      !owner.empty() && !repo.empty()) {
+    std::string slug = owner + "/" + repo;
+    if (is_valid_repo_slug(slug, provider == "gitlab")) {
+      return SuggestedSource{
+          .kind = provider,
+          .repo = std::move(slug),
+          .allow_prereleases = (release_type == "prerelease"),
+          .origin = "app_update_yml",
+      };
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<SuggestedSource> parse_appstream_source(std::string_view content) {
+  std::string low = to_lower_ascii(content);
+  std::optional<SuggestedSource> best_url;
+  int best_prio = -1;
+
+  size_t pos = 0;
+  while (pos < low.size()) {
+    size_t open = low.find("<url", pos);
+    if (open == std::string::npos) break;
+    size_t after_tag = open + 4;
+    if (after_tag >= low.size() ||
+        !(low[after_tag] == '>' || std::isspace(static_cast<unsigned char>(low[after_tag])))) {
+      pos = after_tag;
+      continue;
+    }
+    size_t gt = content.find('>', after_tag);
+    if (gt == std::string_view::npos) break;
+    size_t close = low.find("</url>", gt + 1);
+    if (close == std::string::npos) break;
+
+    std::string_view attrs = content.substr(after_tag, gt - after_tag);
+    std::string_view inner = content.substr(gt + 1, close - (gt + 1));
+    int prio = 0;
+    if (auto t = xml_attr_value(attrs, "type"); t) {
+      std::string tl = to_lower_ascii(*t);
+      if (tl == "vcs-browser") prio = 3;
+      else if (tl == "homepage") prio = 2;
+      else if (tl == "bugtracker") prio = 1;
+    }
+    if (prio > best_prio) {
+      if (auto s = extract_url_repo(inner, "appstream"); s) {
+        best_url = std::move(*s);
+        best_prio = prio;
+        if (best_prio == 3) return best_url;
+      }
+    }
+    pos = close + 6;
+  }
+  if (best_url) return best_url;
+
+  pos = 0;
+  while (pos < low.size()) {
+    size_t open = low.find("<developer", pos);
+    if (open == std::string::npos) break;
+    size_t after_tag = open + 10;
+    if (after_tag >= low.size() || !std::isspace(static_cast<unsigned char>(low[after_tag]))) {
+      pos = after_tag;
+      continue;
+    }
+    size_t gt = content.find('>', after_tag);
+    if (gt == std::string_view::npos) break;
+    if (auto dev_id = xml_attr_value(content.substr(after_tag, gt - after_tag), "id"); dev_id) {
+      if (auto s = parse_rdns_repo(*dev_id, "appstream"); s) return s;
+    }
+    pos = gt + 1;
+  }
+
+  size_t id_open = low.find("<id>");
+  if (id_open != std::string::npos) {
+    size_t id_close = low.find("</id>", id_open + 4);
+    if (id_close != std::string::npos) {
+      if (auto s = parse_rdns_repo(content.substr(id_open + 4, id_close - (id_open + 4)), "appstream"); s) {
+        return s;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<SuggestedSource> detect_suggested_source(
     const DesktopFile& desktop,
     std::optional<std::string_view> desktop_filename,
-    const std::optional<ParsedUpdInfo>& upd_info) {
+    const std::optional<ParsedUpdInfo>& upd_info,
+    std::optional<std::string_view> app_update_yml,
+    const std::vector<std::string>& appstream_xmls) {
   auto from_upd = [](const ParsedUpdInfo& p, std::string origin) -> std::optional<SuggestedSource> {
     if (p.transport == "gh-releases-zsync" && p.owner && p.repo) {
+      std::string slug = *p.owner + "/" + *p.repo;
+      if (!is_valid_repo_slug(slug, false)) return std::nullopt;
       std::optional<std::string> glob = p.filename_glob;
-      if (glob && glob->ends_with(".zsync")) glob->resize(glob->size() - 6);
+      if (glob && to_lower_ascii(*glob).ends_with(".zsync")) glob->resize(glob->size() - 6);
+      bool allow_pre = false;
+      std::optional<std::string> tag_prefix;
+      if (p.release_tag) {
+        std::string tag_low = to_lower_ascii(*p.release_tag);
+        if (tag_low == "latest-pre" || tag_low == "latest-all") {
+          allow_pre = true;
+        } else if (tag_low == "continuous" || tag_low == "nightly") {
+          allow_pre = true;
+          tag_prefix = *p.release_tag;
+        }
+      }
       return SuggestedSource{
           .kind = "github",
-          .repo = *p.owner + "/" + *p.repo,
-          .filename_glob = glob,
+          .repo = std::move(slug),
+          .filename_glob = std::move(glob),
+          .tag_prefix = std::move(tag_prefix),
+          .allow_prereleases = allow_pre,
           .origin = std::move(origin),
       };
     }
@@ -430,80 +782,28 @@ std::optional<SuggestedSource> detect_suggested_source(
     }
   }
 
-  // Check Homepage / URL / X-AppImage-Homepage pointing to GitHub/GitLab/Codeberg
-  auto extract_url_repo = [](std::string_view raw) -> std::optional<SuggestedSource> {
-    std::string s = trim_ascii(raw);
-    std::string low = to_lower_ascii(s);
-    for (auto [prefix, kind] : std::vector<std::pair<std::string_view, std::string_view>>{
-             {"https://github.com/", "github"},
-             {"https://www.github.com/", "github"},
-             {"https://gitlab.com/", "gitlab"},
-             {"https://codeberg.org/", "codeberg"},
-         }) {
-      if (!low.starts_with(prefix)) continue;
-      std::string_view rest = std::string_view(s).substr(prefix.size());
-      size_t q = rest.find_first_of("?#");
-      if (q != std::string_view::npos) rest = rest.substr(0, q);
-      size_t s1 = rest.find('/');
-      if (s1 == std::string_view::npos || s1 == 0) continue;
-      std::string_view owner = rest.substr(0, s1);
-      std::string_view rem = rest.substr(s1 + 1);
-      size_t s2 = rem.find('/');
-      std::string repo(s2 == std::string_view::npos ? rem : rem.substr(0, s2));
-      if (repo.ends_with(".git")) repo.resize(repo.size() - 4);
-      if (!repo.empty()) {
-        return SuggestedSource{
-            .kind = std::string(kind),
-            .repo = std::string(owner) + "/" + repo,
-            .origin = "desktop_homepage",
-        };
-      }
-    }
-    return std::nullopt;
-  };
+  if (app_update_yml) {
+    if (auto s = parse_app_update_yml(*app_update_yml); s) return s;
+  }
 
   for (std::string_view key : {"Homepage", "X-AppImage-Homepage", "URL"}) {
     if (auto val = desktop.get(key); val) {
-      if (auto s = extract_url_repo(*val); s) return s;
+      if (auto s = extract_url_repo(*val, "desktop_homepage"); s) return s;
     }
   }
 
-  // Reverse-DNS StartupWMClass or desktop filename (e.g. io.github.benjamimgois.goverlay)
-  auto parse_rdns = [](std::string_view id) -> std::optional<SuggestedSource> {
-    std::string clean = trim_ascii(id);
-    if (clean.ends_with(".desktop")) clean.resize(clean.size() - 8);
-    std::string low = to_lower_ascii(clean);
-    for (auto [prefix, kind] : std::vector<std::pair<std::string_view, std::string_view>>{
-             {"io.github.", "github"},
-             {"org.codeberg.", "codeberg"},
-             {"com.gitlab.", "gitlab"},
-         }) {
-      if (!low.starts_with(prefix)) continue;
-      std::string_view rest = std::string_view(clean).substr(prefix.size());
-      size_t dot = rest.find('.');
-      if (dot != std::string_view::npos && dot > 0 && dot + 1 < rest.size()) {
-        std::string owner(rest.substr(0, dot));
-        std::string repo(rest.substr(dot + 1));
-        if (repo.find('.') == std::string::npos) {
-          return SuggestedSource{
-              .kind = std::string(kind),
-              .repo = owner + "/" + repo,
-              .origin = "reverse_dns",
-          };
-        }
-      }
-    }
-    return std::nullopt;
-  };
+  for (const auto& xml : appstream_xmls) {
+    if (auto s = parse_appstream_source(xml); s) return s;
+  }
 
   if (auto wm = desktop.get("StartupWMClass"); wm) {
-    if (auto s = parse_rdns(*wm); s) return s;
+    if (auto s = parse_rdns_repo(*wm, "reverse_dns"); s) return s;
   }
   if (desktop_filename) {
-    if (auto s = parse_rdns(*desktop_filename); s) return s;
+    if (auto s = parse_rdns_repo(*desktop_filename, "reverse_dns"); s) return s;
   }
   if (auto ic = desktop.get("Icon"); ic) {
-    if (auto s = parse_rdns(*ic); s) return s;
+    if (auto s = parse_rdns_repo(*ic, "reverse_dns"); s) return s;
   }
   return std::nullopt;
 }
@@ -546,6 +846,8 @@ Json AppImagePreview::to_json() const {
     ss["repo"] = Json::from_optional(suggested_source->repo);
     ss["url"] = Json::from_optional(suggested_source->url);
     ss["filename_glob"] = Json::from_optional(suggested_source->filename_glob);
+    ss["tag_prefix"] = Json::from_optional(suggested_source->tag_prefix);
+    ss["allow_prereleases"] = suggested_source->allow_prereleases;
     ss["origin"] = suggested_source->origin;
     j["suggested_source"] = std::move(ss);
   } else {

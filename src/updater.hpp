@@ -98,6 +98,7 @@ struct RepoResolvePreview {
 
 bool is_valid_repo_slug(std::string_view repo, bool allow_subgroups = false);
 std::optional<RepoSpec> parse_repo_input(std::string_view input);
+std::optional<UpdateSource> infer_source_from_download_url(std::string_view url, bool allow_unverified);
 
 std::expected<RepoResolvePreview, std::string> resolve_repo_for_install(
     const RepoSpec& spec,

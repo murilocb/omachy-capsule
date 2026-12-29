@@ -24,29 +24,6 @@ namespace capsule {
 
 namespace {
 
-std::optional<UpdateSource> source_from_upd_info(std::string_view app_id, const ParsedUpdInfo& p) {
-  if (p.transport == "gh-releases-zsync" && p.owner && p.repo) {
-    UpdateSource src;
-    src.app_id = std::string(app_id);
-    src.kind = "github";
-    src.repo = *p.owner + "/" + *p.repo;
-    if (p.filename_glob) {
-      std::string g = *p.filename_glob;
-      if (g.ends_with(".zsync")) g.resize(g.size() - 6);
-      src.filename_glob = std::move(g);
-    }
-    return src;
-  }
-  if (p.transport == "zsync" && p.zsync_url && p.zsync_url->starts_with("https://")) {
-    UpdateSource src;
-    src.app_id = std::string(app_id);
-    src.kind = "zsync";
-    src.url = *p.zsync_url;
-    return src;
-  }
-  return std::nullopt;
-}
-
 std::string percent_encode_trash_path(std::string_view path) {
   std::string out;
   out.reserve(path.size());
@@ -530,11 +507,9 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
       src.repo = extracted->suggested_source->repo;
       src.url = extracted->suggested_source->url;
       src.filename_glob = extracted->suggested_source->filename_glob;
+      src.tag_prefix = extracted->suggested_source->tag_prefix;
+      src.allow_prereleases = extracted->suggested_source->allow_prereleases;
       (void)db.upsert_update_source(src);
-    } else if (extracted->inspection.parsed_upd_info) {
-      if (auto src = source_from_upd_info(app_id, *extracted->inspection.parsed_upd_info); src) {
-        (void)db.upsert_update_source(*src);
-      }
     }
   }
 

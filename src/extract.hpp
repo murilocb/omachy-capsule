@@ -20,7 +20,9 @@ struct SuggestedSource {
   std::optional<std::string> repo;
   std::optional<std::string> url;
   std::optional<std::string> filename_glob;
-  std::string origin; // "upd_info" | "desktop_homepage" | "reverse_dns"
+  std::optional<std::string> tag_prefix;
+  bool allow_prereleases = false;
+  std::string origin;
 };
 
 struct AppImagePreview {
@@ -58,10 +60,15 @@ struct ExtractedAppImage {
   AppImagePreview to_preview(const fs::path& path) const;
 };
 
+std::optional<SuggestedSource> parse_app_update_yml(std::string_view content);
+std::optional<SuggestedSource> parse_appstream_source(std::string_view content);
+
 std::optional<SuggestedSource> detect_suggested_source(
     const DesktopFile& desktop,
     std::optional<std::string_view> desktop_filename,
-    const std::optional<ParsedUpdInfo>& upd_info);
+    const std::optional<ParsedUpdInfo>& upd_info,
+    std::optional<std::string_view> app_update_yml = std::nullopt,
+    const std::vector<std::string>& appstream_xmls = {});
 
 std::expected<ExtractedAppImage, std::string> extract_metadata(const fs::path& path);
 

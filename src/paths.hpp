@@ -64,4 +64,15 @@ VersionChange compare_versions(std::string_view current, std::string_view availa
 std::string normalize_version(std::string_view v,
                               std::optional<std::string_view> tag_prefix = std::nullopt);
 
+struct UpdateStatus {
+  bool available = false;
+  bool version_differs = false;
+};
+
+UpdateStatus evaluate_update_status(std::optional<std::string_view> current_version,
+                                    std::optional<std::string_view> current_sha256,
+                                    std::optional<std::string_view> available_version,
+                                    std::optional<std::string_view> available_digest,
+                                    std::optional<std::string_view> tag_prefix = std::nullopt);
+
 } // namespace capsule
