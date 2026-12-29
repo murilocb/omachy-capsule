@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <sys/wait.h>
 #include <thread>
@@ -83,11 +84,23 @@ std::vector<std::string> split_shell_words(std::string_view input) {
 
 std::vector<SandboxPathBind> parse_sandbox_extra_paths(std::string_view raw, const fs::path& home_dir) {
   std::vector<SandboxPathBind> out;
-  auto is_denied = [](const fs::path& p) {
+  std::optional<fs::path> rtd_canon;
+  if (const char* rtd = std::getenv("XDG_RUNTIME_DIR"); rtd && *rtd) {
+    std::error_code ec;
+    fs::path c = fs::canonical(rtd, ec);
+    if (!ec) rtd_canon = std::move(c);
+  }
+  auto is_denied = [&](const fs::path& p) {
     std::string s = p.string();
     if (s.empty() || s == "/") return true;
-    for (std::string_view d : {"/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/usr", "/bin", "/sbin", "/lib", "/lib64"}) {
+    for (std::string_view d : {"/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/run"}) {
       if (s == d) return true;
+    }
+    if (rtd_canon) {
+      std::string rs = rtd_canon->string();
+      if (s == rs || s == rs + "/hypr" || s == rs + "/gnupg" || s == rs + "/keyring" || s == rs + "/bus") {
+        return true;
+      }
     }
     return false;
   };
@@ -123,8 +136,249 @@ std::vector<SandboxPathBind> parse_sandbox_extra_paths(std::string_view raw, con
   return out;
 }
 
+namespace {
+
+std::optional<std::string> get_host_env(const BwrapLaunchOptions& opts, const char* key) {
+  if (opts.host_env_override) {
+    auto it = opts.host_env_override->find(key);
+    if (it != opts.host_env_override->end() && !it->second.empty()) return it->second;
+    return std::nullopt;
+  }
+  if (const char* v = std::getenv(key); v && *v) return std::string(v);
+  return std::nullopt;
+}
+
+bool is_flat_socket_name(std::string_view s) {
+  if (s.empty() || s == "." || s == "..") return false;
+  return s.find('/') == std::string_view::npos && s.find('\0') == std::string_view::npos;
+}
+
+std::optional<std::string> parse_x11_display_num(std::string_view disp) {
+  if (disp.size() < 2 || disp.front() != ':') return std::nullopt;
+  size_t i = 1;
+  while (i < disp.size() && std::isdigit(static_cast<unsigned char>(disp[i]))) ++i;
+  if (i == 1) return std::nullopt;
+  if (i < disp.size() && disp[i] != '.') return std::nullopt;
+  return std::string(disp.substr(1, i - 1));
+}
+
+std::optional<fs::path> start_dbus_proxy(const Paths& paths, std::string_view label, int& keepalive_wr_fd) {
+  keepalive_wr_fd = -1;
+  auto proxy_bin = which_in_path("xdg-dbus-proxy");
+  if (!proxy_bin) return std::nullopt;
+  const char* dbus_addr = std::getenv("DBUS_SESSION_BUS_ADDRESS");
+  if (!dbus_addr || !*dbus_addr) return std::nullopt;
+
+  std::error_code ec;
+  fs::path dir = paths.state_dir / "sandboxes";
+  fs::create_directories(dir, ec);
+  (void)set_file_mode(dir, 0700);
+  fs::path sock = dir / (".dbus-" + std::string(label) + "-" + std::to_string(::getpid()) + ".sock");
+  fs::remove(sock, ec);
+
+  int pfd[2]{-1, -1};
+  if (::pipe(pfd) != 0) return std::nullopt;
+
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pfd[0]);
+    ::close(pfd[1]);
+    return std::nullopt;
+  }
+  if (pid == 0) {
+    ::close(pfd[1]);
+    int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::dup2(devnull, STDOUT_FILENO);
+      ::dup2(devnull, STDERR_FILENO);
+      if (devnull > 2) ::close(devnull);
+    }
+    std::string fd_arg = "--fd=" + std::to_string(pfd[0]);
+    std::vector<std::string> argv = {
+        proxy_bin->string(),
+        std::string(dbus_addr),
+        sock.string(),
+        fd_arg,
+        "--filter",
+        "--talk=org.freedesktop.portal.*",
+        "--talk=org.freedesktop.Notifications",
+        "--talk=org.kde.StatusNotifierWatcher",
+    };
+    std::vector<char*> cargv;
+    for (auto& s : argv) cargv.push_back(s.data());
+    cargv.push_back(nullptr);
+    ::execv(cargv[0], cargv.data());
+    ::_exit(127);
+  }
+  ::close(pfd[0]);
+  for (int i = 0; i < 20; ++i) {
+    if (fs::exists(sock, ec)) {
+      keepalive_wr_fd = pfd[1];
+      return sock;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ::close(pfd[1]);
+  fs::remove(sock, ec);
+  return std::nullopt;
+}
+
+}
+
+std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
+  std::error_code ec;
+  std::vector<std::string> argv;
+  argv.push_back(opts.bwrap_bin.string());
+  argv.insert(argv.end(), {
+      "--die-with-parent",
+      "--unshare-pid",
+      "--unshare-ipc",
+      "--unshare-uts",
+      "--unshare-cgroup-try",
+      "--new-session",
+      "--cap-drop", "ALL",
+      "--clearenv",
+      "--ro-bind", "/usr", "/usr",
+      "--ro-bind", "/lib", "/lib",
+      "--ro-bind", "/etc", "/etc",
+      "--proc", "/proc",
+      "--tmpfs", "/tmp",
+  });
+  if (!opts.allow_net) argv.push_back("--unshare-net");
+  if (opts.strict_dev) {
+    argv.insert(argv.end(), {"--dev", "/dev"});
+    if (fs::exists("/dev/dri", ec)) argv.insert(argv.end(), {"--dev-bind", "/dev/dri", "/dev/dri"});
+    if (fs::exists("/sys/dev/char", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys/dev/char", "/sys/dev/char"});
+    if (fs::exists("/sys/devices", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys/devices", "/sys/devices"});
+  } else {
+    argv.insert(argv.end(), {"--dev-bind", "/dev", "/dev"});
+    if (fs::exists("/sys", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys", "/sys"});
+  }
+  if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
+  if (fs::exists("/sbin", ec)) argv.insert(argv.end(), {"--ro-bind", "/sbin", "/sbin"});
+  if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
+
+  auto rtd = get_host_env(opts, "XDG_RUNTIME_DIR");
+  bool bound_wayland = false;
+  if (rtd && fs::path(*rtd).is_absolute() && rtd->find("..") == std::string::npos) {
+    fs::path rtd_path(*rtd);
+    argv.insert(argv.end(), {"--tmpfs", *rtd});
+    if (auto wd = get_host_env(opts, "WAYLAND_DISPLAY"); wd && is_flat_socket_name(*wd)) {
+      fs::path ws = rtd_path / *wd;
+      if (fs::exists(ws, ec)) {
+        argv.insert(argv.end(), {"--bind", ws.string(), ws.string()});
+        bound_wayland = true;
+      }
+    }
+    fs::path pw = rtd_path / "pipewire-0";
+    if (fs::exists(pw, ec)) {
+      argv.insert(argv.end(), {"--bind", pw.string(), pw.string()});
+    }
+    fs::path pa = rtd_path / "pulse" / "native";
+    if (fs::exists(pa, ec)) {
+      argv.insert(argv.end(), {"--dir", (rtd_path / "pulse").string(), "--bind", pa.string(), pa.string()});
+    }
+    if (opts.dbus_proxy_socket && fs::exists(*opts.dbus_proxy_socket, ec)) {
+      fs::path bus_dst = rtd_path / "bus";
+      argv.insert(argv.end(), {
+          "--bind", opts.dbus_proxy_socket->string(), bus_dst.string(),
+          "--setenv", "DBUS_SESSION_BUS_ADDRESS", "unix:path=" + bus_dst.string(),
+      });
+    }
+  }
+
+  bool bound_x11 = false;
+  std::optional<std::string> x11_disp;
+  std::optional<std::string> x11_auth;
+  std::string wh = opts.wayland_hint.value_or("auto");
+  if (wh != "wayland") {
+    if (auto disp = get_host_env(opts, "DISPLAY"); disp) {
+      if (auto dnum = parse_x11_display_num(*disp); dnum) {
+        fs::path xsock = fs::path("/tmp/.X11-unix") / ("X" + *dnum);
+        if (fs::exists(xsock, ec)) {
+          argv.insert(argv.end(), {"--dir", "/tmp/.X11-unix", "--bind", xsock.string(), xsock.string()});
+          bound_x11 = true;
+          x11_disp = *disp;
+          if (auto xa = get_host_env(opts, "XAUTHORITY"); xa && fs::is_regular_file(*xa, ec)) {
+            argv.insert(argv.end(), {"--ro-bind", *xa, *xa});
+            x11_auth = *xa;
+          }
+        }
+      }
+    }
+  }
+
+  argv.insert(argv.end(), {"--bind", opts.sandbox_home.string(), opts.host_home.string()});
+  for (const auto& extra : opts.extra_paths) {
+    argv.insert(argv.end(), {
+        extra.read_write ? "--bind" : "--ro-bind",
+        extra.host_path.string(),
+        extra.host_path.string(),
+    });
+  }
+
+  static constexpr const char* kAllowEnv[] = {
+      "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
+      "LC_NUMERIC", "LC_TIME", "TZ", "TERM", "COLORTERM", "XDG_SESSION_TYPE",
+      "XDG_CURRENT_DESKTOP", "XDG_DESKTOP_SESSION", "XDG_DATA_DIRS", "XDG_RUNTIME_DIR",
+      "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "GTK_THEME", "ICON_THEME",
+      "XCURSOR_THEME", "XCURSOR_SIZE", "PULSE_SERVER", "PIPEWIRE_RUNTIME_DIR",
+      "GDK_SCALE", "ELECTRON_OZONE_PLATFORM_HINT", "OZONE_PLATFORM",
+  };
+  for (const char* k : kAllowEnv) {
+    if (auto v = get_host_env(opts, k); v) {
+      argv.insert(argv.end(), {"--setenv", k, *v});
+    }
+  }
+  if (bound_wayland) {
+    if (auto wd = get_host_env(opts, "WAYLAND_DISPLAY"); wd) {
+      argv.insert(argv.end(), {"--setenv", "WAYLAND_DISPLAY", *wd});
+    }
+  }
+  if (bound_x11 && x11_disp) {
+    argv.insert(argv.end(), {"--setenv", "DISPLAY", *x11_disp});
+    if (x11_auth) argv.insert(argv.end(), {"--setenv", "XAUTHORITY", *x11_auth});
+  }
+
+  argv.insert(argv.end(), {
+      "--setenv", "HOME", opts.host_home.string(),
+      "--setenv", "DESKTOPINTEGRATION", "1",
+      "--setenv", "APPIMAGE_EXTRACT_AND_RUN", "1",
+  });
+
+  if (opts.hidpi_scale && !opts.hidpi_scale->empty()) {
+    argv.insert(argv.end(), {"--setenv", "GDK_SCALE", *opts.hidpi_scale});
+  }
+  if (wh == "auto" && bound_wayland && !get_host_env(opts, "ELECTRON_OZONE_PLATFORM_HINT")) {
+    argv.insert(argv.end(), {"--setenv", "ELECTRON_OZONE_PLATFORM_HINT", "auto"});
+  } else if (wh == "wayland") {
+    argv.insert(argv.end(), {
+        "--setenv", "ELECTRON_OZONE_PLATFORM_HINT", "wayland",
+        "--setenv", "OZONE_PLATFORM", "wayland",
+    });
+  } else if (wh == "x11") {
+    argv.insert(argv.end(), {
+        "--setenv", "ELECTRON_OZONE_PLATFORM_HINT", "x11",
+        "--setenv", "OZONE_PLATFORM", "x11",
+    });
+  }
+
+  for (const auto& [k, v] : opts.extra_env) {
+    if (is_valid_env_key(k) && v.find('\0') == std::string::npos) {
+      argv.insert(argv.end(), {"--setenv", k, v});
+    }
+  }
+
+  argv.insert(argv.end(), {
+      "--ro-bind", opts.app_path.string(), "/app.AppImage",
+      "--", "/app.AppImage",
+  });
+  return argv;
+}
+
 std::expected<bool, std::string> launch_app(const Paths& paths,
-                                            const Database& db,
+                                            Database& db,
                                             std::string_view target,
                                             bool new_instance,
                                             const std::vector<std::string>& extra_args,
@@ -174,6 +428,7 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
             ? std::optional<std::string_view>(custom_wm)
             : (app.wm_class ? std::optional<std::string_view>(*app.wm_class) : std::nullopt);
     if (!running.empty() && hyprland_focus_window(wm, running)) {
+      (void)db.record_launch(app.id);
       return true;
     }
   }
@@ -206,98 +461,94 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
     if (!bwrap) return std::unexpected("sandbox mode requested but 'bwrap' is not installed");
     fs::path sandbox_home = paths.state_dir / "sandboxes" / app.id;
     fs::create_directories(sandbox_home, ec);
+    (void)set_file_mode(sandbox_home, 0700);
     fs::path canon_app = fs::canonical(app_path, ec);
     if (ec) canon_app = app_path;
 
-    argv.push_back(bwrap->string());
-    argv.insert(argv.end(), {
-        "--die-with-parent",
-        "--ro-bind", "/usr", "/usr",
-        "--ro-bind", "/lib", "/lib",
-        "--ro-bind", "/etc", "/etc",
-        "--proc", "/proc",
-        "--tmpfs", "/tmp",
-    });
-    if (!prof.sandbox_net) argv.push_back("--unshare-net");
-    if (prof.sandbox_strict_dev) {
-      argv.insert(argv.end(), {"--dev", "/dev"});
-      if (fs::exists("/dev/dri", ec)) argv.insert(argv.end(), {"--dev-bind", "/dev/dri", "/dev/dri"});
-      if (fs::exists("/sys/dev/char", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys/dev/char", "/sys/dev/char"});
-      if (fs::exists("/sys/devices", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys/devices", "/sys/devices"});
-    } else {
-      argv.insert(argv.end(), {"--dev-bind", "/dev", "/dev"});
-      if (fs::exists("/sys", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys", "/sys"});
+    std::optional<std::string> resolved_hidpi;
+    if (prof.hidpi_scale == "auto") {
+      if (!std::getenv("GDK_SCALE")) {
+        if (auto sc = hyprland_focused_monitor_scale(); sc && *sc >= 1.5) {
+          resolved_hidpi = std::to_string(static_cast<int>(std::lround(*sc)));
+        }
+      }
+    } else if (prof.hidpi_scale != "off" && !trim_ascii(prof.hidpi_scale).empty()) {
+      resolved_hidpi = trim_ascii(prof.hidpi_scale);
     }
-    if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
-    if (fs::exists("/sbin", ec)) argv.insert(argv.end(), {"--ro-bind", "/sbin", "/sbin"});
-    if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
-    if (const char* rtd = std::getenv("XDG_RUNTIME_DIR"); rtd && fs::exists(rtd, ec)) {
-      argv.insert(argv.end(), {"--bind", rtd, rtd});
-    }
-    argv.insert(argv.end(), {"--bind", sandbox_home.string(), paths.home_dir.string()});
-    for (const auto& extra : parse_sandbox_extra_paths(prof.sandbox_extra_paths, paths.home_dir)) {
-      argv.insert(argv.end(), {
-          extra.read_write ? "--bind" : "--ro-bind",
-          extra.host_path.string(),
-          extra.host_path.string(),
-      });
-    }
-    argv.insert(argv.end(), {
-        "--ro-bind", canon_app.string(), "/app.AppImage",
-        "--", "/app.AppImage",
-    });
+
+    int dbus_keepalive_fd = -1;
+    auto dbus_sock = start_dbus_proxy(paths, app.id, dbus_keepalive_fd);
+
+    BwrapLaunchOptions bopts{
+        .bwrap_bin = *bwrap,
+        .app_path = canon_app,
+        .sandbox_home = sandbox_home,
+        .host_home = paths.home_dir,
+        .allow_net = prof.sandbox_net,
+        .strict_dev = prof.sandbox_strict_dev,
+        .extra_paths = parse_sandbox_extra_paths(prof.sandbox_extra_paths, paths.home_dir),
+        .extra_env = prof.env,
+        .hidpi_scale = resolved_hidpi,
+        .wayland_hint = prof.wayland_hint,
+        .dbus_proxy_socket = dbus_sock,
+    };
+    auto bwrap_argv = build_bwrap_argv(bopts);
+    argv.insert(argv.end(), bwrap_argv.begin(), bwrap_argv.end());
   } else {
     argv.push_back(app.file_path);
   }
 
   argv.insert(argv.end(), args.begin(), args.end());
 
-  if (prof.portable_home && !prof.sandbox) {
-    fs::path portable_home = fs::path(app.file_path + ".home");
-    fs::path portable_cfg = fs::path(app.file_path + ".config");
-    fs::create_directories(portable_home, ec);
-    fs::create_directories(portable_cfg, ec);
-    (void)set_file_mode(portable_home, 0700);
-    (void)set_file_mode(portable_cfg, 0700);
-    ::setenv("HOME", portable_home.c_str(), 1);
-    ::setenv("XDG_CONFIG_HOME", portable_cfg.c_str(), 1);
-  }
+  if (!prof.sandbox) {
+    if (prof.portable_home) {
+      fs::path portable_home = fs::path(app.file_path + ".home");
+      fs::path portable_cfg = fs::path(app.file_path + ".config");
+      fs::create_directories(portable_home, ec);
+      fs::create_directories(portable_cfg, ec);
+      (void)set_file_mode(portable_home, 0700);
+      (void)set_file_mode(portable_cfg, 0700);
+      ::setenv("HOME", portable_home.c_str(), 1);
+      ::setenv("XDG_CONFIG_HOME", portable_cfg.c_str(), 1);
+    }
 
-  ::setenv("DESKTOPINTEGRATION", "1", 1);
-  if (prof.extract_and_run || prof.sandbox || !has_fuse2()) {
-    ::setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 1);
-  }
+    ::setenv("DESKTOPINTEGRATION", "1", 1);
+    if (prof.extract_and_run || !has_fuse2()) {
+      ::setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 1);
+    }
 
-  if (prof.hidpi_scale == "auto") {
-    if (!std::getenv("GDK_SCALE")) {
-      if (auto sc = hyprland_focused_monitor_scale(); sc && *sc >= 1.5) {
-        std::string rounded = std::to_string(static_cast<int>(std::lround(*sc)));
-        ::setenv("GDK_SCALE", rounded.c_str(), 1);
+    if (prof.hidpi_scale == "auto") {
+      if (!std::getenv("GDK_SCALE")) {
+        if (auto sc = hyprland_focused_monitor_scale(); sc && *sc >= 1.5) {
+          std::string rounded = std::to_string(static_cast<int>(std::lround(*sc)));
+          ::setenv("GDK_SCALE", rounded.c_str(), 1);
+        }
       }
+    } else if (prof.hidpi_scale != "off" && !trim_ascii(prof.hidpi_scale).empty()) {
+      ::setenv("GDK_SCALE", trim_ascii(prof.hidpi_scale).c_str(), 1);
     }
-  } else if (prof.hidpi_scale != "off" && !trim_ascii(prof.hidpi_scale).empty()) {
-    ::setenv("GDK_SCALE", trim_ascii(prof.hidpi_scale).c_str(), 1);
-  }
 
-  if (prof.wayland_hint == "auto") {
-    if (std::getenv("WAYLAND_DISPLAY") && !std::getenv("ELECTRON_OZONE_PLATFORM_HINT")) {
-      ::setenv("ELECTRON_OZONE_PLATFORM_HINT", "auto", 1);
+    if (prof.wayland_hint == "auto") {
+      if (std::getenv("WAYLAND_DISPLAY") && !std::getenv("ELECTRON_OZONE_PLATFORM_HINT")) {
+        ::setenv("ELECTRON_OZONE_PLATFORM_HINT", "auto", 1);
+      }
+    } else if (prof.wayland_hint == "wayland") {
+      ::setenv("ELECTRON_OZONE_PLATFORM_HINT", "wayland", 1);
+      ::setenv("OZONE_PLATFORM", "wayland", 1);
+    } else if (prof.wayland_hint == "x11") {
+      ::setenv("ELECTRON_OZONE_PLATFORM_HINT", "x11", 1);
+      ::setenv("OZONE_PLATFORM", "x11", 1);
     }
-  } else if (prof.wayland_hint == "wayland") {
-    ::setenv("ELECTRON_OZONE_PLATFORM_HINT", "wayland", 1);
-    ::setenv("OZONE_PLATFORM", "wayland", 1);
-  } else if (prof.wayland_hint == "x11") {
-    ::setenv("ELECTRON_OZONE_PLATFORM_HINT", "x11", 1);
-    ::setenv("OZONE_PLATFORM", "x11", 1);
-  }
 
-  for (const auto& [k, v] : prof.env) {
-    if (is_valid_env_key(k) && v.find('\0') == std::string::npos) {
-      ::setenv(k.c_str(), v.c_str(), 1);
+    for (const auto& [k, v] : prof.env) {
+      if (is_valid_env_key(k) && v.find('\0') == std::string::npos) {
+        ::setenv(k.c_str(), v.c_str(), 1);
+      }
     }
   }
 
   (void)set_file_mode(app_path, 0755);
+  (void)db.record_launch(app.id);
 
   std::vector<char*> cargv;
   cargv.reserve(argv.size() + 1);
@@ -333,40 +584,32 @@ std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
     char* created = ::mkdtemp(tmpl.data());
     if (!created) return std::unexpected("failed to create temporary sandbox directory");
     fs::path tmp_home(created);
+    (void)set_file_mode(tmp_home, 0700);
 
-    std::vector<std::string> argv = {
-        bwrap->string(),
-        "--die-with-parent",
-        "--ro-bind", "/usr", "/usr",
-        "--ro-bind", "/lib", "/lib",
-        "--ro-bind", "/etc", "/etc",
-        "--proc", "/proc",
-        "--dev-bind", "/dev", "/dev",
-        "--tmpfs", "/tmp",
+    int dbus_keepalive_fd = -1;
+    auto dbus_sock = start_dbus_proxy(paths, "try", dbus_keepalive_fd);
+
+    BwrapLaunchOptions bopts{
+        .bwrap_bin = *bwrap,
+        .app_path = canon,
+        .sandbox_home = tmp_home,
+        .host_home = paths.home_dir,
+        .allow_net = sandbox_net,
+        .strict_dev = true,
+        .dbus_proxy_socket = dbus_sock,
     };
-    if (!sandbox_net) argv.push_back("--unshare-net");
-    if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
-    if (fs::exists("/sbin", ec)) argv.insert(argv.end(), {"--ro-bind", "/sbin", "/sbin"});
-    if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
-    if (fs::exists("/sys", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys", "/sys"});
-    if (const char* rtd = std::getenv("XDG_RUNTIME_DIR"); rtd && fs::exists(rtd, ec)) {
-      argv.insert(argv.end(), {"--bind", rtd, rtd});
-    }
-    argv.insert(argv.end(), {
-        "--bind", tmp_home.string(), paths.home_dir.string(),
-        "--ro-bind", canon.string(), "/app.AppImage",
-        "--", "/app.AppImage",
-    });
+    auto argv = build_bwrap_argv(bopts);
     argv.insert(argv.end(), extra_args.begin(), extra_args.end());
 
     pid_t pid = ::fork();
     if (pid < 0) {
+      if (dbus_keepalive_fd >= 0) ::close(dbus_keepalive_fd);
+      if (dbus_sock) fs::remove(*dbus_sock, ec);
       fs::remove_all(tmp_home, ec);
       return std::unexpected("fork failed");
     }
     if (pid == 0) {
-      ::setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 1);
-      ::setenv("DESKTOPINTEGRATION", "1", 1);
+      if (dbus_keepalive_fd >= 0) ::close(dbus_keepalive_fd);
       std::vector<char*> cargv;
       cargv.reserve(argv.size() + 1);
       for (auto& s : argv) cargv.push_back(s.data());
@@ -376,6 +619,8 @@ std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
     }
     int status = 0;
     ::waitpid(pid, &status, 0);
+    if (dbus_keepalive_fd >= 0) ::close(dbus_keepalive_fd);
+    if (dbus_sock) fs::remove(*dbus_sock, ec);
     fs::remove_all(tmp_home, ec);
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return 1;

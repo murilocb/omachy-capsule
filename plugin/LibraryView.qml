@@ -244,6 +244,60 @@ Item {
         }
 
         Button {
+          visible: host.pinnedCount > 0 || host.activeFilter === "pinned"
+          iconText: "󰐃"
+          iconSize: Style.font.caption
+          text: catalog.t("filter.pinned") + " (" + String(host.pinnedCount) + ")"
+          fontSize: Style.font.caption
+          horizontalPadding: Style.space(7)
+          verticalPadding: Style.space(3)
+          bordered: true
+          selected: host.activeFilter === "pinned"
+          foreground: host.activeFilter === "pinned" ? host.accentCol : host.fgDim
+          accent: host.accentCol
+          onClicked: {
+            host.activeFilter = host.activeFilter === "pinned" ? "all" : "pinned"
+            host.selectedIndex = 0
+          }
+        }
+
+        Button {
+          visible: host.sandboxedCount > 0 || host.activeFilter === "sandboxed"
+          iconText: "󰒃"
+          iconSize: Style.font.caption
+          text: catalog.t("filter.sandboxed") + " (" + String(host.sandboxedCount) + ")"
+          fontSize: Style.font.caption
+          horizontalPadding: Style.space(7)
+          verticalPadding: Style.space(3)
+          bordered: true
+          selected: host.activeFilter === "sandboxed"
+          foreground: host.activeFilter === "sandboxed" ? host.accentCol : host.fgDim
+          accent: host.accentCol
+          onClicked: {
+            host.activeFilter = host.activeFilter === "sandboxed" ? "all" : "sandboxed"
+            host.selectedIndex = 0
+          }
+        }
+
+        Button {
+          visible: host.errorCount > 0 || host.activeFilter === "errors"
+          iconText: "󰀪"
+          iconSize: Style.font.caption
+          text: catalog.t("filter.errors") + " (" + String(host.errorCount) + ")"
+          fontSize: Style.font.caption
+          horizontalPadding: Style.space(7)
+          verticalPadding: Style.space(3)
+          bordered: true
+          selected: host.activeFilter === "errors"
+          foreground: host.urgentCol
+          accent: host.urgentCol
+          onClicked: {
+            host.activeFilter = host.activeFilter === "errors" ? "all" : "errors"
+            host.selectedIndex = 0
+          }
+        }
+
+        Button {
           visible: host.hiddenCount > 0 || host.activeFilter === "hidden"
           iconText: "󰈉"
           iconSize: Style.font.caption
@@ -259,6 +313,25 @@ Item {
             host.activeFilter = host.activeFilter === "hidden" ? "all" : "hidden"
             host.selectedIndex = 0
           }
+        }
+
+        Button {
+          iconText: "󰒺"
+          iconSize: Style.font.caption
+          text: host.sortMode === "recent" ? catalog.t("sort.recent")
+              : host.sortMode === "most_used" ? catalog.t("sort.most_used")
+              : host.sortMode === "size" ? catalog.t("sort.size")
+              : host.sortMode === "updated" ? catalog.t("sort.updated")
+              : catalog.t("sort.name")
+          tooltipText: catalog.t("sort.tooltip")
+          fontSize: Style.font.caption
+          horizontalPadding: Style.space(7)
+          verticalPadding: Style.space(3)
+          bordered: true
+          selected: host.sortMode !== "name"
+          foreground: host.sortMode !== "name" ? host.accentCol : host.fgDim
+          accent: host.accentCol
+          onClicked: host.cycleSortMode()
         }
       }
 
@@ -700,6 +773,7 @@ Item {
 
           RowLayout {
             Layout.fillWidth: true
+            spacing: Style.space(6)
             Text {
               Layout.fillWidth: true
               Layout.minimumWidth: 0
@@ -721,11 +795,33 @@ Item {
               color: host.okCol
             }
             Text {
+              visible: host.selectedJob && (host.selectedJob.speedBps || 0) > 0
+              text: {
+                if (!host.selectedJob) return ""
+                var spd = Store.formatSpeed(host.selectedJob.speedBps)
+                var eta = Store.formatEta(host.selectedJob.etaSeconds)
+                return eta ? (spd + " · " + eta) : spd
+              }
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.caption
+              color: host.fgDim
+            }
+            Text {
               text: host.selectedJob ? (String(host.selectedJob.percent || 0) + "%") : ""
               textFormat: Text.PlainText
               font.family: host.fontFam
               font.pixelSize: Style.font.caption
               color: host.fgDim
+            }
+            PanelActionButton {
+              iconText: "󰅖"
+              tooltipText: catalog.t("row.cancelUpdate")
+              foreground: host.urgentCol
+              onClicked: {
+                var svc = host.service ? host.service() : Store.service()
+                if (svc && host.selectedApp) svc.cancelUpdate(host.selectedApp.id)
+              }
             }
           }
 
@@ -1187,6 +1283,35 @@ Item {
                         font.family: host.fontFam
                         font.pixelSize: Style.font.caption
                         color: host.fg
+                      }
+                    }
+
+                    RowLayout {
+                      Layout.fillWidth: true
+                      spacing: Style.space(8)
+                      visible: host.selectedApp && (host.selectedApp.launch_count || 0) > 0
+                      Text {
+                        text: catalog.t("inspector.usageLabel")
+                        textFormat: Text.PlainText
+                        font.family: host.fontFam
+                        font.pixelSize: Style.font.caption
+                        color: host.fgDim
+                      }
+                      Text {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        horizontalAlignment: Text.AlignRight
+                        elide: Text.ElideRight
+                        text: {
+                          if (!host.selectedApp) return ""
+                          var c = catalog.t("inspector.launches").arg(String(host.selectedApp.launch_count || 0))
+                          var rel = Store.formatRelativeTime(host.selectedApp.last_launched_at)
+                          return rel ? (c + " · " + rel) : c
+                        }
+                        textFormat: Text.PlainText
+                        font.family: host.fontFam
+                        font.pixelSize: Style.font.caption
+                        color: host.fgDim
                       }
                     }
 

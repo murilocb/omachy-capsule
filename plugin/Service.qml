@@ -25,6 +25,7 @@ Item {
   property bool restartWatcher: false
   property string watchedFolder: ""
   property bool noBackup: false
+  property bool updateCancelled: false
   property bool updateErrorSeen: false
   property string updateStderrTail: ""
   property string updateBatchError: ""
@@ -171,7 +172,7 @@ Item {
     checkProc.running = true
   }
 
-  function queueUpdate(appId, allowUnverified) {
+  function queueUpdate(appId, allowUnverified, versionTag) {
     if (!ready || !appId) return
     for (var i = 0; i < updateQueue.length; i++) {
       if (updateQueue[i].id === appId) return
@@ -184,13 +185,31 @@ Item {
       downloaded: 0,
       total: 0,
       usedDelta: false,
+      speedBps: 0,
+      etaSeconds: -1,
       message: "Queued..."
     })
     if (!updateProc.running && updateQueue.length === 0 && currentUpdateId === "") {
       updateBatchError = ""
     }
-    updateQueue.push({ id: appId, allowUnverified: !!allowUnverified })
+    updateQueue.push({ id: appId, allowUnverified: !!allowUnverified, versionTag: String(versionTag || "") })
     pumpUpdateQueue()
+  }
+
+  function cancelUpdate(appId) {
+    if (!appId) return
+    for (var i = updateQueue.length - 1; i >= 0; i--) {
+      if (updateQueue[i].id === appId) {
+        updateQueue.splice(i, 1)
+        Store.setJobProgress(appId, null)
+        Store.setNotice(strings.t("service.cancelled").arg(appId))
+        return
+      }
+    }
+    if (currentUpdateId === appId && updateProc.running) {
+      updateCancelled = true
+      updateProc.running = false
+    }
   }
 
   function updateAll() {
@@ -207,6 +226,7 @@ Item {
     if (updateProc.running || updateQueue.length === 0) return
     var next = updateQueue.shift()
     noBackup = false
+    updateCancelled = false
     updateErrorSeen = false
     updateStderrTail = ""
     currentUpdateId = next.id
@@ -214,12 +234,15 @@ Item {
 
     var args = [capsuleBin, "--json", "update", next.id]
     if (next.allowUnverified) args.push("--allow-unverified")
+    if (next.versionTag && next.versionTag.length > 0) args.push("--version", next.versionTag)
     Store.setJobProgress(next.id, {
       stage: "starting",
       percent: 0,
       downloaded: 0,
       total: 0,
       usedDelta: false,
+      speedBps: 0,
+      etaSeconds: -1,
       message: "Starting update..."
     })
     updateProc.command = args
@@ -689,27 +712,37 @@ Item {
               downloaded: ev.downloaded || 0,
               total: ev.total || 0,
               usedDelta: !!ev.used_delta,
+              speedBps: ev.speed_bps || 0,
+              etaSeconds: ev.eta_seconds !== undefined && ev.eta_seconds !== null ? ev.eta_seconds : -1,
               message: ev.message || ""
             })
           } else if (ev.event === "error" && ev.message) {
-            root.updateErrorSeen = true
-            root.updateBatchError = ev.message
-            Store.setError(ev.message)
+            if (!root.updateCancelled) {
+              root.updateErrorSeen = true
+              root.updateBatchError = ev.message
+              Store.setError(ev.message)
+            }
           } else if (ev.ok && ev.data && ev.data.updated && ev.data.updated.length) {
             root.noBackup = ev.data.updated[0].backup_saved === false
           } else if (ev.ok === false && ev.error) {
-            root.updateErrorSeen = true
-            root.updateBatchError = ev.error
-            Store.setError(ev.error)
+            if (!root.updateCancelled) {
+              root.updateErrorSeen = true
+              root.updateBatchError = ev.error
+              Store.setError(ev.error)
+            }
           }
         } catch (e) {}
       }
     }
     onExited: function(code) {
       var doneId = root.currentUpdateId
+      var wasCancelled = root.updateCancelled
       root.currentUpdateId = ""
+      root.updateCancelled = false
       Store.setJobProgress(doneId, null)
-      if (code === 0) {
+      if (wasCancelled) {
+        Store.setNotice(strings.t("service.cancelled").arg(doneId))
+      } else if (code === 0) {
         if (root.updateBatchError === "") {
           Store.setNotice(strings.t(root.noBackup ? "service.noBackup" : "service.updated").arg(doneId))
         }

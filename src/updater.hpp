@@ -76,6 +76,8 @@ struct UpdateProgressEvent {
   std::optional<std::string> message;
   std::optional<bool> used_delta;
   std::optional<uint64_t> reused_bytes;
+  std::optional<uint64_t> speed_bps;
+  std::optional<uint64_t> eta_seconds;
 
   Json to_json() const;
 };
@@ -120,7 +122,12 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
     const Paths& paths,
     std::string_view query,
     size_t limit = 20,
-    bool force_refresh = false);
+    bool force_refresh = false,
+    Database* db = nullptr);
+
+std::expected<ElectronYmlRelease, std::string> probe_electron_yml_url(
+    std::string_view base_url,
+    AppImageArch target_arch);
 
 std::expected<ElectronYmlRelease, std::string> parse_electron_latest_yml(
     std::string_view content,

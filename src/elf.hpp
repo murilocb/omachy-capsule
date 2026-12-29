@@ -55,6 +55,8 @@ struct ElfInspection {
   uint64_t file_size = 0;
   std::optional<std::string> upd_info;
   std::optional<ParsedUpdInfo> parsed_upd_info;
+  bool has_embedded_signature = false;
+  bool has_embedded_sig_key = false;
 };
 
 std::expected<ElfInspection, std::string> inspect_appimage(const fs::path& path);

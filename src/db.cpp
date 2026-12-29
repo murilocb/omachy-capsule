@@ -76,6 +76,9 @@ AppRecord row_to_app(sqlite3_stmt* st) {
   a.favorite = sqlite3_column_int64(st, 20) != 0;
   a.custom_name = col_opt_text(st, 21);
   a.file_mtime = sqlite3_column_int64(st, 22);
+  a.last_launched_at = col_opt_text(st, 23);
+  sqlite3_int64 lc = sqlite3_column_int64(st, 24);
+  a.launch_count = lc > 0 ? static_cast<uint64_t>(lc) : 0ULL;
   return a;
 }
 
@@ -151,6 +154,8 @@ Json AppRecord::to_json() const {
   j["favorite"] = favorite;
   j["custom_name"] = Json::from_optional(custom_name);
   j["file_mtime"] = file_mtime;
+  j["last_launched_at"] = Json::from_optional(last_launched_at);
+  j["launch_count"] = launch_count;
   j["created_at"] = created_at;
   j["updated_at"] = updated_at;
   return j;
@@ -298,7 +303,8 @@ std::expected<Database, std::string> Database::open(const fs::path& path) {
           "PRAGMA busy_timeout = 5000;"
           "PRAGMA journal_mode = WAL;"
           "PRAGMA foreign_keys = ON;"
-          "PRAGMA synchronous = NORMAL;");
+          "PRAGMA synchronous = NORMAL;"
+          "PRAGMA temp_store = MEMORY;");
       !ok) {
     return std::unexpected(ok.error());
   }
@@ -313,7 +319,7 @@ std::expected<void, std::string> Database::migrate() {
     if (sqlite3_prepare_v2(conn_, "PRAGMA user_version", -1, &g.stmt, nullptr) != SQLITE_OK ||
         sqlite3_step(g.stmt) != SQLITE_ROW) return std::unexpected(sqlite3_errmsg(conn_));
     user_ver = sqlite3_column_int(g.stmt, 0);
-    if (user_ver >= 2) return {};
+    if (user_ver >= 3) return {};
   }
   if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
   auto fail_rollback = [this](std::string err) -> std::expected<void, std::string> {
@@ -344,6 +350,8 @@ std::expected<void, std::string> Database::migrate() {
       favorite INTEGER NOT NULL DEFAULT 0,
       custom_name TEXT,
       file_mtime INTEGER NOT NULL DEFAULT 0,
+      last_launched_at TEXT,
+      launch_count INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -439,7 +447,34 @@ std::expected<void, std::string> Database::migrate() {
       if (auto ok = exec_sql(sql.c_str()); !ok) return fail_rollback(ok.error());
     }
   }
-  if (auto ok = exec_sql("PRAGMA user_version=2; COMMIT;"); !ok) {
+  if (user_ver < 3) {
+    for (auto [table, column, type] : std::initializer_list<std::tuple<const char*, const char*, const char*>>{
+             {"apps","last_launched_at","TEXT"},
+             {"apps","launch_count","INTEGER NOT NULL DEFAULT 0"}}) {
+      if (sqlite3_table_column_metadata(conn_, nullptr, table, column, nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK) continue;
+      auto sql = std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " + type;
+      if (auto ok = exec_sql(sql.c_str()); !ok) return fail_rollback(ok.error());
+    }
+    if (auto ok = exec_sql(R"SQL(
+      CREATE TABLE IF NOT EXISTS catalog_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        categories TEXT NOT NULL DEFAULT '',
+        github TEXT,
+        download_url TEXT,
+        homepage TEXT,
+        install_target TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_catalog_name ON catalog_entries(LOWER(name));
+    )SQL"); !ok) {
+      return fail_rollback(ok.error());
+    }
+    (void)exec_sql(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5("
+        "name, description, categories, github, content='catalog_entries', content_rowid='id', tokenize='trigram');");
+  }
+  if (auto ok = exec_sql("PRAGMA user_version=3; COMMIT;"); !ok) {
     return fail_rollback(ok.error());
   }
   return {};
@@ -451,12 +486,12 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
       id, name, file_path, desktop_path, icon_path, version, format, arch,
       wm_class, comment, categories, symlink_path, sha256, size_bytes,
       backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,
-      custom_name, file_mtime
+      custom_name, file_mtime, last_launched_at, launch_count
     ) VALUES (
       ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
       ?9, ?10, ?11, ?12, ?13, ?14,
       ?15, ?16, ?17, ?18, ?19, ?20, ?21,
-      ?22, ?23
+      ?22, ?23, ?24, ?25
     )
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
@@ -479,7 +514,9 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
       updated_at = excluded.updated_at,
       favorite = excluded.favorite,
       custom_name = excluded.custom_name,
-      file_mtime = excluded.file_mtime
+      file_mtime = excluded.file_mtime,
+      last_launched_at = COALESCE(excluded.last_launched_at, apps.last_launched_at),
+      launch_count = MAX(excluded.launch_count, apps.launch_count)
   )SQL";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -508,6 +545,8 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
   sqlite3_bind_int64(g.stmt, 21, app.favorite ? 1 : 0);
   bind_opt_text(g.stmt, 22, app.custom_name);
   sqlite3_bind_int64(g.stmt, 23, static_cast<sqlite3_int64>(app.file_mtime));
+  bind_opt_text(g.stmt, 24, app.last_launched_at);
+  sqlite3_bind_int64(g.stmt, 25, static_cast<sqlite3_int64>(app.launch_count));
 
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return {};
@@ -518,7 +557,7 @@ std::expected<std::optional<AppRecord>, std::string> Database::get_app(std::stri
       "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
       " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
       " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,"
-      " custom_name, file_mtime"
+      " custom_name, file_mtime, last_launched_at, launch_count"
       " FROM apps WHERE id = ?1";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -537,7 +576,7 @@ Database::find_app_by_file_path(std::string_view path) const {
       "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
       " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
       " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,"
-      " custom_name, file_mtime"
+      " custom_name, file_mtime, last_launched_at, launch_count"
       " FROM apps WHERE file_path = ?1";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -605,12 +644,12 @@ std::expected<std::vector<AppRecord>, std::string> Database::list_apps(bool incl
           ? "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
             " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
             " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,"
-            " custom_name, file_mtime"
+            " custom_name, file_mtime, last_launched_at, launch_count"
             " FROM apps ORDER BY favorite DESC, LOWER(name) ASC"
           : "SELECT id, name, file_path, desktop_path, icon_path, version, format, arch,"
             " wm_class, comment, categories, symlink_path, sha256, size_bytes,"
             " backup_path, backup_version, backup_sha256, hidden, created_at, updated_at, favorite,"
-            " custom_name, file_mtime"
+            " custom_name, file_mtime, last_launched_at, launch_count"
             " FROM apps WHERE hidden = 0 ORDER BY favorite DESC, LOWER(name) ASC";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -666,6 +705,182 @@ std::expected<void, std::string> Database::set_file_mtime(std::string_view id, i
   sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(mtime));
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return {};
+}
+
+std::expected<void, std::string> Database::record_launch(std::string_view id) {
+  StmtGuard g;
+  if (sqlite3_prepare_v2(
+          conn_,
+          "UPDATE apps SET last_launched_at = ?2, launch_count = launch_count + 1 WHERE id = ?1",
+          -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  bind_text(g.stmt, 1, id);
+  std::string ts = now_iso();
+  bind_text(g.stmt, 2, ts);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  return {};
+}
+
+std::expected<void, std::string> Database::replace_catalog_entries(const std::vector<CatalogRow>& rows,
+                                                                   int64_t synced_mtime) {
+  if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
+  auto fail = [&](std::string err) -> std::expected<void, std::string> {
+    (void)exec_sql("ROLLBACK");
+    return std::unexpected(std::move(err));
+  };
+  if (auto ok = exec_sql("DELETE FROM catalog_entries;"); !ok) return fail(ok.error());
+  StmtGuard ins;
+  if (sqlite3_prepare_v2(
+          conn_,
+          "INSERT INTO catalog_entries (name, description, categories, github, download_url, homepage, install_target)"
+          " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+          -1, &ins.stmt, nullptr) != SQLITE_OK) {
+    return fail(sqlite3_errmsg(conn_));
+  }
+  for (const auto& r : rows) {
+    sqlite3_reset(ins.stmt);
+    sqlite3_clear_bindings(ins.stmt);
+    bind_text(ins.stmt, 1, r.name);
+    bind_text(ins.stmt, 2, r.description);
+    bind_text(ins.stmt, 3, r.categories);
+    bind_opt_text(ins.stmt, 4, r.github);
+    bind_opt_text(ins.stmt, 5, r.download_url);
+    bind_opt_text(ins.stmt, 6, r.homepage);
+    bind_text(ins.stmt, 7, r.install_target);
+    if (sqlite3_step(ins.stmt) != SQLITE_DONE) return fail(sqlite3_errmsg(conn_));
+  }
+  (void)exec_sql("INSERT INTO catalog_fts(catalog_fts) VALUES('rebuild');");
+  StmtGuard meta;
+  if (sqlite3_prepare_v2(
+          conn_,
+          "INSERT INTO settings (key, value) VALUES ('catalog_synced_mtime', ?1)"
+          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+          -1, &meta.stmt, nullptr) != SQLITE_OK) {
+    return fail(sqlite3_errmsg(conn_));
+  }
+  std::string ms = std::to_string(synced_mtime);
+  bind_text(meta.stmt, 1, ms);
+  if (sqlite3_step(meta.stmt) != SQLITE_DONE) return fail(sqlite3_errmsg(conn_));
+  if (auto ok = exec_sql("COMMIT;"); !ok) return fail(ok.error());
+  return {};
+}
+
+int64_t Database::catalog_synced_mtime() const {
+  StmtGuard g;
+  if (sqlite3_prepare_v2(
+          conn_,
+          "SELECT value FROM settings WHERE key = 'catalog_synced_mtime'",
+          -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return 0;
+  }
+  if (sqlite3_step(g.stmt) != SQLITE_ROW) return 0;
+  std::string v = col_text(g.stmt, 0);
+  int64_t out = 0;
+  auto r = std::from_chars(v.data(), v.data() + v.size(), out);
+  return (r.ec == std::errc{} && r.ptr == v.data() + v.size()) ? out : 0;
+}
+
+std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_index(
+    std::string_view query, size_t limit) const {
+  size_t lim = std::clamp<size_t>(limit, 1, 100);
+  std::string q = to_lower_ascii(trim_ascii(query));
+  std::vector<CatalogRow> out;
+
+  auto read_row = [](sqlite3_stmt* st) {
+    CatalogRow r;
+    r.name = col_text(st, 0);
+    r.description = col_text(st, 1);
+    r.categories = col_text(st, 2);
+    r.github = col_opt_text(st, 3);
+    r.download_url = col_opt_text(st, 4);
+    r.homepage = col_opt_text(st, 5);
+    r.install_target = col_text(st, 6);
+    return r;
+  };
+
+  if (q.empty()) {
+    StmtGuard g;
+    if (sqlite3_prepare_v2(
+            conn_,
+            "SELECT name, description, categories, github, download_url, homepage, install_target"
+            " FROM catalog_entries"
+            " ORDER BY CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END, LOWER(name) ASC LIMIT ?1",
+            -1, &g.stmt, nullptr) != SQLITE_OK) {
+      return std::unexpected(sqlite3_errmsg(conn_));
+    }
+    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(lim));
+    while (sqlite3_step(g.stmt) == SQLITE_ROW) out.push_back(read_row(g.stmt));
+    return out;
+  }
+
+  std::string fts_expr;
+  bool all_trigram_ready = true;
+  size_t pos = 0;
+  while (pos < q.size()) {
+    while (pos < q.size() && !std::isalnum(static_cast<unsigned char>(q[pos]))) ++pos;
+    size_t st = pos;
+    while (pos < q.size() && std::isalnum(static_cast<unsigned char>(q[pos]))) ++pos;
+    if (pos > st) {
+      if (pos - st < 3) { all_trigram_ready = false; break; }
+      if (!fts_expr.empty()) fts_expr += " AND ";
+      fts_expr += "\"";
+      fts_expr.append(q.data() + st, pos - st);
+      fts_expr += "\"";
+    }
+  }
+
+  if (all_trigram_ready && !fts_expr.empty()) {
+    StmtGuard g;
+    static constexpr const char* kFtsSql =
+        "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.install_target"
+        " FROM catalog_fts f JOIN catalog_entries c ON c.id = f.rowid"
+        " WHERE catalog_fts MATCH ?1"
+        " ORDER BY"
+        "   CASE WHEN LOWER(c.name) = ?2 THEN 0"
+        "        WHEN LOWER(c.name) LIKE ?3 THEN 1"
+        "        WHEN LOWER(c.name) LIKE ?4 THEN 2"
+        "        ELSE 3 END,"
+        "   CASE WHEN c.github IS NOT NULL THEN 0 ELSE 1 END,"
+        "   bm25(catalog_fts), LOWER(c.name) ASC"
+        " LIMIT ?5";
+    if (sqlite3_prepare_v2(conn_, kFtsSql, -1, &g.stmt, nullptr) == SQLITE_OK) {
+      std::string pfx = q + "%";
+      std::string sub = "%" + q + "%";
+      bind_text(g.stmt, 1, fts_expr);
+      bind_text(g.stmt, 2, q);
+      bind_text(g.stmt, 3, pfx);
+      bind_text(g.stmt, 4, sub);
+      sqlite3_bind_int64(g.stmt, 5, static_cast<sqlite3_int64>(lim));
+      while (sqlite3_step(g.stmt) == SQLITE_ROW) out.push_back(read_row(g.stmt));
+      if (!out.empty()) return out;
+    }
+  }
+
+  StmtGuard fb;
+  static constexpr const char* kLikeSql =
+      "SELECT name, description, categories, github, download_url, homepage, install_target"
+      " FROM catalog_entries"
+      " WHERE LOWER(name) LIKE ?1 OR LOWER(description) LIKE ?1 OR LOWER(categories) LIKE ?1 OR LOWER(COALESCE(github,'')) LIKE ?1"
+      " ORDER BY"
+      "   CASE WHEN LOWER(name) = ?2 THEN 0"
+      "        WHEN LOWER(name) LIKE ?3 THEN 1"
+      "        WHEN LOWER(name) LIKE ?1 THEN 2"
+      "        ELSE 3 END,"
+      "   CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END,"
+      "   LOWER(name) ASC"
+      " LIMIT ?4";
+  if (sqlite3_prepare_v2(conn_, kLikeSql, -1, &fb.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  std::string sub = "%" + q + "%";
+  std::string pfx = q + "%";
+  bind_text(fb.stmt, 1, sub);
+  bind_text(fb.stmt, 2, q);
+  bind_text(fb.stmt, 3, pfx);
+  sqlite3_bind_int64(fb.stmt, 4, static_cast<sqlite3_int64>(lim));
+  while (sqlite3_step(fb.stmt) == SQLITE_ROW) out.push_back(read_row(fb.stmt));
+  return out;
 }
 
 std::expected<void, std::string> Database::clear_backup_metadata(std::string_view id) {

@@ -414,6 +414,116 @@ ColumnLayout {
     }
   }
 
+  ColumnLayout {
+    Layout.fillWidth: true
+    visible: host.selectedApp && host.selectedApp.update_source &&
+             (host.selectedApp.update_source.kind === "github" ||
+              host.selectedApp.update_source.kind === "gitlab" ||
+              host.selectedApp.update_source.kind === "codeberg" ||
+              host.selectedApp.update_source.kind === "forgejo")
+    spacing: Style.space(6)
+
+    RowLayout {
+      Layout.fillWidth: true
+      PanelSectionHeader {
+        Layout.fillWidth: true
+        text: catalog.t("editor.versionsSection")
+        foreground: host.fg
+      }
+      Button {
+        iconText: "󰋚"
+        iconSize: Style.font.caption
+        text: host.versionsLoading ? catalog.t("editor.loadingVersions") : catalog.t("editor.loadVersions")
+        fontSize: Style.font.caption
+        enabled: !host.versionsLoading
+        bordered: true
+        onClicked: {
+          if (host.selectedApp) host.loadVersions(host.selectedApp.id)
+        }
+      }
+    }
+
+    ColumnLayout {
+      Layout.fillWidth: true
+      visible: host.selectedApp && host.versionsAppId === host.selectedApp.id && host.versionsList.length > 0
+      spacing: Style.space(4)
+
+      Repeater {
+        model: (host.selectedApp && host.versionsAppId === host.selectedApp.id) ? host.versionsList : []
+        delegate: Rectangle {
+          required property var modelData
+          Layout.fillWidth: true
+          implicitHeight: verRow.implicitHeight + Style.space(10)
+          radius: Style.cornerRadius
+          color: host.subtleFill
+          border.width: 1
+          border.color: host.borderHairline
+
+          RowLayout {
+            id: verRow
+            anchors.fill: parent
+            anchors.margins: Style.space(5)
+            spacing: Style.space(6)
+
+            ColumnLayout {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              spacing: Style.space(1)
+
+              Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                elide: Text.ElideRight
+                text: String(modelData.tag || "") + (modelData.prerelease ? " [pre]" : "")
+                textFormat: Text.PlainText
+                font.family: host.fontFam
+                font.pixelSize: Style.font.caption
+                font.weight: Font.DemiBold
+                color: host.fg
+              }
+
+              Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                elide: Text.ElideRight
+                text: {
+                  var parts = []
+                  if (modelData.published_at) parts.push(String(modelData.published_at).slice(0, 10))
+                  if (modelData.verification) parts.push(String(modelData.verification))
+                  if (modelData.asset_name) parts.push(String(modelData.asset_name))
+                  return parts.join(" · ")
+                }
+                textFormat: Text.PlainText
+                font.family: host.fontFam
+                font.pixelSize: Style.font.caption
+                color: host.fgDim
+              }
+            }
+
+            Button {
+              readonly property bool isCurrent: !!host.selectedApp &&
+                String(host.selectedApp.version || "").replace(/^v/i, "") === String(modelData.tag || "").replace(/^v/i, "")
+              text: isCurrent ? catalog.t("editor.currentVersion") : catalog.t("editor.installVersion")
+              fontSize: Style.font.caption
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(3)
+              enabled: !isCurrent && !host.selectedJob
+              bordered: true
+              accent: host.accentCol
+              onClicked: {
+                var svc = host.service ? host.service() : Store.service()
+                if (svc && host.selectedApp && modelData.tag) {
+                  svc.queueUpdate(host.selectedApp.id, host.editAllowUnverified, String(modelData.tag))
+                  host.inspectorTab = "overview"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   Flow {
     Layout.fillWidth: true
     Layout.topMargin: Style.space(4)

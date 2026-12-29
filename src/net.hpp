@@ -33,6 +33,13 @@ struct DownloadSummary {
   std::optional<std::string> etag;
 };
 
+enum HashFlags : uint32_t {
+  kHashSha256 = 1u << 0,
+  kHashSha1 = 1u << 1,
+  kHashSha512 = 1u << 2,
+  kHashAll = kHashSha256 | kHashSha1 | kHashSha512,
+};
+
 struct TokenStore {
   std::optional<std::string> github;
   std::optional<std::string> gitlab;
@@ -40,11 +47,23 @@ struct TokenStore {
 
 using ProgressCallback = std::function<void(uint64_t downloaded, std::optional<uint64_t> total)>;
 
+void request_net_cancel();
+void clear_net_cancel();
+bool is_net_cancelled();
+std::expected<void, std::string> check_free_disk_space(const fs::path& dir, uint64_t required_bytes);
+
 class HttpClient {
 public:
   explicit HttpClient(bool allow_local_http = false);
+  ~HttpClient();
+  HttpClient(const HttpClient&) = delete;
+  HttpClient& operator=(const HttpClient&) = delete;
+  HttpClient(HttpClient&& other) noexcept;
+  HttpClient& operator=(HttpClient&& other) noexcept;
 
   std::expected<std::string, std::string> validate_url(std::string_view raw_url) const;
+
+  std::expected<std::string, std::string> resolve_redirect_url(std::string_view raw_url) const;
 
   std::expected<FetchResult, std::string> get_bytes(
       std::string_view raw_url,
@@ -59,16 +78,21 @@ public:
   std::expected<std::optional<std::vector<uint8_t>>, std::string> get_range(
       std::string_view raw_url,
       uint64_t start,
-      uint64_t end_inclusive) const;
+      uint64_t end_inclusive,
+      std::string* out_final_url = nullptr) const;
 
   std::expected<DownloadSummary, std::string> download_to_file(
       std::string_view raw_url,
       const fs::path& dest_path,
       uint64_t max_bytes,
-      const ProgressCallback& on_progress) const;
+      const ProgressCallback& on_progress,
+      uint32_t hash_flags = kHashAll) const;
 
 private:
+  void* acquire_easy_handle() const;
+
   bool allow_local_http_ = false;
+  mutable void* curl_handle_ = nullptr;
 };
 
 std::expected<std::string, std::string> validate_url_policy(std::string_view raw_url,

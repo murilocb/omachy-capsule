@@ -40,6 +40,8 @@ struct AppImagePreview {
   bool has_icon = false;
   std::optional<IconKind> icon_kind;
   bool synthetic_fallback = false;
+  bool has_embedded_signature = false;
+  bool has_embedded_sig_key = false;
   std::optional<std::string> upd_info;
   std::optional<ParsedUpdInfo> parsed_upd_info;
   std::optional<SuggestedSource> suggested_source;
@@ -55,12 +57,14 @@ struct ExtractedAppImage {
   std::optional<SanitizedIcon> icon;
   bool synthetic_fallback = false;
   std::optional<SuggestedSource> suggested_source;
+  std::optional<std::string> generic_electron_yml_url;
   std::vector<std::string> warnings;
 
   AppImagePreview to_preview(const fs::path& path) const;
 };
 
 std::optional<SuggestedSource> parse_app_update_yml(std::string_view content);
+std::optional<std::string> parse_generic_electron_yml_url(std::string_view content);
 std::optional<SuggestedSource> parse_appstream_source(std::string_view content);
 
 std::optional<SuggestedSource> detect_suggested_source(

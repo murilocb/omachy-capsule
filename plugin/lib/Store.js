@@ -21,7 +21,7 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.6.0",
+  expectedVersion: "0.7.0",
   cliBuilding: false,
   autoBuildAttemptedFor: "",
   checking: false,
@@ -214,7 +214,8 @@ function setJobProgress(appId, jobObj) {
   var last = data.activeJobs[appId]
   // The panel only paints whole percentages. Skip duplicate network callbacks.
   if (last && jobObj && last.stage === jobObj.stage && last.percent === jobObj.percent &&
-      last.message === jobObj.message && last.usedDelta === jobObj.usedDelta) return
+      last.message === jobObj.message && last.usedDelta === jobObj.usedDelta &&
+      last.speedBps === jobObj.speedBps && last.etaSeconds === jobObj.etaSeconds) return
   var copy = {}
   for (var k in data.activeJobs) copy[k] = data.activeJobs[k]
   if (jobObj === null) {
@@ -284,6 +285,63 @@ function formatBytes(bytes) {
   if (n >= 1048576) return (n / 1048576).toFixed(1) + " MiB"
   if (n >= 1024) return Math.round(n / 1024) + " KiB"
   return n + " B"
+}
+
+function formatSpeed(bps) {
+  var n = Number(bps || 0)
+  if (!isFinite(n) || n <= 0) return ""
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB/s"
+  if (n >= 1024) return Math.round(n / 1024) + " KB/s"
+  return n + " B/s"
+}
+
+function formatEta(secs) {
+  var s = Number(secs)
+  if (!isFinite(s) || s < 0) return ""
+  s = Math.round(s)
+  if (s < 60) return s + "s"
+  var m = Math.floor(s / 60)
+  var rem = s % 60
+  if (m < 60) return m + "m " + rem + "s"
+  var h = Math.floor(m / 60)
+  return h + "h " + (m % 60) + "m"
+}
+
+function sortItems(items, sortMode) {
+  if (!Array.isArray(items) || items.length <= 1) return items || []
+  var mode = String(sortMode || "name")
+  var copy = items.slice()
+  copy.sort(function(a, b) {
+    if (mode === "recent") {
+      var ta = a.last_launched_at ? Date.parse(String(a.last_launched_at)) : 0
+      var tb = b.last_launched_at ? Date.parse(String(b.last_launched_at)) : 0
+      if (!isFinite(ta)) ta = 0
+      if (!isFinite(tb)) tb = 0
+      if (ta !== tb) return tb - ta
+    } else if (mode === "most_used") {
+      var ca = Number(a.launch_count || 0)
+      var cb = Number(b.launch_count || 0)
+      if (ca !== cb) return cb - ca
+    } else if (mode === "size") {
+      var sa = Number(a.size_bytes || 0)
+      var sb = Number(b.size_bytes || 0)
+      if (sa !== sb) return sb - sa
+    } else if (mode === "updated") {
+      var ua = a.updated_at ? Date.parse(String(a.updated_at)) : 0
+      var ub = b.updated_at ? Date.parse(String(b.updated_at)) : 0
+      if (!isFinite(ua)) ua = 0
+      if (!isFinite(ub)) ub = 0
+      if (ua !== ub) return ub - ua
+    } else {
+      var fa = a.favorite ? 1 : 0
+      var fb = b.favorite ? 1 : 0
+      if (fa !== fb) return fb - fa
+    }
+    var na = String(a.name || a.id || "").toLowerCase()
+    var nb = String(b.name || b.id || "").toLowerCase()
+    return na < nb ? -1 : (na > nb ? 1 : 0)
+  })
+  return copy
 }
 
 function canBulkUpdate(item) {

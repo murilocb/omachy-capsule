@@ -15,16 +15,32 @@ struct SandboxPathBind {
   bool read_write = false;
 };
 
+struct BwrapLaunchOptions {
+  fs::path bwrap_bin;
+  fs::path app_path;
+  fs::path sandbox_home;
+  fs::path host_home;
+  bool allow_net = true;
+  bool strict_dev = false;
+  std::vector<SandboxPathBind> extra_paths;
+  std::map<std::string, std::string> extra_env;
+  std::optional<std::string> hidpi_scale;
+  std::optional<std::string> wayland_hint;
+  std::optional<fs::path> dbus_proxy_socket;
+  const std::map<std::string, std::string>* host_env_override = nullptr;
+};
+
 bool has_fuse2();
 bool is_valid_env_key(std::string_view k);
 std::vector<std::string> split_shell_words(std::string_view input);
 std::vector<SandboxPathBind> parse_sandbox_extra_paths(std::string_view raw, const fs::path& home_dir);
+std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts);
 
 /// Launches an integrated AppImage (or focuses its Hyprland window if already running).
 /// On successful exec, replaces the current process via execv (does not return).
 /// Returns `true` if an existing Hyprland window was focused instead of launching a new instance.
 std::expected<bool, std::string> launch_app(const Paths& paths,
-                                            const Database& db,
+                                            Database& db,
                                             std::string_view target,
                                             bool new_instance,
                                             const std::vector<std::string>& extra_args,

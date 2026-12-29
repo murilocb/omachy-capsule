@@ -178,4 +178,22 @@ std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppReco
 std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::string_view kind);
 std::expected<fs::path, std::string> register_mime_handler(const Paths& paths);
 
+struct DaemonStatus {
+  std::string units_dir;
+  bool check_service_installed = false;
+  bool check_timer_installed = false;
+  bool watch_service_installed = false;
+  bool systemctl_available = false;
+  uint32_t interval_minutes = 360;
+
+  Json to_json() const;
+};
+
+DaemonStatus systemd_daemon_status(const Paths& paths, const Database& db);
+std::expected<DaemonStatus, std::string> install_systemd_daemon(const Paths& paths,
+                                                                const Database& db,
+                                                                bool include_watch = false);
+std::expected<DaemonStatus, std::string> uninstall_systemd_daemon(const Paths& paths,
+                                                                  const Database& db);
+
 } // namespace capsule

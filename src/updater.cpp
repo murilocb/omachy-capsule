@@ -230,17 +230,39 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gh_like(
     if (!idx) continue;
     const auto& chosen = appimages[*idx];
 
-    // 1. Companion .zsync asset (gives delta + SHA-1)
+    // 1. Companion .zsync asset (gives delta + SHA-1, plus SHA-256 cross-check when available)
     std::string zsync_name_low = to_lower_ascii(chosen.name + ".zsync");
     for (const auto& a : rel.assets) {
       if (to_lower_ascii(a.name) == zsync_name_low) {
+        std::optional<std::string> sha256_dig;
+        if (chosen.digest && chosen.digest->starts_with("sha256:")) {
+          std::string hex_sha = chosen.digest->substr(7);
+          if (is_valid_sha256_hex(hex_sha)) sha256_dig = "sha256:" + to_lower_ascii(hex_sha);
+        }
+        if (!sha256_dig) {
+          std::string chosen_low = to_lower_ascii(chosen.name);
+          for (const auto& sa : rel.assets) {
+            std::string l = to_lower_ascii(sa.name);
+            if (l == chosen_low + ".sha256" || l == chosen_low + ".sha256sum" ||
+                l == "sha256sums" || l == "sha256sums.txt" || l.ends_with("sha256sums.txt")) {
+              auto fetched = client.get_bytes(sa.url, std::nullopt, std::nullopt, std::nullopt, 512 * 1024);
+              if (fetched && !fetched->not_modified) {
+                std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
+                if (auto found_sha = parse_sha256sums_for_file(sv, chosen.name); found_sha) {
+                  sha256_dig = "sha256:" + *found_sha;
+                  break;
+                }
+              }
+            }
+          }
+        }
         return ResolvedRelease{
             .version = rel.tag_name,
             .asset_name = chosen.name,
             .download_url = a.url,
             .size = chosen.size,
-            .digest = chosen.digest,
-            .verification = "zsync-sha1",
+            .digest = sha256_dig,
+            .verification = sha256_dig ? "zsync+sha256" : "zsync-sha1",
             .etag = std::move(etag),
             .notes = rel.body,
             .page_url = rel.html_url,
@@ -873,6 +895,8 @@ Json UpdateProgressEvent::to_json() const {
   j["message"] = Json::from_optional(message);
   j["used_delta"] = Json::from_optional(used_delta);
   j["reused_bytes"] = Json::from_optional(reused_bytes);
+  j["speed_bps"] = Json::from_optional(speed_bps);
+  j["eta_seconds"] = Json::from_optional(eta_seconds);
   return j;
 }
 
@@ -1164,7 +1188,7 @@ std::expected<UpdateApplyResult, std::string> apply_update(
         !evaluate_update_status(app.version, app.sha256, target_version, expected_digest, src.tag_prefix).available)
       return std::unexpected("available version is not newer");
   }
-  bool is_zsync_url = verification == "zsync-sha1";
+  bool is_zsync_url = (verification == "zsync-sha1" || verification == "zsync+sha256");
   bool has_crypto = is_zsync_url || expected_digest.has_value();
   if (!has_crypto && !(src.allow_unverified || allow_unverified_override)) {
     return std::unexpected(
@@ -1175,6 +1199,13 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   fs::path app_path(app.file_path);
   std::error_code ec;
   fs::create_directories(app_path.parent_path(), ec);
+
+  uint64_t need_bytes = expected_size
+                            ? (*expected_size + 64ULL * 1024ULL * 1024ULL)
+                            : (256ULL * 1024ULL * 1024ULL);
+  if (auto sp = check_free_disk_space(app_path.parent_path(), need_bytes); !sp) {
+    return std::unexpected(sp.error());
+  }
 
   std::string tmp_tmpl = (app_path.parent_path() / ".capsule-dl-XXXXXX").string();
   int tmp_fd = ::mkstemp(tmp_tmpl.data());
@@ -1196,6 +1227,8 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   }
 
   uint8_t last_pct = 255;
+  auto dl_start = std::chrono::steady_clock::now();
+  auto last_emit = dl_start;
   DownloadSummary summary;
   bool used_delta = false;
   uint64_t reused_bytes = 0;
@@ -1205,11 +1238,24 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     uint8_t pct = (total && *total > 0)
                       ? static_cast<uint8_t>(std::min<uint64_t>(100, (done * 100) / *total))
                       : 0;
-    if (pct != last_pct && emit) {
+    auto now = std::chrono::steady_clock::now();
+    auto since_last_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit).count();
+    if ((pct != last_pct || since_last_ms >= 400) && emit) {
       last_pct = pct;
+      last_emit = now;
+      auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - dl_start).count();
+      std::optional<uint64_t> bps;
+      std::optional<uint64_t> eta;
+      if (elapsed_ms >= 250 && done > 0) {
+        uint64_t rate = (done * 1000ULL) / static_cast<uint64_t>(elapsed_ms);
+        bps = rate;
+        if (rate > 0 && total && *total > done) {
+          eta = (*total - done) / rate;
+        }
+      }
       emit(UpdateProgressEvent{.event = "progress", .app_id = app.id, .stage = "downloading",
                                .downloaded = done, .total = total, .percent = pct,
-                               .used_delta = is_zsync_url});
+                               .used_delta = is_zsync_url, .speed_bps = bps, .eta_seconds = eta});
     }
   };
 
@@ -1224,7 +1270,10 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     reused_bytes = rep->reused_bytes;
     downloaded_bytes = rep->downloaded_bytes;
   } else {
-    auto dl = client.download_to_file(download_url, tmp_path, kMaxDownloadBytes, prog);
+    uint32_t hflags = kHashSha256;
+    if (expected_digest && expected_digest->starts_with("sha1:")) hflags |= kHashSha1;
+    if (expected_digest && expected_digest->starts_with("sha512:")) hflags |= kHashSha512;
+    auto dl = client.download_to_file(download_url, tmp_path, kMaxDownloadBytes, prog, hflags);
     if (!dl) return std::unexpected(dl.error());
     summary = std::move(*dl);
     downloaded_bytes = summary.bytes;
@@ -1636,12 +1685,19 @@ std::expected<AppRecord, std::string> install_from_repo(
   auto resolved = resolve_repo_for_install(spec, filename_glob, tag_prefix, allow_prereleases, &paths);
   if (!resolved) return std::unexpected(resolved.error());
 
-  bool is_zsync_url = resolved->verification == "zsync-sha1";
+  bool is_zsync_url = (resolved->verification == "zsync-sha1" || resolved->verification == "zsync+sha256");
   bool has_crypto = is_zsync_url || resolved->digest.has_value();
   if (!has_crypto && !allow_unverified) {
     return std::unexpected(
         "refusing unverified install from '" + spec.repo +
         "': release provides no SHA-256/zsync digest (pass --allow-unverified to override)");
+  }
+
+  uint64_t need_bytes = resolved->size
+                            ? (*resolved->size + 64ULL * 1024ULL * 1024ULL)
+                            : (256ULL * 1024ULL * 1024ULL);
+  if (auto sp = check_free_disk_space(appimages_dir, need_bytes); !sp) {
+    return std::unexpected(sp.error());
   }
 
   std::string tmp_tmpl = (appimages_dir / ".capsule-repo-XXXXXX").string();
@@ -1662,15 +1718,28 @@ std::expected<AppRecord, std::string> install_from_repo(
 
   HttpClient client;
   uint8_t last_pct = 255;
+  auto dl_start = std::chrono::steady_clock::now();
+  auto last_emit = dl_start;
   auto prog = [&](uint64_t done, std::optional<uint64_t> total) {
     uint8_t pct = (total && *total > 0)
                       ? static_cast<uint8_t>(std::min<uint64_t>(100, (done * 100) / *total))
                       : 0;
-    if (pct != last_pct && emit) {
+    auto now = std::chrono::steady_clock::now();
+    auto since_last_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit).count();
+    if ((pct != last_pct || since_last_ms >= 400) && emit) {
       last_pct = pct;
+      last_emit = now;
+      auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - dl_start).count();
+      std::optional<uint64_t> bps;
+      std::optional<uint64_t> eta;
+      if (elapsed_ms >= 250 && done > 0) {
+        uint64_t rate = (done * 1000ULL) / static_cast<uint64_t>(elapsed_ms);
+        bps = rate;
+        if (rate > 0 && total && *total > done) eta = (*total - done) / rate;
+      }
       emit(UpdateProgressEvent{.event = "progress", .app_id = resolved->suggested_id,
                                .stage = "downloading", .downloaded = done, .total = total,
-                               .percent = pct});
+                               .percent = pct, .speed_bps = bps, .eta_seconds = eta});
     }
   };
 
@@ -1682,7 +1751,10 @@ std::expected<AppRecord, std::string> install_from_repo(
     if (!rep) return std::unexpected(rep.error());
     summary = std::move(rep->summary);
   } else {
-    auto dl = client.download_to_file(resolved->download_url, tmp_path, kMaxDownloadBytes, prog);
+    uint32_t hflags = kHashSha256;
+    if (resolved->digest && resolved->digest->starts_with("sha1:")) hflags |= kHashSha1;
+    if (resolved->digest && resolved->digest->starts_with("sha512:")) hflags |= kHashSha512;
+    auto dl = client.download_to_file(resolved->download_url, tmp_path, kMaxDownloadBytes, prog, hflags);
     if (!dl) return std::unexpected(dl.error());
     summary = std::move(*dl);
   }
@@ -2010,7 +2082,7 @@ std::vector<CatalogEntry> filter_catalog_json(
     std::string_view query,
     size_t limit) {
   std::string q = to_lower_ascii(trim_ascii(query));
-  limit = std::clamp<size_t>(limit, 1, 50);
+  limit = std::clamp<size_t>(limit, 1, 100000);
   const Json* items = feed.is_object() ? feed.find("items") : nullptr;
   if (!items || !items->is_array()) return {};
 
@@ -2107,11 +2179,42 @@ std::vector<CatalogEntry> filter_catalog_json(
   return out;
 }
 
+std::expected<ElectronYmlRelease, std::string> probe_electron_yml_url(
+    std::string_view base_url,
+    AppImageArch target_arch) {
+  std::string base = trim_ascii(base_url);
+  if (!base.starts_with("https://")) return std::unexpected("electron-yml URL must use https://");
+  std::string low = to_lower_ascii(base);
+  std::vector<std::string> urls;
+  if (low.ends_with(".yml") || low.ends_with(".yaml")) {
+    urls.push_back(base);
+  } else {
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    if (target_arch == AppImageArch::Aarch64) urls.push_back(base + "/latest-linux-arm64.yml");
+    urls.push_back(base + "/latest-linux.yml");
+  }
+  HttpClient client;
+  std::string last_err = "no valid electron-yml manifest found";
+  for (const auto& u : urls) {
+    auto fetched = client.get_bytes(u, std::nullopt, std::nullopt, std::nullopt, kMaxMetadataBytes);
+    if (!fetched || fetched->not_modified) {
+      if (!fetched) last_err = fetched.error();
+      continue;
+    }
+    std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
+    auto parsed = parse_electron_latest_yml(sv, zsync_base_url(u, fetched->final_url), std::nullopt, target_arch);
+    if (parsed) return *parsed;
+    last_err = parsed.error();
+  }
+  return std::unexpected(last_err);
+}
+
 std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
     const Paths& paths,
     std::string_view query,
     size_t limit,
-    bool force_refresh) {
+    bool force_refresh,
+    Database* db) {
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
   fs::path cache_file = paths.catalog_cache_path();
   fs::path etag_file = paths.catalog_etag_path();
@@ -2122,6 +2225,7 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
   bool need_fetch = force_refresh || !has_cache || age > kCatalogTtlSeconds;
 
   std::string raw_json;
+  bool updated_cache = false;
   if (need_fetch) {
     std::optional<std::string> prev_etag;
     if (has_cache && fs::is_regular_file(etag_file, ec)) {
@@ -2142,6 +2246,7 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
       if (!fetched->not_modified) {
         raw_json.assign(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
         (void)atomic_write_bytes(cache_file, fetched->body, 0644);
+        updated_cache = true;
         if (fetched->etag) {
           std::string et = *fetched->etag + "\n";
           (void)atomic_write_bytes(
@@ -2152,6 +2257,72 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
       }
     } else if (!has_cache) {
       return std::unexpected("failed fetching AppImageHub catalog: " + fetched.error());
+    }
+  }
+
+  if (db) {
+    int64_t cache_mtime = file_mtime_seconds(cache_file);
+    int64_t indexed_mtime = db->catalog_synced_mtime();
+    if (updated_cache || indexed_mtime == 0 || (cache_mtime > 0 && cache_mtime != indexed_mtime)) {
+      if (raw_json.empty()) {
+        std::ifstream in(cache_file);
+        if (!in) return std::unexpected("failed reading cached AppImageHub catalog");
+        raw_json.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      }
+      auto parsed = Json::parse(raw_json);
+      if (!parsed) return std::unexpected("failed parsing AppImageHub catalog JSON: " + parsed.error());
+      auto all_entries = filter_catalog_json(*parsed, "", 100000);
+      std::vector<CatalogRow> rows;
+      rows.reserve(all_entries.size());
+      for (const auto& e : all_entries) {
+        std::string cats;
+        for (size_t i = 0; i < e.categories.size(); ++i) {
+          if (i > 0) cats.push_back(',');
+          cats += e.categories[i];
+        }
+        rows.push_back(CatalogRow{
+            .name = e.name,
+            .description = e.description,
+            .categories = std::move(cats),
+            .github = (e.kind == "github") ? std::optional<std::string>(e.repo) : std::nullopt,
+            .download_url = std::nullopt,
+            .homepage = e.homepage,
+            .install_target = e.kind + ":" + e.repo,
+        });
+      }
+      (void)db->replace_catalog_entries(rows, cache_mtime > 0 ? cache_mtime : static_cast<int64_t>(std::time(nullptr)));
+    }
+    auto rows = db->search_catalog_index(query, limit);
+    if (rows) {
+      std::vector<CatalogEntry> out;
+      out.reserve(rows->size());
+      for (const auto& r : *rows) {
+        std::string kind = "github";
+        std::string repo = r.github.value_or("");
+        if (size_t colon = r.install_target.find(':'); colon != std::string::npos) {
+          kind = r.install_target.substr(0, colon);
+          repo = r.install_target.substr(colon + 1);
+        }
+        std::vector<std::string> cats;
+        size_t pos = 0;
+        while (pos < r.categories.size()) {
+          size_t comma = r.categories.find(',', pos);
+          std::string c = trim_ascii(comma == std::string::npos ? std::string_view(r.categories).substr(pos)
+                                                                : std::string_view(r.categories).substr(pos, comma - pos));
+          if (!c.empty()) cats.push_back(std::move(c));
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
+        }
+        out.push_back(CatalogEntry{
+            .name = r.name,
+            .description = r.description,
+            .kind = std::move(kind),
+            .repo = std::move(repo),
+            .homepage = r.homepage,
+            .categories = std::move(cats),
+        });
+      }
+      return out;
     }
   }
 

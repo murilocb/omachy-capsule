@@ -2,9 +2,11 @@
 #include "desktop.hpp"
 #include "elf.hpp"
 #include "extract.hpp"
+#include "launch.hpp"
 #include "procs.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -13,6 +15,8 @@
 #include <ctime>
 #include <fcntl.h>
 #include <fstream>
+#include <mutex>
+#include <set>
 #include <sys/file.h>
 #include <thread>
 #include <utility>
@@ -347,10 +351,17 @@ std::expected<void, std::string> write_desktop(const fs::path& path, const Deskt
   return ok;
 }
 
-std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
-                                                         Database& db,
-                                                         const fs::path& source_path,
-                                                         const IntegrateOptions& opts) {
+struct PreparedAppImage {
+  ExtractedAppImage extracted;
+  std::string sha256;
+};
+
+std::expected<AppRecord, std::string> integrate_appimage_impl(
+    const Paths& paths,
+    Database& db,
+    const fs::path& source_path,
+    const IntegrateOptions& opts,
+    PreparedAppImage* prepared) {
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
   auto settings_res = db.get_settings(paths);
   if (!settings_res) return std::unexpected(settings_res.error());
@@ -362,8 +373,16 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   fs::path canon_src = fs::canonical(source_path, ec);
   if (ec) return std::unexpected("AppImage file not found: " + source_path.string());
 
-  auto extracted = extract_metadata(canon_src);
-  if (!extracted) return std::unexpected(extracted.error());
+  std::optional<ExtractedAppImage> owned_extracted;
+  ExtractedAppImage* extracted = nullptr;
+  if (prepared) {
+    extracted = &prepared->extracted;
+  } else {
+    auto ex = extract_metadata(canon_src);
+    if (!ex) return std::unexpected(ex.error());
+    owned_extracted = std::move(*ex);
+    extracted = &*owned_extracted;
+  }
   if (opts.download_name && fs::path(*opts.download_name).filename() != *opts.download_name)
     return std::unexpected("invalid download name");
   fs::path logical = opts.download_name ? appimages_dir / *opts.download_name : canon_src;
@@ -453,8 +472,14 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   rec.file_path = dest_path.string();
   rec.desktop_path = desktop_path->string();
   if (auto ok = check_app_destination(db, rec); !ok) return std::unexpected(ok.error());
-  auto sha = sha256_file(canon_src);
-  if (!sha) return std::unexpected(sha.error());
+  std::string sha_val;
+  if (prepared && !prepared->sha256.empty()) {
+    sha_val = prepared->sha256;
+  } else {
+    auto sha = sha256_file(canon_src);
+    if (!sha) return std::unexpected(sha.error());
+    sha_val = std::move(*sha);
+  }
   if (publish) {
     if (auto ok = atomic_install_file(canon_src, dest_path, 0755, nullptr, false); !ok)
       return std::unexpected(ok.error());
@@ -508,7 +533,7 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   rec.comment = preview.comment;
   rec.categories = preview.categories;
   rec.symlink_path = symlink_path;
-  rec.sha256 = *sha;
+  rec.sha256 = sha_val;
   rec.size_bytes = fsize;
   rec.file_mtime = mtime;
   if (existing) {
@@ -517,6 +542,8 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
     rec.backup_sha256 = existing->backup_sha256;
     rec.hidden = keep_hidden;
     rec.favorite = existing->favorite;
+    rec.last_launched_at = existing->last_launched_at;
+    rec.launch_count = existing->launch_count;
     rec.created_at = existing->created_at;
   } else {
     rec.created_at = now;
@@ -557,6 +584,13 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   }
 
   return rec;
+}
+
+std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
+                                                         Database& db,
+                                                         const fs::path& source_path,
+                                                         const IntegrateOptions& opts) {
+  return integrate_appimage_impl(paths, db, source_path, opts, nullptr);
 }
 
 std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
@@ -761,6 +795,15 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
   SyncReport report;
   std::error_code ec;
 
+  struct SyncWork {
+    fs::path path;
+    std::optional<std::string> id_override;
+    bool is_update = false;
+    std::optional<PreparedAppImage> prepared;
+    std::optional<std::string> err;
+  };
+  std::vector<SyncWork> work;
+
   auto existing_apps = db.list_apps(true);
   if (!existing_apps) return std::unexpected(existing_apps.error());
   for (auto& app : *existing_apps) {
@@ -777,15 +820,7 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
       if (app.file_mtime == 0 && mtime > 0) (void)db.set_file_mtime(app.id, mtime);
       continue;
     }
-
-    IntegrateOptions iopts;
-    iopts.id_override = app.id;
-    iopts.in_place = true;
-    if (auto rec = integrate_appimage(paths, db, p, iopts); rec) {
-      report.updated.push_back(app.id);
-    } else {
-      report.errors.push_back("failed to refresh " + app.id + ": " + rec.error());
-    }
+    work.push_back(SyncWork{.path = p, .id_override = app.id, .is_update = true});
   }
 
   if (fs::is_directory(appimages_dir, ec)) {
@@ -802,18 +837,63 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
       if (ec) canon = path;
       auto found = db.find_app_by_file_path(canon.string());
       if (found && found->has_value()) continue;
+      work.push_back(SyncWork{.path = canon, .id_override = std::nullopt, .is_update = false});
+    }
+  }
 
-      auto insp = inspect_appimage(canon);
+  auto prepare_one = [](SyncWork& w) {
+    if (!w.is_update) {
+      auto insp = inspect_appimage(w.path);
       if (!insp || !format_is_valid(insp->format)) {
-        report.errors.push_back("invalid or incomplete AppImage: " + canon.string());
-        continue;
+        w.err = "invalid or incomplete AppImage: " + w.path.string();
+        return;
       }
+    }
+    auto ex = extract_metadata(w.path);
+    if (!ex) {
+      w.err = (w.is_update ? ("failed to refresh " + *w.id_override + ": ") : ("failed to integrate " + w.path.string() + ": ")) + ex.error();
+      return;
+    }
+    auto sha = sha256_file(w.path);
+    if (!sha) {
+      w.err = (w.is_update ? ("failed to refresh " + *w.id_override + ": ") : ("failed to integrate " + w.path.string() + ": ")) + sha.error();
+      return;
+    }
+    w.prepared = PreparedAppImage{.extracted = std::move(*ex), .sha256 = std::move(*sha)};
+  };
 
-      IntegrateOptions opts;
-      opts.in_place = true;
-      auto rec = integrate_appimage(paths, db, canon, opts);
-      if (rec) report.added.push_back(rec->id);
-      else report.errors.push_back("failed to integrate " + canon.string() + ": " + rec.error());
+  if (work.size() >= 2) {
+    size_t nthreads = std::min<size_t>({work.size(), 4u, std::max<size_t>(2u, std::thread::hardware_concurrency())});
+    std::atomic<size_t> next_idx{0};
+    std::vector<std::jthread> pool;
+    pool.reserve(nthreads);
+    for (size_t t = 0; t < nthreads; ++t) {
+      pool.emplace_back([&]() {
+        while (true) {
+          size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= work.size()) break;
+          prepare_one(work[idx]);
+        }
+      });
+    }
+  } else {
+    for (auto& w : work) prepare_one(w);
+  }
+
+  for (auto& w : work) {
+    if (w.err) {
+      report.errors.push_back(std::move(*w.err));
+      continue;
+    }
+    IntegrateOptions iopts;
+    iopts.in_place = true;
+    iopts.id_override = w.id_override;
+    auto rec = integrate_appimage_impl(paths, db, w.path, iopts, w.prepared ? &*w.prepared : nullptr);
+    if (rec) {
+      if (w.is_update) report.updated.push_back(rec->id);
+      else report.added.push_back(rec->id);
+    } else {
+      report.errors.push_back((w.is_update ? ("failed to refresh " + *w.id_override + ": ") : ("failed to integrate " + w.path.string() + ": ")) + rec.error());
     }
   }
 
@@ -1511,6 +1591,82 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
   check_orphans(paths.icons_dir(), referenced_icons, "orphan_icon");
   check_orphans(paths.backups_dir(), referenced_backups, "orphan_backup");
 
+  fs::path appimages_dir = settings.resolved_appimages_dir(paths);
+  if (fs::is_directory(appimages_dir, ec)) {
+    for (const auto& entry : fs::directory_iterator(appimages_dir, ec)) {
+      if (!fs::is_regular_file(entry.symlink_status(ec))) continue;
+      std::string fname = entry.path().filename().string();
+      if (fname.starts_with(".capsule-dl-") || fname.starts_with(".capsule-tmp-")) {
+        bool removed = false;
+        if (fix) removed = fs::remove(entry.path(), ec);
+        rep.issues.push_back({"_", "orphan_temp", "Orphaned temporary file: " + fname, removed});
+        if (removed) ++rep.fixed_count;
+      }
+    }
+  }
+
+  std::set<std::string> known_ids;
+  bool any_sandbox = false;
+  bool any_gamemode = false;
+  bool any_mangohud = false;
+  for (const auto& app : *apps_res) {
+    known_ids.insert(app.id);
+    auto prof = db.get_launch_profile(app.id).value_or(LaunchProfile{.app_id = app.id});
+    if (prof.sandbox) any_sandbox = true;
+    if (prof.gamemode) any_gamemode = true;
+    if (prof.mangohud) any_mangohud = true;
+  }
+
+  fs::path sandboxes_root = paths.state_dir / "sandboxes";
+  if (fs::is_directory(sandboxes_root, ec)) {
+    for (const auto& entry : fs::directory_iterator(sandboxes_root, ec)) {
+      std::string name = entry.path().filename().string();
+      if (name.starts_with(".dbus-") && name.ends_with(".sock")) {
+        auto st = entry.symlink_status(ec);
+        if (!ec && fs::is_socket(st)) {
+          bool pid_alive = false;
+          size_t dash = name.rfind('-');
+          size_t dot = name.rfind(".sock");
+          if (dash != std::string::npos && dot != std::string::npos && dot > dash + 1) {
+            try {
+              int p = std::stoi(name.substr(dash + 1, dot - dash - 1));
+              if (p > 1 && ::kill(static_cast<pid_t>(p), 0) == 0) pid_alive = true;
+            } catch (...) {}
+          }
+          if (!pid_alive) {
+            bool removed = false;
+            if (fix) removed = fs::remove(entry.path(), ec);
+            rep.issues.push_back({"_", "stale_dbus_socket", "Stale sandbox D-Bus proxy socket: " + name, removed});
+            if (removed) ++rep.fixed_count;
+          }
+        }
+        continue;
+      }
+      if (!fs::is_directory(entry.symlink_status(ec))) continue;
+      if (!known_ids.contains(name)) {
+        bool removed = false;
+        if (fix) {
+          if (auto c = ensure_contained(entry.path(), sandboxes_root); c) {
+            fs::remove_all(*c, ec);
+            removed = !ec;
+          }
+        }
+        rep.issues.push_back({"_", "orphan_sandbox", "Orphaned sandbox directory: " + name, removed});
+        if (removed) ++rep.fixed_count;
+      }
+    }
+  }
+
+  if (any_sandbox && !which_in_path("bwrap")) {
+    rep.issues.push_back({"_", "missing_runtime", "Bubblewrap ('bwrap') is not installed but sandboxed apps are configured", false});
+  }
+  if (any_gamemode && !which_in_path("gamemoderun")) {
+    rep.issues.push_back({"_", "missing_runtime", "'gamemoderun' is not installed but GameMode is enabled on an app", false});
+  }
+  if (any_mangohud && !which_in_path("mangohud")) {
+    rep.issues.push_back({"_", "missing_runtime", "'mangohud' is not installed but MangoHud is enabled on an app", false});
+  }
+
   rep.unfixable_count = rep.issues.size() - rep.fixed_count;
   return rep;
 }
@@ -1732,6 +1888,144 @@ std::expected<fs::path, std::string> register_mime_handler(const Paths& paths) {
     spawn_detached_quiet({xm->string(), "default", "capsule-handler.desktop", "application/x-iso9660-appimage"});
   }
   return desktop_path;
+}
+
+Json DaemonStatus::to_json() const {
+  Json j = Json::object();
+  j["units_dir"] = units_dir;
+  j["check_service_installed"] = check_service_installed;
+  j["check_timer_installed"] = check_timer_installed;
+  j["watch_service_installed"] = watch_service_installed;
+  j["systemctl_available"] = systemctl_available;
+  j["interval_minutes"] = static_cast<int64_t>(interval_minutes);
+  return j;
+}
+
+namespace {
+
+fs::path systemd_user_units_dir(const Paths& paths) {
+  return paths.config_dir.parent_path() / "systemd" / "user";
+}
+
+bool can_talk_systemd_user(const Paths& paths) {
+  const char* real_home = std::getenv("HOME");
+  if (!real_home || !*real_home) return false;
+  std::error_code ec;
+  fs::path real_cfg = fs::weakly_canonical(fs::path(real_home) / ".config", ec);
+  if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+    real_cfg = fs::weakly_canonical(fs::path(xdg), ec);
+  }
+  fs::path target_cfg = fs::weakly_canonical(paths.config_dir.parent_path(), ec);
+  if (target_cfg != real_cfg) return false;
+  const char* rtd = std::getenv("XDG_RUNTIME_DIR");
+  if (!rtd || !*rtd) return false;
+  return fs::exists(fs::path(rtd) / "systemd" / "private", ec) ||
+         fs::exists(fs::path(rtd) / "bus", ec);
+}
+
+}
+
+DaemonStatus systemd_daemon_status(const Paths& paths, const Database& db) {
+  fs::path udir = systemd_user_units_dir(paths);
+  std::error_code ec;
+  auto settings = db.get_settings(paths);
+  DaemonStatus st;
+  st.units_dir = udir.string();
+  st.check_service_installed = fs::is_regular_file(udir / "capsule-check.service", ec);
+  st.check_timer_installed = fs::is_regular_file(udir / "capsule-check.timer", ec);
+  st.watch_service_installed = fs::is_regular_file(udir / "capsule-watch.service", ec);
+  st.systemctl_available = which_in_path("systemctl").has_value();
+  st.interval_minutes = settings ? std::max<uint32_t>(5u, settings->check_interval_minutes) : 360u;
+  return st;
+}
+
+std::expected<DaemonStatus, std::string> install_systemd_daemon(const Paths& paths,
+                                                                const Database& db,
+                                                                bool include_watch) {
+  if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
+  auto settings = db.get_settings(paths);
+  if (!settings) return std::unexpected(settings.error());
+  uint32_t interval = std::max<uint32_t>(5u, settings->check_interval_minutes);
+
+  fs::path udir = systemd_user_units_dir(paths);
+  std::error_code ec;
+  fs::create_directories(udir, ec);
+  if (ec) return std::unexpected("failed to create systemd user unit dir: " + ec.message());
+
+  fs::path bin = resolve_capsule_bin(paths);
+  std::string check_svc =
+      "[Unit]\n"
+      "Description=Capsule AppImage update check\n"
+      "After=network-online.target\n"
+      "Wants=network-online.target\n\n"
+      "[Service]\n"
+      "Type=oneshot\n"
+      "ExecStart=" + quote_exec_arg(bin.string()) + " check --notify\n";
+  std::string check_tmr =
+      "[Unit]\n"
+      "Description=Periodic Capsule AppImage update check\n\n"
+      "[Timer]\n"
+      "OnBootSec=2min\n"
+      "OnUnitActiveSec=" + std::to_string(interval) + "min\n"
+      "RandomizedDelaySec=120\n"
+      "Persistent=true\n\n"
+      "[Install]\n"
+      "WantedBy=timers.target\n";
+
+  if (auto ok = atomic_write_bytes(
+          udir / "capsule-check.service",
+          {reinterpret_cast<const uint8_t*>(check_svc.data()), check_svc.size()}, 0644, true); !ok) {
+    return std::unexpected(ok.error());
+  }
+  if (auto ok = atomic_write_bytes(
+          udir / "capsule-check.timer",
+          {reinterpret_cast<const uint8_t*>(check_tmr.data()), check_tmr.size()}, 0644, true); !ok) {
+    return std::unexpected(ok.error());
+  }
+
+  if (include_watch) {
+    std::string watch_svc =
+        "[Unit]\n"
+        "Description=Capsule AppImages folder watcher\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "ExecStart=" + quote_exec_arg(bin.string()) + " watch\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n";
+    if (auto ok = atomic_write_bytes(
+            udir / "capsule-watch.service",
+            {reinterpret_cast<const uint8_t*>(watch_svc.data()), watch_svc.size()}, 0644, true); !ok) {
+      return std::unexpected(ok.error());
+    }
+  }
+
+  if (auto sc = which_in_path("systemctl"); sc && can_talk_systemd_user(paths)) {
+    spawn_detached_quiet({sc->string(), "--user", "daemon-reload"});
+    spawn_detached_quiet({sc->string(), "--user", "enable", "--now", "capsule-check.timer"});
+    if (include_watch) {
+      spawn_detached_quiet({sc->string(), "--user", "enable", "--now", "capsule-watch.service"});
+    }
+  }
+  return systemd_daemon_status(paths, db);
+}
+
+std::expected<DaemonStatus, std::string> uninstall_systemd_daemon(const Paths& paths,
+                                                                  const Database& db) {
+  fs::path udir = systemd_user_units_dir(paths);
+  if (auto sc = which_in_path("systemctl"); sc && can_talk_systemd_user(paths)) {
+    spawn_detached_quiet({sc->string(), "--user", "disable", "--now", "capsule-check.timer"});
+    spawn_detached_quiet({sc->string(), "--user", "disable", "--now", "capsule-watch.service"});
+  }
+  std::error_code ec;
+  fs::remove(udir / "capsule-check.timer", ec);
+  fs::remove(udir / "capsule-check.service", ec);
+  fs::remove(udir / "capsule-watch.service", ec);
+  if (auto sc = which_in_path("systemctl"); sc && can_talk_systemd_user(paths)) {
+    spawn_detached_quiet({sc->string(), "--user", "daemon-reload"});
+  }
+  return systemd_daemon_status(paths, db);
 }
 
 } // namespace capsule

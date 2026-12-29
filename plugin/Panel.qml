@@ -48,7 +48,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.6.0"
+  property string expectedVersion: "0.7.0"
   property string noticeText: ""
   property string errorText: ""
 
@@ -62,10 +62,15 @@ Panel {
   property string activeView: "library" // "library" | "add" | "settings" | "review"
   property string inspectorTab: "overview" // "overview" | "config"
   property string filterQuery: ""
-  property string activeFilter: "all" // "all" | "favorites" | "running" | "updates" | "no_source"
+  property string activeFilter: "all" // "all" | "favorites" | "running" | "updates" | "no_source" | "pinned" | "sandboxed" | "errors" | "hidden"
+  property string sortMode: "name"
   property int selectedIndex: 0
   property string selectedAppId: ""
   property string confirmRemoveId: ""
+  property string versionsAppId: ""
+  property var versionsList: []
+  property bool versionsLoading: false
+  property string versionsStdout: ""
 
   // Add view state
   property string addSourceInput: ""
@@ -165,6 +170,31 @@ Panel {
     return n
   }
 
+  readonly property int pinnedCount: {
+    var n = 0
+    for (var i = 0; i < items.length; i++) if (!items[i].hidden && items[i].update_source && items[i].update_source.pinned) n += 1
+    return n
+  }
+
+  readonly property int sandboxedCount: {
+    var n = 0
+    for (var i = 0; i < items.length; i++) if (!items[i].hidden && items[i].launch_profile && items[i].launch_profile.sandbox) n += 1
+    return n
+  }
+
+  readonly property int errorCount: {
+    var n = 0
+    for (var i = 0; i < items.length; i++) if (!items[i].hidden && items[i].update_source && items[i].update_source.last_error) n += 1
+    return n
+  }
+
+  function cycleSortMode() {
+    var order = ["name", "recent", "most_used", "size", "updated"]
+    var idx = order.indexOf(sortMode)
+    sortMode = order[(idx + 1) % order.length]
+    selectedIndex = 0
+  }
+
   readonly property var filteredItems: {
     var q = filterQuery.trim().toLowerCase()
     var f = activeFilter
@@ -179,6 +209,9 @@ Panel {
         if (f === "running" && !it.running) continue
         if (f === "updates" && !it.update_available) continue
         if (f === "no_source" && it.update_source) continue
+        if (f === "pinned" && !(it.update_source && it.update_source.pinned)) continue
+        if (f === "sandboxed" && !(it.launch_profile && it.launch_profile.sandbox)) continue
+        if (f === "errors" && !(it.update_source && it.update_source.last_error)) continue
       }
       if (q) {
         var hay = ((it.name || "") + " " + (it.id || "") + " " + (it.categories || "")).toLowerCase()
@@ -186,7 +219,7 @@ Panel {
       }
       out.push(it)
     }
-    return out
+    return typeof Store.sortItems === "function" ? Store.sortItems(out, sortMode) : out
   }
 
   readonly property var selectedApp: {
@@ -206,6 +239,10 @@ Panel {
   function updateSelection() {
     confirmRemoveId = ""
     if (selectedApp) {
+      if (selectedAppId !== selectedApp.id) {
+        versionsAppId = ""
+        versionsList = []
+      }
       selectedAppId = selectedApp.id
       if (inspectorTab === "config" && editAppId !== selectedApp.id) {
         loadConfigFormFor(selectedApp)
@@ -302,7 +339,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.6.0"
+    expectedVersion = Store.data.expectedVersion || "0.7.0"
     if (noticeText !== Store.data.notice) {
       noticeText = Store.data.notice || ""
       if (noticeText) noticeClearTimer.restart()
@@ -554,6 +591,16 @@ Panel {
     catalogSearchProc.running = true
   }
 
+  function loadVersions(appId) {
+    if (cliMissing || cliOutdated || !appId || versionsProc.running) return
+    versionsAppId = String(appId)
+    versionsList = []
+    versionsStdout = ""
+    versionsLoading = true
+    versionsProc.command = [capsuleBin, "--json", "versions", String(appId), "--limit", "15"]
+    versionsProc.running = true
+  }
+
   onOpenedChanged: {
     if (opened) {
       pickingFile = false
@@ -636,6 +683,24 @@ Panel {
       } else {
         root.catalogResults = []
         Store.setError(env.error || strings.t("integrate.searchFailed"))
+      }
+    }
+  }
+
+  Process {
+    id: versionsProc
+    stdout: SplitParser {
+      onRead: function(line) { root.versionsStdout += line + "\n" }
+    }
+    onExited: function(code) {
+      root.versionsLoading = false
+      var env = Store.parseEnvelope(root.versionsStdout)
+      root.versionsStdout = ""
+      if (code === 0 && env.ok && Array.isArray(env.data)) {
+        root.versionsList = env.data
+      } else {
+        root.versionsList = []
+        Store.setError(env.error || strings.t("editor.versionsFailed"))
       }
     }
   }

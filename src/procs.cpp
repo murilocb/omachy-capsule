@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -61,6 +62,23 @@ bool path_starts_with(const fs::path& p, const fs::path& prefix) {
   return true;
 }
 
+bool can_skip_environ_read(const fs::path& clean_exe,
+                           const std::vector<std::pair<fs::path, std::string>>& mount_to_app) {
+  if (clean_exe.empty()) return false;
+  std::string s = clean_exe.string();
+  if (!(s.starts_with("/usr/") || s.starts_with("/bin/") || s.starts_with("/sbin/"))) return false;
+  for (const auto& [mp, _] : mount_to_app) {
+    if (path_starts_with(clean_exe, mp)) return false;
+  }
+  std::string base = to_lower_ascii(clean_exe.filename().string());
+  if (base == "bwrap" || base == "sh" || base == "bash" || base == "dash" || base == "zsh" ||
+      base == "env" || base == "node" || base == "electron" || base == "java" ||
+      base.starts_with("python") || base.starts_with("ruby") || base.starts_with("perl")) {
+    return false;
+  }
+  return true;
+}
+
 std::optional<std::string> match_pid_to_app(
     const fs::path& proc_dir,
     const std::map<fs::path, std::string>& by_canonical,
@@ -77,6 +95,9 @@ std::optional<std::string> match_pid_to_app(
 
     if (auto it = by_canonical.find(clean_exe); it != by_canonical.end()) {
       return it->second;
+    }
+    if (can_skip_environ_read(clean_exe, mount_to_app)) {
+      return std::nullopt;
     }
   }
 
@@ -124,20 +145,10 @@ std::optional<std::string> match_pid_to_app(
   return std::nullopt;
 }
 
-bool pid_still_matches_app(uint32_t pid, const fs::path& appimage_path) {
-  std::error_code ec;
-  fs::path canon = fs::canonical(appimage_path, ec);
-  if (ec) canon = appimage_path;
-  std::map<fs::path, std::string> by_canonical;
-  by_canonical[canon] = "target";
-  std::string base = canon.filename().string();
-  std::vector<std::pair<fs::path, std::string>> mount_to_app;
-  if (!base.empty()) {
-    for (const auto& m : read_fuse_mounts()) {
-      if (m.source_name == base) mount_to_app.emplace_back(m.mount_point, "target");
-    }
-  }
-  std::string env_buf;
+bool pid_still_matches_app(uint32_t pid,
+                           const std::map<fs::path, std::string>& by_canonical,
+                           const std::vector<std::pair<fs::path, std::string>>& mount_to_app,
+                           std::string& env_buf) {
   return match_pid_to_app(fs::path("/proc") / std::to_string(pid), by_canonical, mount_to_app, env_buf).has_value();
 }
 
@@ -169,6 +180,7 @@ find_running_for_apps(const std::vector<AppRecord>& apps) {
   }
 
   uint32_t my_pid = static_cast<uint32_t>(::getpid());
+  uid_t my_uid = ::getuid();
   std::string env_buf;
   env_buf.reserve(8192);
   for (const auto& entry : fs::directory_iterator("/proc", ec)) {
@@ -176,6 +188,8 @@ find_running_for_apps(const std::vector<AppRecord>& apps) {
     uint32_t pid = 0;
     auto r = std::from_chars(name.data(), name.data() + name.size(), pid);
     if (r.ec != std::errc{} || r.ptr != name.data() + name.size() || pid == my_pid) continue;
+    struct stat st{};
+    if (::lstat(entry.path().c_str(), &st) != 0 || st.st_uid != my_uid) continue;
     if (auto app_id = match_pid_to_app(entry.path(), by_canonical, mount_to_app, env_buf); app_id) {
       result[*app_id].push_back(pid);
     }
@@ -201,9 +215,29 @@ bool quit_app(const fs::path& appimage_path, std::chrono::milliseconds grace) {
   auto initial = find_running_pids(appimage_path);
   if (initial.empty()) return false;
 
-  for (uint32_t pid : initial) {
-    if (pid_still_matches_app(pid, appimage_path)) {
-      ::kill(static_cast<pid_t>(pid), SIGTERM);
+  std::error_code ec;
+  fs::path canon = fs::canonical(appimage_path, ec);
+  if (ec) canon = appimage_path;
+  std::map<fs::path, std::string> by_canonical;
+  by_canonical[canon] = "target";
+  std::string base = canon.filename().string();
+  auto build_mounts = [&]() {
+    std::vector<std::pair<fs::path, std::string>> m2a;
+    if (!base.empty()) {
+      for (const auto& m : read_fuse_mounts()) {
+        if (m.source_name == base) m2a.emplace_back(m.mount_point, "target");
+      }
+    }
+    return m2a;
+  };
+  std::string env_buf;
+
+  {
+    auto mounts = build_mounts();
+    for (uint32_t pid : initial) {
+      if (pid_still_matches_app(pid, by_canonical, mounts, env_buf)) {
+        ::kill(static_cast<pid_t>(pid), SIGTERM);
+      }
     }
   }
 
@@ -214,8 +248,9 @@ bool quit_app(const fs::path& appimage_path, std::chrono::milliseconds grace) {
   }
 
   auto survivors = find_running_pids(appimage_path);
+  auto mounts = build_mounts();
   for (uint32_t pid : survivors) {
-    if (pid_still_matches_app(pid, appimage_path)) {
+    if (pid_still_matches_app(pid, by_canonical, mounts, env_buf)) {
       ::kill(static_cast<pid_t>(pid), SIGKILL);
     }
   }

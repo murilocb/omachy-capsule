@@ -4,6 +4,8 @@
 #include "paths.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -14,6 +16,9 @@
 #include <netinet/in.h>
 #include <openssl/evp.h>
 #include <sys/socket.h>
+#include <sys/statvfs.h>
+#include <thread>
+#include <utility>
 
 namespace capsule {
 
@@ -21,6 +26,43 @@ namespace {
 
 constexpr int kMaxRedirects = 5;
 constexpr const char* kUserAgent = "capsule/" CAPSULE_VERSION;
+
+std::atomic<bool> g_net_cancel{false};
+
+int cancel_xferinfo_cb(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+  return g_net_cancel.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+bool is_transient_curl_error(CURLcode rc) {
+  switch (rc) {
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_RECV_ERROR:
+    case CURLE_SEND_ERROR:
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_GOT_NOTHING:
+    case CURLE_PARTIAL_FILE:
+    case CURLE_HTTP2:
+    case CURLE_HTTP2_STREAM:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool is_transient_http_status(long status) {
+  return status == 502 || status == 503 || status == 504 || status == 408;
+}
+
+bool sleep_backoff_ms(int ms) {
+  int slept = 0;
+  while (slept < ms) {
+    if (g_net_cancel.load(std::memory_order_relaxed)) return false;
+    int step = std::min(50, ms - slept);
+    std::this_thread::sleep_for(std::chrono::milliseconds(step));
+    slept += step;
+  }
+  return !g_net_cancel.load(std::memory_order_relaxed);
+}
 
 void ensure_curl_global_init() {
   static std::once_flag once;
@@ -189,8 +231,10 @@ struct FileWriteState {
   EVP_MD_CTX* sha512 = nullptr;
   uint64_t written = 0;
   uint64_t max_bytes = 0;
+  uint64_t total_expected = 0;
   bool exceeded = false;
   bool io_err = false;
+  bool discard_body = false;
   const HeaderState* headers = nullptr;
   const ProgressCallback* on_progress = nullptr;
 };
@@ -198,6 +242,7 @@ struct FileWriteState {
 size_t file_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
   size_t n = size * nmemb;
   auto* st = static_cast<FileWriteState*>(userdata);
+  if (st->discard_body) return n;
   if (st->written + n > st->max_bytes) {
     st->exceeded = true;
     return 0;
@@ -207,26 +252,18 @@ size_t file_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     st->io_err = true;
     return 0;
   }
-  EVP_DigestUpdate(st->sha256, ptr, n);
-  EVP_DigestUpdate(st->sha1, ptr, n);
-  EVP_DigestUpdate(st->sha512, ptr, n);
+  if (st->sha256) EVP_DigestUpdate(st->sha256, ptr, n);
+  if (st->sha1) EVP_DigestUpdate(st->sha1, ptr, n);
+  if (st->sha512) EVP_DigestUpdate(st->sha512, ptr, n);
   st->written += n;
   if (st->on_progress && *st->on_progress) {
-    (*st->on_progress)(st->written, st->headers ? st->headers->content_length : std::nullopt);
+    std::optional<uint64_t> tot;
+    if (st->total_expected > 0) tot = st->total_expected;
+    else if (st->headers && st->headers->content_length) tot = st->headers->content_length;
+    (*st->on_progress)(st->written, tot);
   }
   return n;
 }
-
-struct CurlHandle {
-  CURL* h = nullptr;
-  CurlHandle() {
-    ensure_curl_global_init();
-    h = curl_easy_init();
-  }
-  ~CurlHandle() {
-    if (h) curl_easy_cleanup(h);
-  }
-};
 
 struct SlistGuard {
   curl_slist* list = nullptr;
@@ -236,30 +273,13 @@ struct SlistGuard {
   void append(const std::string& s) { list = curl_slist_append(list, s.c_str()); }
 };
 
-std::string get_url_host(std::string_view raw) {
-  CURLU* u = curl_url();
-  if (!u) return {};
-  std::string copy(raw);
-  std::string out;
-  if (curl_url_set(u, CURLUPART_URL, copy.c_str(), 0) == CURLUE_OK) {
-    char* host = nullptr;
-    if (curl_url_get(u, CURLUPART_HOST, &host, 0) == CURLUE_OK && host) {
-      out = host;
-      curl_free(host);
-    }
-  }
-  curl_url_cleanup(u);
-  return out;
-}
+struct ValidatedUrl {
+  std::string normalized;
+  std::string resolve_entry;
+};
 
-} // namespace
-
-HttpClient::HttpClient(bool allow_local_http) : allow_local_http_(allow_local_http) {
-  ensure_curl_global_init();
-}
-
-std::expected<std::string, std::string> validate_url_policy(std::string_view raw_url,
-                                                            bool allow_local_http) {
+std::expected<ValidatedUrl, std::string> validate_and_resolve_url(std::string_view raw_url,
+                                                                  bool allow_local_http) {
   ensure_curl_global_init();
   CURLU* u = curl_url();
   if (!u) return std::unexpected("curl_url allocation failed");
@@ -301,30 +321,28 @@ std::expected<std::string, std::string> validate_url_policy(std::string_view raw
     h = h.substr(1, h.size() - 2);
   }
 
-  // Literal IPv4 / IPv6 check
   in_addr ip4{};
   if (inet_pton(AF_INET, h.c_str(), &ip4) == 1) {
     uint32_t host_ip = ntohl(ip4.s_addr);
     if (is_disallowed_ipv4(host_ip) && !(allow_local_http && is_loopback_ipv4(host_ip))) {
       return std::unexpected("refusing connection to non-public IPv4 address " + h);
     }
-    return normalized.value_or(copy);
+    return ValidatedUrl{.normalized = normalized.value_or(copy), .resolve_entry = {}};
   }
   in6_addr ip6{};
   if (inet_pton(AF_INET6, h.c_str(), &ip6) == 1) {
     if (is_disallowed_ipv6(ip6) && !(allow_local_http && IN6_IS_ADDR_LOOPBACK(&ip6))) {
       return std::unexpected("refusing connection to non-public IPv6 address " + h);
     }
-    return normalized.value_or(copy);
+    return ValidatedUrl{.normalized = normalized.value_or(copy), .resolve_entry = {}};
   }
 
   std::string hlow = to_lower_ascii(h);
   if (hlow == "localhost" || hlow.ends_with(".local") || hlow.ends_with(".internal")) {
     if (!allow_local_http) return std::unexpected("refusing connection to local hostname '" + h + "'");
-    return normalized.value_or(copy);
+    return ValidatedUrl{.normalized = normalized.value_or(copy), .resolve_entry = {}};
   }
 
-  // Resolve DNS and ensure every returned address is public
   addrinfo hints{};
   hints.ai_socktype = SOCK_STREAM;
   addrinfo* res = nullptr;
@@ -333,17 +351,130 @@ std::expected<std::string, std::string> validate_url_policy(std::string_view raw
   if (gai != 0 || !res) {
     return std::unexpected("DNS resolution failed for " + h + ": " + gai_strerror(gai));
   }
-  bool saw_any = false;
+  std::vector<std::string> ips;
   for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
-    saw_any = true;
     if (!is_allowed_sockaddr(cur->ai_addr, allow_local_http)) {
       ::freeaddrinfo(res);
       return std::unexpected("host '" + h + "' resolved to disallowed private/local IP");
     }
+    char ipbuf[INET6_ADDRSTRLEN]{};
+    if (cur->ai_addr->sa_family == AF_INET) {
+      const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+      if (inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf))) ips.emplace_back(ipbuf);
+    } else if (cur->ai_addr->sa_family == AF_INET6) {
+      const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(cur->ai_addr);
+      if (inet_ntop(AF_INET6, &sin6->sin6_addr, ipbuf, sizeof(ipbuf))) {
+        ips.emplace_back("[" + std::string(ipbuf) + "]");
+      }
+    }
   }
   ::freeaddrinfo(res);
-  if (!saw_any) return std::unexpected("host '" + h + "' returned no IP addresses");
-  return normalized.value_or(copy);
+  if (ips.empty()) return std::unexpected("host '" + h + "' returned no IP addresses");
+  std::string entry = h + ":" + port_str + ":";
+  for (size_t i = 0; i < ips.size() && i < 8; ++i) {
+    if (i > 0) entry.push_back(',');
+    entry += ips[i];
+  }
+  return ValidatedUrl{.normalized = normalized.value_or(copy), .resolve_entry = std::move(entry)};
+}
+
+void apply_common_curl_opts(CURL* h, bool& allow_local, const std::string& url,
+                            const SlistGuard& resolve_list) {
+  curl_easy_reset(h);
+  curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, allow_local ? "http,https" : "https");
+  curl_easy_setopt(h, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+  curl_easy_setopt(h, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+  curl_easy_setopt(h, CURLOPT_USERAGENT, kUserAgent);
+  curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);
+  curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 15L);
+  curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(h, CURLOPT_OPENSOCKETFUNCTION, ssrf_opensocket_cb);
+  curl_easy_setopt(h, CURLOPT_OPENSOCKETDATA, &allow_local);
+  curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+  curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, cancel_xferinfo_cb);
+  if (resolve_list.list) curl_easy_setopt(h, CURLOPT_RESOLVE, resolve_list.list);
+}
+
+std::string get_url_host(std::string_view raw) {
+  CURLU* u = curl_url();
+  if (!u) return {};
+  std::string copy(raw);
+  std::string out;
+  if (curl_url_set(u, CURLUPART_URL, copy.c_str(), 0) == CURLUE_OK) {
+    char* host = nullptr;
+    if (curl_url_get(u, CURLUPART_HOST, &host, 0) == CURLUE_OK && host) {
+      out = host;
+      curl_free(host);
+    }
+  }
+  curl_url_cleanup(u);
+  return out;
+}
+
+} // namespace
+
+void request_net_cancel() { g_net_cancel.store(true, std::memory_order_relaxed); }
+void clear_net_cancel() { g_net_cancel.store(false, std::memory_order_relaxed); }
+bool is_net_cancelled() { return g_net_cancel.load(std::memory_order_relaxed); }
+
+std::expected<void, std::string> check_free_disk_space(const fs::path& dir, uint64_t required_bytes) {
+  std::error_code ec;
+  fs::path probe = dir;
+  while (!probe.empty() && !fs::exists(probe, ec)) {
+    fs::path parent = probe.parent_path();
+    if (parent == probe) break;
+    probe = parent;
+  }
+  if (probe.empty()) return {};
+  struct statvfs sv{};
+  if (::statvfs(probe.c_str(), &sv) != 0) return {};
+  uint64_t avail = static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
+  if (avail < required_bytes) {
+    return std::unexpected("insufficient disk space on " + probe.string() + " (need " +
+                           std::to_string((required_bytes + 1048575ULL) / 1048576ULL) + " MiB, have " +
+                           std::to_string(avail / 1048576ULL) + " MiB)");
+  }
+  return {};
+}
+
+HttpClient::HttpClient(bool allow_local_http) : allow_local_http_(allow_local_http) {
+  ensure_curl_global_init();
+}
+
+HttpClient::~HttpClient() {
+  if (curl_handle_) {
+    curl_easy_cleanup(static_cast<CURL*>(curl_handle_));
+    curl_handle_ = nullptr;
+  }
+}
+
+HttpClient::HttpClient(HttpClient&& other) noexcept
+    : allow_local_http_(other.allow_local_http_),
+      curl_handle_(std::exchange(other.curl_handle_, nullptr)) {}
+
+HttpClient& HttpClient::operator=(HttpClient&& other) noexcept {
+  if (this != &other) {
+    if (curl_handle_) curl_easy_cleanup(static_cast<CURL*>(curl_handle_));
+    allow_local_http_ = other.allow_local_http_;
+    curl_handle_ = std::exchange(other.curl_handle_, nullptr);
+  }
+  return *this;
+}
+
+void* HttpClient::acquire_easy_handle() const {
+  if (!curl_handle_) {
+    ensure_curl_global_init();
+    curl_handle_ = curl_easy_init();
+  }
+  return curl_handle_;
+}
+
+std::expected<std::string, std::string> validate_url_policy(std::string_view raw_url,
+                                                            bool allow_local_http) {
+  auto v = validate_and_resolve_url(raw_url, allow_local_http);
+  if (!v) return std::unexpected(v.error());
+  return std::move(v->normalized);
 }
 
 std::expected<std::string, std::string> resolve_relative_url(std::string_view base_url,
@@ -372,6 +503,49 @@ std::expected<std::string, std::string> HttpClient::validate_url(std::string_vie
   return validate_url_policy(raw_url, allow_local_http_);
 }
 
+std::expected<std::string, std::string> HttpClient::resolve_redirect_url(std::string_view raw_url) const {
+  auto valid = validate_and_resolve_url(raw_url, allow_local_http_);
+  if (!valid) return std::unexpected(valid.error());
+  ValidatedUrl current = std::move(*valid);
+
+  for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+    if (is_net_cancelled()) return std::unexpected("cancelled by user");
+    CURL* h = static_cast<CURL*>(acquire_easy_handle());
+    if (!h) return std::unexpected("curl_easy_init failed");
+
+    HeaderState headers;
+    std::vector<uint8_t> body;
+    BufWriteState wst{&body, 0, false};
+    SlistGuard resolve_list;
+    if (!current.resolve_entry.empty()) resolve_list.append(current.resolve_entry);
+
+    bool allow_local = allow_local_http_;
+    apply_common_curl_opts(h, allow_local, current.normalized, resolve_list);
+    curl_easy_setopt(h, CURLOPT_NOBODY, 1L);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &headers);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, buf_write_cb);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, &wst);
+
+    CURLcode res = curl_easy_perform(h);
+    if (res == CURLE_ABORTED_BY_CALLBACK || is_net_cancelled()) return std::unexpected("cancelled by user");
+    if (res != CURLE_OK) return current.normalized;
+    long status = 0;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+    if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && headers.location) {
+      auto next = resolve_relative_url(current.normalized, *headers.location);
+      if (!next) return std::unexpected(next.error());
+      auto next_ok = validate_and_resolve_url(*next, allow_local_http_);
+      if (!next_ok) return std::unexpected(next_ok.error());
+      current = std::move(*next_ok);
+      continue;
+    }
+    return current.normalized;
+  }
+  return std::unexpected("too many redirects resolving " + std::string(raw_url));
+}
+
 std::expected<FetchResult, std::string> HttpClient::get_bytes(
     std::string_view raw_url,
     std::optional<std::string_view> etag,
@@ -380,25 +554,24 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
     size_t max_bytes,
     bool metadata_only,
     std::optional<std::string_view> gitlab_token) const {
-  auto valid = validate_url(raw_url);
+  auto valid = validate_and_resolve_url(raw_url, allow_local_http_);
   if (!valid) return std::unexpected(valid.error());
-  std::string current = *valid;
-  std::string initial_host = to_lower_ascii(get_url_host(current));
+  ValidatedUrl current = std::move(*valid);
+  std::string initial_host = to_lower_ascii(get_url_host(current.normalized));
   bool head = metadata_only;
 
   for (int hop = 0; hop <= kMaxRedirects; ++hop) {
-    CurlHandle curl;
-    if (!curl.h) return std::unexpected("curl_easy_init failed");
+    if (is_net_cancelled()) return std::unexpected("cancelled by user");
+    CURL* h = static_cast<CURL*>(acquire_easy_handle());
+    if (!h) return std::unexpected("curl_easy_init failed");
 
     HeaderState headers;
     std::vector<uint8_t> body;
     BufWriteState wst{&body, metadata_only ? 0 : max_bytes, false};
-    if (head) curl_easy_setopt(curl.h, CURLOPT_NOBODY, 1L);
-    else if (metadata_only) curl_easy_setopt(curl.h, CURLOPT_RANGE, "0-0");
     SlistGuard slist;
     if (accept && !accept->empty()) slist.append("Accept: " + std::string(*accept));
     if (etag && !etag->empty()) slist.append("If-None-Match: " + std::string(*etag));
-    std::string cur_host = to_lower_ascii(get_url_host(current));
+    std::string cur_host = to_lower_ascii(get_url_host(current.normalized));
     if (github_token && !github_token->empty() && cur_host == "api.github.com") {
       slist.append("Authorization: Bearer " + std::string(*github_token));
     }
@@ -406,33 +579,46 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
       slist.append("PRIVATE-TOKEN: " + std::string(*gitlab_token));
     }
 
-    bool allow_local = allow_local_http_;
-    curl_easy_setopt(curl.h, CURLOPT_URL, current.c_str());
-    curl_easy_setopt(curl.h, CURLOPT_PROTOCOLS_STR, allow_local ? "http,https" : "https");
-    curl_easy_setopt(curl.h, CURLOPT_USERAGENT, kUserAgent);
-    curl_easy_setopt(curl.h, CURLOPT_FOLLOWLOCATION, 0L);
-    curl_easy_setopt(curl.h, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(curl.h, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl.h, CURLOPT_TIMEOUT, 60L);
-    curl_easy_setopt(curl.h, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl.h, CURLOPT_OPENSOCKETFUNCTION, ssrf_opensocket_cb);
-    curl_easy_setopt(curl.h, CURLOPT_OPENSOCKETDATA, &allow_local);
-    curl_easy_setopt(curl.h, CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(curl.h, CURLOPT_HEADERDATA, &headers);
-    curl_easy_setopt(curl.h, CURLOPT_WRITEFUNCTION, buf_write_cb);
-    curl_easy_setopt(curl.h, CURLOPT_WRITEDATA, &wst);
-    if (slist.list) curl_easy_setopt(curl.h, CURLOPT_HTTPHEADER, slist.list);
+    SlistGuard resolve_list;
+    if (!current.resolve_entry.empty()) resolve_list.append(current.resolve_entry);
 
-    CURLcode res = curl_easy_perform(curl.h);
-    // For a GET fallback, stop on the first body chunk even if Range was ignored.
-    if (metadata_only && wst.exceeded && res == CURLE_WRITE_ERROR) res = CURLE_OK;
-    else if (wst.exceeded) return std::unexpected("response exceeded byte limit fetching " + current);
-    if (res != CURLE_OK) {
-      return std::unexpected("network error fetching " + current + ": " + curl_easy_strerror(res));
+    CURLcode res = CURLE_OK;
+    long status = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      headers = HeaderState{};
+      body.clear();
+      wst = BufWriteState{&body, metadata_only ? 0 : max_bytes, false};
+      bool allow_local = allow_local_http_;
+      apply_common_curl_opts(h, allow_local, current.normalized, resolve_list);
+      if (head) curl_easy_setopt(h, CURLOPT_NOBODY, 1L);
+      else if (metadata_only) curl_easy_setopt(h, CURLOPT_RANGE, "0-0");
+      curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
+      curl_easy_setopt(h, CURLOPT_TIMEOUT, 60L);
+      curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, header_cb);
+      curl_easy_setopt(h, CURLOPT_HEADERDATA, &headers);
+      curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, buf_write_cb);
+      curl_easy_setopt(h, CURLOPT_WRITEDATA, &wst);
+      if (slist.list) curl_easy_setopt(h, CURLOPT_HTTPHEADER, slist.list);
+
+      res = curl_easy_perform(h);
+      if (res == CURLE_ABORTED_BY_CALLBACK || is_net_cancelled()) {
+        return std::unexpected("cancelled by user");
+      }
+      if (metadata_only && wst.exceeded && res == CURLE_WRITE_ERROR) res = CURLE_OK;
+      curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+      if (attempt < 2 && ((res != CURLE_OK && is_transient_curl_error(res)) ||
+                          (res == CURLE_OK && is_transient_http_status(status)))) {
+        if (!sleep_backoff_ms(attempt == 0 ? 400 : 1200)) return std::unexpected("cancelled by user");
+        continue;
+      }
+      break;
     }
 
-    long status = 0;
-    curl_easy_getinfo(curl.h, CURLINFO_RESPONSE_CODE, &status);
+    if (wst.exceeded && !metadata_only) return std::unexpected("response exceeded byte limit fetching " + current.normalized);
+    if (res != CURLE_OK) {
+      return std::unexpected("network error fetching " + current.normalized + ": " + curl_easy_strerror(res));
+    }
+
     if (head && (status == 405 || status == 501 ||
                  (status == 200 && !headers.etag && !headers.last_modified))) {
       head = false;
@@ -440,20 +626,20 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
       continue;
     }
     if (status == 304) {
-      return FetchResult{.not_modified = true, .final_url = current};
+      return FetchResult{.not_modified = true, .final_url = current.normalized};
     }
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
       if (!headers.location) return std::unexpected("redirect missing Location header");
-      auto next = resolve_relative_url(current, *headers.location);
+      auto next = resolve_relative_url(current.normalized, *headers.location);
       if (!next) return std::unexpected(next.error());
-      auto next_ok = validate_url(*next);
+      auto next_ok = validate_and_resolve_url(*next, allow_local_http_);
       if (!next_ok) return std::unexpected(next_ok.error());
-      current = *next_ok;
+      current = std::move(*next_ok);
       continue;
     }
     if (status < 200 || status >= 300) {
       if ((status == 403 || status == 429) && headers.ratelimit_remaining && *headers.ratelimit_remaining == "0") {
-        bool is_github = (get_url_host(current) == "api.github.com");
+        bool is_github = (get_url_host(current.normalized) == "api.github.com");
         std::string msg = is_github ? "GitHub API rate limit reached" : "API rate limit reached";
         std::string detail;
         if (headers.ratelimit_reset) {
@@ -463,19 +649,19 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
         }
         if (is_github) {
           if (!detail.empty()) detail += "; ";
-          detail += "set GITHUB_TOKEN to raise limit";
+          detail += "configure GitHub token in Settings or GITHUB_TOKEN";
         }
         if (!detail.empty()) msg += " (" + detail + ")";
         return std::unexpected(std::move(msg));
       }
-      return std::unexpected("HTTP " + std::to_string(status) + " fetching " + current);
+      return std::unexpected("HTTP " + std::to_string(status) + " fetching " + current.normalized);
     }
 
     return FetchResult{
         .not_modified = false,
         .body = std::move(body),
         .etag = std::move(headers.etag),
-        .final_url = current,
+        .final_url = current.normalized,
         .last_modified = std::move(headers.last_modified),
     };
   }
@@ -483,54 +669,68 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
 }
 
 std::expected<std::optional<std::vector<uint8_t>>, std::string>
-HttpClient::get_range(std::string_view raw_url, uint64_t start, uint64_t end_inclusive) const {
+HttpClient::get_range(std::string_view raw_url,
+                      uint64_t start,
+                      uint64_t end_inclusive,
+                      std::string* out_final_url) const {
   if (end_inclusive < start) return std::unexpected("invalid byte range");
   uint64_t expected_len = end_inclusive - start + 1;
   if (expected_len > 64ULL * 1024ULL * 1024ULL) return std::unexpected("range request too large");
 
-  auto valid = validate_url(raw_url);
+  auto valid = validate_and_resolve_url(raw_url, allow_local_http_);
   if (!valid) return std::unexpected(valid.error());
-  std::string current = *valid;
+  ValidatedUrl current = std::move(*valid);
   std::string range_hdr = "Range: bytes=" + std::to_string(start) + "-" + std::to_string(end_inclusive);
 
   for (int hop = 0; hop <= kMaxRedirects; ++hop) {
-    CurlHandle curl;
-    if (!curl.h) return std::unexpected("curl_easy_init failed");
+    if (is_net_cancelled()) return std::unexpected("cancelled by user");
+    CURL* h = static_cast<CURL*>(acquire_easy_handle());
+    if (!h) return std::unexpected("curl_easy_init failed");
 
     HeaderState headers;
     std::vector<uint8_t> body;
-    body.reserve(static_cast<size_t>(expected_len));
-    BufWriteState wst{&body, static_cast<size_t>(expected_len), false};
     SlistGuard slist;
     slist.append(range_hdr);
+    SlistGuard resolve_list;
+    if (!current.resolve_entry.empty()) resolve_list.append(current.resolve_entry);
 
-    bool allow_local = allow_local_http_;
-    curl_easy_setopt(curl.h, CURLOPT_URL, current.c_str());
-    curl_easy_setopt(curl.h, CURLOPT_PROTOCOLS_STR, allow_local ? "http,https" : "https");
-    curl_easy_setopt(curl.h, CURLOPT_USERAGENT, kUserAgent);
-    curl_easy_setopt(curl.h, CURLOPT_FOLLOWLOCATION, 0L);
-    curl_easy_setopt(curl.h, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl.h, CURLOPT_TIMEOUT, 120L);
-    curl_easy_setopt(curl.h, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl.h, CURLOPT_OPENSOCKETFUNCTION, ssrf_opensocket_cb);
-    curl_easy_setopt(curl.h, CURLOPT_OPENSOCKETDATA, &allow_local);
-    curl_easy_setopt(curl.h, CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(curl.h, CURLOPT_HEADERDATA, &headers);
-    curl_easy_setopt(curl.h, CURLOPT_WRITEFUNCTION, buf_write_cb);
-    curl_easy_setopt(curl.h, CURLOPT_WRITEDATA, &wst);
-    curl_easy_setopt(curl.h, CURLOPT_HTTPHEADER, slist.list);
-
-    CURLcode res = curl_easy_perform(curl.h);
+    CURLcode res = CURLE_OK;
     long status = 0;
-    curl_easy_getinfo(curl.h, CURLINFO_RESPONSE_CODE, &status);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      headers = HeaderState{};
+      body.clear();
+      body.reserve(static_cast<size_t>(expected_len));
+      BufWriteState wst{&body, static_cast<size_t>(expected_len), false};
+      bool allow_local = allow_local_http_;
+      apply_common_curl_opts(h, allow_local, current.normalized, resolve_list);
+      curl_easy_setopt(h, CURLOPT_TIMEOUT, 120L);
+      curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, header_cb);
+      curl_easy_setopt(h, CURLOPT_HEADERDATA, &headers);
+      curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, buf_write_cb);
+      curl_easy_setopt(h, CURLOPT_WRITEDATA, &wst);
+      curl_easy_setopt(h, CURLOPT_HTTPHEADER, slist.list);
+
+      res = curl_easy_perform(h);
+      if (res == CURLE_ABORTED_BY_CALLBACK || is_net_cancelled()) {
+        return std::unexpected("cancelled by user");
+      }
+      curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+      if (attempt < 2 && ((res != CURLE_OK && is_transient_curl_error(res)) ||
+                          (res == CURLE_OK && is_transient_http_status(status)))) {
+        if (!sleep_backoff_ms(attempt == 0 ? 400 : 1200)) return std::unexpected("cancelled by user");
+        continue;
+      }
+      break;
+    }
+
     if (status == 200) return std::optional<std::vector<uint8_t>>{std::nullopt};
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
       if (!headers.location) return std::unexpected("redirect missing Location header");
-      auto next = resolve_relative_url(current, *headers.location);
+      auto next = resolve_relative_url(current.normalized, *headers.location);
       if (!next) return std::unexpected(next.error());
-      auto next_ok = validate_url(*next);
+      auto next_ok = validate_and_resolve_url(*next, allow_local_http_);
       if (!next_ok) return std::unexpected(next_ok.error());
-      current = *next_ok;
+      current = std::move(*next_ok);
       continue;
     }
     if (res != CURLE_OK) {
@@ -539,6 +739,7 @@ HttpClient::get_range(std::string_view raw_url, uint64_t start, uint64_t end_inc
     if (status != 206 || body.size() != expected_len) {
       return std::unexpected("unexpected HTTP " + std::to_string(status) + " or length for range request");
     }
+    if (out_final_url) *out_final_url = current.normalized;
     return std::optional<std::vector<uint8_t>>{std::move(body)};
   }
   return std::unexpected("too many redirects on range request");
@@ -548,93 +749,214 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
     std::string_view raw_url,
     const fs::path& dest_path,
     uint64_t max_bytes,
-    const ProgressCallback& on_progress) const {
-  auto valid = validate_url(raw_url);
+    const ProgressCallback& on_progress,
+    uint32_t hash_flags) const {
+  auto valid = validate_and_resolve_url(raw_url, allow_local_http_);
   if (!valid) return std::unexpected(valid.error());
-  std::string current = *valid;
+  ValidatedUrl current = std::move(*valid);
 
   for (int hop = 0; hop <= kMaxRedirects; ++hop) {
-    CurlHandle curl;
-    if (!curl.h) return std::unexpected("curl_easy_init failed");
+    if (is_net_cancelled()) return std::unexpected("cancelled by user");
+    CURL* h = static_cast<CURL*>(acquire_easy_handle());
+    if (!h) return std::unexpected("curl_easy_init failed");
 
-    std::ofstream out(dest_path, std::ios::binary | std::ios::trunc);
-    if (!out) return std::unexpected("failed to open temp download file " + dest_path.string());
+    bool need_256 = (hash_flags & kHashSha256) != 0;
+    bool need_1 = (hash_flags & kHashSha1) != 0;
+    bool need_512 = (hash_flags & kHashSha512) != 0;
 
-    EVP_MD_CTX* sha256_ctx = EVP_MD_CTX_new();
-    EVP_MD_CTX* sha1_ctx = EVP_MD_CTX_new();
-    EVP_MD_CTX* sha512_ctx = EVP_MD_CTX_new();
-    if (!sha256_ctx || !sha1_ctx || !sha512_ctx) {
-      if (sha256_ctx) EVP_MD_CTX_free(sha256_ctx);
-      if (sha1_ctx) EVP_MD_CTX_free(sha1_ctx);
-      if (sha512_ctx) EVP_MD_CTX_free(sha512_ctx);
+    struct HashCtxGuard {
+      EVP_MD_CTX* s256 = nullptr;
+      EVP_MD_CTX* s1 = nullptr;
+      EVP_MD_CTX* s512 = nullptr;
+      ~HashCtxGuard() {
+        if (s256) EVP_MD_CTX_free(s256);
+        if (s1) EVP_MD_CTX_free(s1);
+        if (s512) EVP_MD_CTX_free(s512);
+      }
+      bool reset(bool n256, bool n1, bool n512) {
+        if (n256) {
+          if (!s256) s256 = EVP_MD_CTX_new();
+          if (!s256 || EVP_DigestInit_ex(s256, EVP_sha256(), nullptr) != 1) return false;
+        }
+        if (n1) {
+          if (!s1) s1 = EVP_MD_CTX_new();
+          if (!s1 || EVP_DigestInit_ex(s1, EVP_sha1(), nullptr) != 1) return false;
+        }
+        if (n512) {
+          if (!s512) s512 = EVP_MD_CTX_new();
+          if (!s512 || EVP_DigestInit_ex(s512, EVP_sha512(), nullptr) != 1) return false;
+        }
+        return true;
+      }
+    } ctx;
+
+    if (!ctx.reset(need_256, need_1, need_512)) {
       return std::unexpected("failed to initialize digest context");
     }
-    EVP_DigestInit_ex(sha256_ctx, EVP_sha256(), nullptr);
-    EVP_DigestInit_ex(sha1_ctx, EVP_sha1(), nullptr);
-    EVP_DigestInit_ex(sha512_ctx, EVP_sha512(), nullptr);
 
-    HeaderState headers;
-    FileWriteState wst{&out, sha256_ctx, sha1_ctx, sha512_ctx, 0, max_bytes, false, false, &headers, &on_progress};
+    SlistGuard resolve_list;
+    if (!current.resolve_entry.empty()) resolve_list.append(current.resolve_entry);
 
-    bool allow_local = allow_local_http_;
-    curl_easy_setopt(curl.h, CURLOPT_URL, current.c_str());
-    curl_easy_setopt(curl.h, CURLOPT_PROTOCOLS_STR, allow_local ? "http,https" : "https");
-    curl_easy_setopt(curl.h, CURLOPT_USERAGENT, kUserAgent);
-    curl_easy_setopt(curl.h, CURLOPT_FOLLOWLOCATION, 0L);
-    curl_easy_setopt(curl.h, CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(curl.h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-    curl_easy_setopt(curl.h, CURLOPT_LOW_SPEED_TIME, 60L);
-    curl_easy_setopt(curl.h, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl.h, CURLOPT_OPENSOCKETFUNCTION, ssrf_opensocket_cb);
-    curl_easy_setopt(curl.h, CURLOPT_OPENSOCKETDATA, &allow_local);
-    curl_easy_setopt(curl.h, CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(curl.h, CURLOPT_HEADERDATA, &headers);
-    curl_easy_setopt(curl.h, CURLOPT_WRITEFUNCTION, file_write_cb);
-    curl_easy_setopt(curl.h, CURLOPT_WRITEDATA, &wst);
+    uint64_t written_total = 0;
+    uint64_t total_expected = 0;
+    std::optional<std::string> resume_validator;
+    std::optional<std::string> final_etag;
+    bool redirected = false;
+    std::optional<std::string> redirect_loc;
 
-    CURLcode res = curl_easy_perform(curl.h);
-    out.flush();
-    out.close();
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      if (is_net_cancelled()) return std::unexpected("cancelled by user");
+      bool resuming = (attempt > 0 && written_total > 0);
+      std::ofstream out;
+      if (resuming) {
+        out.open(dest_path, std::ios::binary | std::ios::in | std::ios::out);
+        if (out) out.seekp(static_cast<std::streamoff>(written_total));
+      } else {
+        out.open(dest_path, std::ios::binary | std::ios::trunc);
+      }
+      if (!out) return std::unexpected("failed to open temp download file " + dest_path.string());
 
-    long status = 0;
-    curl_easy_getinfo(curl.h, CURLINFO_RESPONSE_CODE, &status);
+      HeaderState headers;
+      SlistGuard req_headers;
+      if (resuming) {
+        req_headers.append("Range: bytes=" + std::to_string(written_total) + "-");
+        if (resume_validator) req_headers.append("If-Range: " + *resume_validator);
+      }
 
-    uint8_t d256[EVP_MAX_MD_SIZE], d1[EVP_MAX_MD_SIZE], d512[EVP_MAX_MD_SIZE];
-    unsigned int l256 = 0, l1 = 0, l512 = 0;
-    EVP_DigestFinal_ex(sha256_ctx, d256, &l256);
-    EVP_DigestFinal_ex(sha1_ctx, d1, &l1);
-    EVP_DigestFinal_ex(sha512_ctx, d512, &l512);
-    EVP_MD_CTX_free(sha256_ctx);
-    EVP_MD_CTX_free(sha1_ctx);
-    EVP_MD_CTX_free(sha512_ctx);
+      FileWriteState wst{&out, ctx.s256, ctx.s1, ctx.s512, written_total, max_bytes,
+                         total_expected, false, false, false, &headers, &on_progress};
+      struct ResumeCheckState {
+        FileWriteState* wst = nullptr;
+        HeaderState* headers = nullptr;
+        HashCtxGuard* ctx = nullptr;
+        std::ofstream* out = nullptr;
+        const fs::path* dest_path = nullptr;
+        bool resuming = false;
+        bool checked = false;
+        bool need_256 = false;
+        bool need_1 = false;
+        bool need_512 = false;
+        CURL* h = nullptr;
+      } rchk{&wst, &headers, &ctx, &out, &dest_path, resuming, false, need_256, need_1, need_512, h};
 
-    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-      if (!headers.location) return std::unexpected("redirect missing Location header");
-      auto next = resolve_relative_url(current, *headers.location);
+      auto smart_write_cb = +[](char* ptr, size_t size, size_t nmemb, void* userdata) -> size_t {
+        auto* rc = static_cast<ResumeCheckState*>(userdata);
+        if (!rc->checked) {
+          rc->checked = true;
+          long code = 0;
+          curl_easy_getinfo(rc->h, CURLINFO_RESPONSE_CODE, &code);
+          if (code != 200 && !(rc->resuming && code == 206)) {
+            rc->wst->discard_body = true;
+            return size * nmemb;
+          }
+          if (rc->resuming && code == 200) {
+            rc->out->close();
+            rc->out->open(*rc->dest_path, std::ios::binary | std::ios::trunc);
+            if (!(*rc->out)) { rc->wst->io_err = true; return 0; }
+            if (!rc->ctx->reset(rc->need_256, rc->need_1, rc->need_512)) { rc->wst->io_err = true; return 0; }
+            rc->wst->written = 0;
+            rc->wst->total_expected = rc->headers->content_length.value_or(0);
+          } else if (rc->resuming && code == 206) {
+            if (rc->wst->total_expected == 0 && rc->headers->content_length) {
+              rc->wst->total_expected = rc->wst->written + *rc->headers->content_length;
+            }
+          } else if (!rc->resuming && code == 200 && rc->headers->content_length) {
+            rc->wst->total_expected = *rc->headers->content_length;
+          }
+        }
+        return file_write_cb(ptr, size, nmemb, rc->wst);
+      };
+
+      bool allow_local = allow_local_http_;
+      apply_common_curl_opts(h, allow_local, current.normalized, resolve_list);
+      curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+      curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 60L);
+      curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, header_cb);
+      curl_easy_setopt(h, CURLOPT_HEADERDATA, &headers);
+      curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, smart_write_cb);
+      curl_easy_setopt(h, CURLOPT_WRITEDATA, &rchk);
+      if (req_headers.list) curl_easy_setopt(h, CURLOPT_HTTPHEADER, req_headers.list);
+
+      CURLcode res = curl_easy_perform(h);
+      out.flush();
+      out.close();
+
+      if (res == CURLE_ABORTED_BY_CALLBACK || is_net_cancelled()) {
+        return std::unexpected("cancelled by user");
+      }
+
+      long status = 0;
+      curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+
+      if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+        redirected = true;
+        redirect_loc = headers.location;
+        break;
+      }
+
+      written_total = wst.written;
+      if (wst.total_expected > 0) total_expected = wst.total_expected;
+      if (!resuming) {
+        if (headers.etag) {
+          final_etag = headers.etag;
+          resume_validator = headers.etag;
+        } else if (headers.last_modified) {
+          resume_validator = headers.last_modified;
+        }
+      }
+
+      if (wst.exceeded) return std::unexpected("download exceeded maximum byte limit");
+      if (wst.io_err || !out) return std::unexpected("disk write error during download");
+
+      if (attempt < 3 && ((res != CURLE_OK && is_transient_curl_error(res)) ||
+                          (res == CURLE_OK && is_transient_http_status(status)))) {
+        if (!sleep_backoff_ms(attempt == 0 ? 500 : (attempt == 1 ? 1500 : 3000))) {
+          return std::unexpected("cancelled by user");
+        }
+        continue;
+      }
+
+      if (res != CURLE_OK) {
+        return std::unexpected("download failed for " + current.normalized + ": " + curl_easy_strerror(res));
+      }
+      if (status != 200 && !(resuming && status == 206)) {
+        return std::unexpected("HTTP " + std::to_string(status) + " downloading " + current.normalized);
+      }
+
+      DownloadSummary out_sum;
+      out_sum.bytes = written_total;
+      out_sum.final_url = current.normalized;
+      out_sum.etag = std::move(final_etag);
+      if (ctx.s256) {
+        uint8_t d[EVP_MAX_MD_SIZE];
+        unsigned int l = 0;
+        EVP_DigestFinal_ex(ctx.s256, d, &l);
+        out_sum.sha256 = hex_encode(std::span<const uint8_t>(d, l));
+      }
+      if (ctx.s1) {
+        uint8_t d[EVP_MAX_MD_SIZE];
+        unsigned int l = 0;
+        EVP_DigestFinal_ex(ctx.s1, d, &l);
+        out_sum.sha1 = hex_encode(std::span<const uint8_t>(d, l));
+      }
+      if (ctx.s512) {
+        uint8_t d[EVP_MAX_MD_SIZE];
+        unsigned int l = 0;
+        EVP_DigestFinal_ex(ctx.s512, d, &l);
+        out_sum.sha512 = hex_encode(std::span<const uint8_t>(d, l));
+      }
+      return out_sum;
+    }
+
+    if (redirected) {
+      if (!redirect_loc) return std::unexpected("redirect missing Location header");
+      auto next = resolve_relative_url(current.normalized, *redirect_loc);
       if (!next) return std::unexpected(next.error());
-      auto next_ok = validate_url(*next);
+      auto next_ok = validate_and_resolve_url(*next, allow_local_http_);
       if (!next_ok) return std::unexpected(next_ok.error());
-      current = *next_ok;
+      current = std::move(*next_ok);
       continue;
     }
-
-    if (wst.exceeded) return std::unexpected("download exceeded maximum byte limit");
-    if (wst.io_err || !out) return std::unexpected("disk write error during download");
-    if (res != CURLE_OK) {
-      return std::unexpected("download failed for " + current + ": " + curl_easy_strerror(res));
-    }
-    if (status != 200) {
-      return std::unexpected("HTTP " + std::to_string(status) + " downloading " + current);
-    }
-
-    return DownloadSummary{
-        .bytes = wst.written,
-        .sha256 = hex_encode(std::span<const uint8_t>(d256, l256)),
-        .sha1 = hex_encode(std::span<const uint8_t>(d1, l1)),
-        .sha512 = hex_encode(std::span<const uint8_t>(d512, l512)),
-        .final_url = current,
-        .etag = std::move(headers.etag),
-    };
   }
   return std::unexpected("too many redirects downloading " + std::string(raw_url));
 }

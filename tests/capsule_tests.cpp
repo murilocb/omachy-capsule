@@ -1410,6 +1410,202 @@ TEST_CASE(v060_tokens_electron_yml_catalog_pin_sandbox_and_side_by_side) {
   }
 }
 
+TEST_CASE(v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon) {
+  TempDir tmp;
+  Paths p = Paths::in_dir(tmp.path);
+  EXPECT(p.ensure_dirs().has_value());
+  fs::create_directories(p.default_appimages_dir);
+
+  fs::path rtd = tmp.path / "runtime";
+  fs::create_directories(rtd / "hypr");
+  fs::create_directories(rtd / "pulse");
+  fs::create_directories(rtd / "gnupg");
+  fs::create_directories(rtd / "keyring");
+  { std::ofstream f(rtd / "wayland-1"); }
+  { std::ofstream f(rtd / "pipewire-0"); }
+  { std::ofstream f(rtd / "pulse" / "native"); }
+  { std::ofstream f(rtd / "bus"); }
+  { std::ofstream f(rtd / "hypr" / "socket"); }
+  fs::path proxy_sock = tmp.path / "dbus-proxy.sock";
+  { std::ofstream f(proxy_sock); }
+
+  std::map<std::string, std::string> host_env = {
+      {"XDG_RUNTIME_DIR", rtd.string()},
+      {"WAYLAND_DISPLAY", "wayland-1"},
+      {"LANG", "en_US.UTF-8"},
+      {"GH_TOKEN", "ghp_must_not_leak"},
+      {"GITHUB_TOKEN", "ghp_must_not_leak_2"},
+      {"HYPRLAND_INSTANCE_SIGNATURE", "secret_hypr_sig"},
+      {"SSH_AUTH_SOCK", "/tmp/ssh-agent.sock"},
+      {"DBUS_SESSION_BUS_ADDRESS", "unix:path=" + (rtd / "bus").string()},
+  };
+  BwrapLaunchOptions bopts{
+      .bwrap_bin = "/usr/bin/bwrap",
+      .app_path = tmp.path / "demo.AppImage",
+      .sandbox_home = tmp.path / "sbhome",
+      .host_home = p.home_dir,
+      .allow_net = false,
+      .strict_dev = true,
+      .extra_env = {{"APP_CUSTOM", "yes"}},
+      .wayland_hint = "wayland",
+      .dbus_proxy_socket = proxy_sock,
+      .host_env_override = &host_env,
+  };
+  auto argv = build_bwrap_argv(bopts);
+  auto has_arg = [&](std::string_view a) {
+    return std::find(argv.begin(), argv.end(), a) != argv.end();
+  };
+  auto has_pair = [&](std::string_view a, std::string_view b) {
+    for (size_t i = 0; i + 1 < argv.size(); ++i) {
+      if (argv[i] == a && argv[i + 1] == b) return true;
+    }
+    return false;
+  };
+  EXPECT(has_arg("--unshare-pid"));
+  EXPECT(has_arg("--unshare-ipc"));
+  EXPECT(has_arg("--unshare-uts"));
+  EXPECT(has_arg("--unshare-cgroup-try"));
+  EXPECT(has_arg("--new-session"));
+  EXPECT(has_pair("--cap-drop", "ALL"));
+  EXPECT(has_arg("--clearenv"));
+  EXPECT(has_arg("--unshare-net"));
+  EXPECT(has_pair("--tmpfs", rtd.string()));
+  EXPECT(!has_pair("--bind", rtd.string()));
+  EXPECT(has_pair("--bind", (rtd / "wayland-1").string()));
+  EXPECT(has_pair("--bind", (rtd / "pipewire-0").string()));
+  EXPECT(has_pair("--bind", proxy_sock.string()));
+  EXPECT(!has_arg("GH_TOKEN"));
+  EXPECT(!has_arg("ghp_must_not_leak"));
+  EXPECT(!has_arg("GITHUB_TOKEN"));
+  EXPECT(!has_arg("HYPRLAND_INSTANCE_SIGNATURE"));
+  EXPECT(!has_arg("SSH_AUTH_SOCK"));
+  EXPECT(has_pair("--setenv", "APP_CUSTOM"));
+  EXPECT(has_pair("--setenv", "WAYLAND_DISPLAY"));
+  EXPECT(has_pair("--setenv", "DBUS_SESSION_BUS_ADDRESS"));
+
+  EXPECT(parse_generic_electron_yml_url("provider: generic\nurl: https://data.trezor.io/suite/releases/desktop/latest\n")
+         == "https://data.trezor.io/suite/releases/desktop/latest");
+  EXPECT(!parse_generic_electron_yml_url("provider: generic\nurl: http://insecure.example.com\n").has_value());
+  EXPECT(check_free_disk_space(tmp.path, 1024).has_value());
+  EXPECT(!check_free_disk_space(tmp.path, UINT64_MAX / 2).has_value());
+
+  constexpr size_t kBs = 2048;
+  std::vector<uint8_t> target_data(kBs * 4);
+  for (size_t i = 0; i < target_data.size(); ++i) {
+    target_data[i] = static_cast<uint8_t>((((i * 73) ^ ((i >> 8) * 31)) + 19) & 0xFF);
+  }
+  std::vector<uint8_t> shifted_seed(37, 0xEE);
+  shifted_seed.insert(shifted_seed.end(), target_data.begin(), target_data.end());
+  for (size_t i = 37 + kBs * 2; i < 37 + kBs * 3; ++i) shifted_seed[i] ^= 0x3Cu;
+
+  int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT(srv_fd >= 0);
+  int opt = 1;
+  ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  EXPECT(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+  socklen_t alen = sizeof(addr);
+  EXPECT(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+  uint16_t port = ntohs(addr.sin_port);
+  EXPECT(::listen(srv_fd, 4) == 0);
+
+  std::string target_sha1 = sha1_bytes(target_data);
+  std::string base_url = "http://127.0.0.1:" + std::to_string(port) + "/";
+  std::string hdr = "zsync: 0.6.2\nFilename: app.AppImage\nBlocksize: " + std::to_string(kBs) +
+                    "\nLength: " + std::to_string(target_data.size()) +
+                    "\nHash-Lengths: 1,2,8\nURL: " + base_url + "app.AppImage\nSHA-1: " + target_sha1 + "\n\n";
+  std::vector<uint8_t> ctrl_raw(hdr.begin(), hdr.end());
+  for (size_t blk = 0; blk < 4; ++blk) {
+    std::span<const uint8_t> sp(target_data.data() + blk * kBs, kBs);
+    uint32_t rs = zsync_rsum(sp, 2);
+    ctrl_raw.push_back(static_cast<uint8_t>((rs >> 8) & 0xFF));
+    ctrl_raw.push_back(static_cast<uint8_t>(rs & 0xFF));
+    auto h = md4(sp);
+    ctrl_raw.insert(ctrl_raw.end(), h.begin(), h.begin() + 8);
+  }
+  std::thread server([srv_fd, target_data]() {
+    int cfd = ::accept(srv_fd, nullptr, nullptr);
+    if (cfd >= 0) {
+      std::string req;
+      char buf[1024];
+      while (req.find("\r\n\r\n") == std::string::npos) {
+        ssize_t n = ::read(cfd, buf, sizeof(buf));
+        if (n <= 0) break;
+        req.append(buf, static_cast<size_t>(n));
+      }
+      size_t rpos = to_lower_ascii(req).find("range: bytes=");
+      if (rpos != std::string::npos) {
+        size_t eol = req.find("\r\n", rpos);
+        std::string spec = req.substr(rpos + 13, eol - (rpos + 13));
+        size_t dash = spec.find('-');
+        size_t s = std::stoull(spec.substr(0, dash));
+        size_t e = std::stoull(spec.substr(dash + 1));
+        size_t len = e - s + 1;
+        std::string resp = "HTTP/1.1 206 Partial Content\r\nContent-Length: " + std::to_string(len) +
+                           "\r\nContent-Range: bytes " + std::to_string(s) + "-" + std::to_string(e) + "/" +
+                           std::to_string(target_data.size()) + "\r\nConnection: close\r\n\r\n";
+        (void)::write(cfd, resp.data(), resp.size());
+        (void)::write(cfd, target_data.data() + s, len);
+      }
+      ::close(cfd);
+    }
+    ::close(srv_fd);
+  });
+
+  fs::path seed_path = tmp.path / "shifted_seed.AppImage";
+  fs::path dest_path = tmp.path / "shifted_dest.AppImage";
+  {
+    std::ofstream sf(seed_path, std::ios::binary);
+    sf.write(reinterpret_cast<const char*>(shifted_seed.data()), static_cast<std::streamsize>(shifted_seed.size()));
+  }
+  auto ctrl = parse_zsync(ctrl_raw, base_url + "app.AppImage.zsync");
+  EXPECT(ctrl.has_value());
+  HttpClient client(true);
+  auto report = download_with_zsync(client, *ctrl, seed_path, dest_path, nullptr);
+  server.join();
+  EXPECT(report.has_value() && report->used_delta && report->reused_bytes == kBs * 3 && report->downloaded_bytes == kBs);
+
+  auto db = Database::open(p.db_path()).value();
+  std::vector<CatalogRow> crows = {
+      {.name = "Obsidian", .description = "Markdown notes", .categories = "Office",
+       .github = "obsidianmd/obsidian-releases", .install_target = "github:obsidianmd/obsidian-releases"},
+      {.name = "MyObsidianSync", .description = "Sync helper", .categories = "Utility",
+       .github = "acme/obs-sync", .install_target = "github:acme/obs-sync"},
+      {.name = "Blender", .description = "3D creation suite", .categories = "Graphics",
+       .github = "blender/blender", .install_target = "github:blender/blender"},
+  };
+  EXPECT(db.replace_catalog_entries(crows, 123456).has_value());
+  EXPECT(db.catalog_synced_mtime() == 123456);
+  auto fts_hits = db.search_catalog_index("obsid", 10).value();
+  EXPECT(fts_hits.size() == 2 && fts_hits[0].name == "Obsidian");
+
+  fs::path a1 = p.default_appimages_dir / "Alpha.AppImage";
+  fs::path a2 = p.default_appimages_dir / "Beta.AppImage";
+  write_synthetic_elf64(a1, {65, 73, 2}, "DWARFS01a1", std::nullopt);
+  write_synthetic_elf64(a2, {65, 73, 2}, "DWARFS01a2", std::nullopt);
+  auto srep = sync_library(p, db, false).value();
+  EXPECT(srep.added.size() == 2);
+  EXPECT(db.record_launch("alpha").has_value());
+  EXPECT(db.record_launch("alpha").has_value());
+  auto loaded = db.get_app("alpha").value().value();
+  EXPECT(loaded.launch_count == 2 && loaded.last_launched_at.has_value());
+
+  { std::ofstream f(p.default_appimages_dir / ".capsule-dl-orphan"); f << "x"; }
+  fs::create_directories(p.state_dir / "sandboxes" / "ghost-app");
+  auto doc = run_doctor(p, db, true).value();
+  EXPECT(!fs::exists(p.default_appimages_dir / ".capsule-dl-orphan"));
+  EXPECT(!fs::exists(p.state_dir / "sandboxes" / "ghost-app"));
+  EXPECT(doc.fixed_count >= 2);
+
+  auto d1 = install_systemd_daemon(p, db, true).value();
+  EXPECT(d1.check_service_installed && d1.check_timer_installed && d1.watch_service_installed);
+  auto d2 = uninstall_systemd_daemon(p, db).value();
+  EXPECT(!d2.check_service_installed && !d2.check_timer_installed && !d2.watch_service_installed);
+}
+
 } // namespace
 
 int main() {
@@ -1439,6 +1635,7 @@ int main() {
   Reg_security_hardening_and_batch_queries t22;
   Reg_v054_autodetect_digest_and_url_inference t23;
   Reg_v060_tokens_electron_yml_catalog_pin_sandbox_and_side_by_side t24;
+  Reg_v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon t25;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

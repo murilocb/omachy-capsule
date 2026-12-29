@@ -103,25 +103,43 @@ std::optional<SectionHdr> read_section_hdr(std::ifstream& file, uint64_t off, co
   return s;
 }
 
-std::optional<std::string> read_upd_info_section(std::ifstream& file, const ElfHeader& h,
-                                                 uint64_t file_size) {
-  if (h.e_shoff == 0 || h.e_shnum == 0 || h.e_shstrndx >= h.e_shnum) return std::nullopt;
-  if (h.e_shentsize < (h.is_64 ? 64u : 40u) || h.e_shnum > 4096) return std::nullopt;
+struct ElfSectionInfo {
+  std::optional<std::string> upd_info;
+  bool has_embedded_signature = false;
+  bool has_embedded_sig_key = false;
+};
+
+ElfSectionInfo read_appimage_sections(std::ifstream& file, const ElfHeader& h, uint64_t file_size) {
+  ElfSectionInfo out;
+  if (h.e_shoff == 0 || h.e_shnum == 0 || h.e_shstrndx >= h.e_shnum) return out;
+  if (h.e_shentsize < (h.is_64 ? 64u : 40u) || h.e_shnum > 4096) return out;
   uint64_t tbl = static_cast<uint64_t>(h.e_shnum) * h.e_shentsize;
-  if (h.e_shoff > file_size || tbl > file_size - h.e_shoff) return std::nullopt;
+  if (h.e_shoff > file_size || tbl > file_size - h.e_shoff) return out;
 
   uint64_t shstr_hdr_off = h.e_shoff + static_cast<uint64_t>(h.e_shstrndx) * h.e_shentsize;
   auto shstr = read_section_hdr(file, shstr_hdr_off, h, file_size);
-  if (!shstr || shstr->sh_size == 0 || shstr->sh_size > kMaxShstrtabBytes) return std::nullopt;
+  if (!shstr || shstr->sh_size == 0 || shstr->sh_size > kMaxShstrtabBytes) return out;
   if (shstr->sh_offset > file_size || file_size - shstr->sh_offset < shstr->sh_size) {
-    return std::nullopt;
+    return out;
   }
 
   std::vector<char> shstrtab(static_cast<size_t>(shstr->sh_size));
   file.seekg(static_cast<std::streamoff>(shstr->sh_offset));
   if (!file.read(shstrtab.data(), static_cast<std::streamsize>(shstrtab.size()))) {
-    return std::nullopt;
+    return out;
   }
+
+  auto section_has_nonzero = [&](const SectionHdr& sec, uint64_t limit) -> bool {
+    if (sec.sh_size == 0 || sec.sh_offset >= file_size) return false;
+    uint64_t to_read = std::min({sec.sh_size, limit, file_size - sec.sh_offset});
+    std::vector<uint8_t> buf(static_cast<size_t>(to_read));
+    file.seekg(static_cast<std::streamoff>(sec.sh_offset));
+    if (!file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(to_read))) return false;
+    for (uint8_t b : buf) {
+      if (b != 0) return true;
+    }
+    return false;
+  };
 
   for (uint16_t idx = 0; idx < h.e_shnum; ++idx) {
     uint64_t sec_hdr_off = h.e_shoff + static_cast<uint64_t>(idx) * h.e_shentsize;
@@ -133,19 +151,22 @@ std::optional<std::string> read_upd_info_section(std::ifstream& file, const ElfH
     size_t slen = nul ? static_cast<size_t>(static_cast<const char*>(nul) - start) : max_len;
     std::string_view name(start, slen);
     if (name == ".upd_info") {
-      if (sec->sh_size == 0 || sec->sh_offset >= file_size) return std::nullopt;
+      if (sec->sh_size == 0 || sec->sh_offset >= file_size) continue;
       uint64_t to_read = std::min({sec->sh_size, kMaxUpdInfoBytes, file_size - sec->sh_offset});
       std::string raw(static_cast<size_t>(to_read), '\0');
       file.seekg(static_cast<std::streamoff>(sec->sh_offset));
-      if (!file.read(raw.data(), static_cast<std::streamsize>(to_read))) return std::nullopt;
+      if (!file.read(raw.data(), static_cast<std::streamsize>(to_read))) continue;
       size_t zero = raw.find('\0');
       if (zero != std::string::npos) raw.resize(zero);
       std::string trimmed = trim_ascii(raw);
-      if (trimmed.empty()) return std::nullopt;
-      return trimmed;
+      if (!trimmed.empty()) out.upd_info = std::move(trimmed);
+    } else if (name == ".sha256_sig") {
+      out.has_embedded_signature = section_has_nonzero(*sec, 8192);
+    } else if (name == ".sig_key") {
+      out.has_embedded_sig_key = section_has_nonzero(*sec, 32768);
     }
   }
-  return std::nullopt;
+  return out;
 }
 
 std::optional<std::string> non_empty_opt(std::string_view sv) {
@@ -314,7 +335,10 @@ std::expected<ElfInspection, std::string> inspect_appimage(const fs::path& path)
     res.format = AppImageFormat::MagiclessSquashfs;
   }
 
-  res.upd_info = read_upd_info_section(file, *hdr, fsize);
+  auto secs = read_appimage_sections(file, *hdr, fsize);
+  res.upd_info = std::move(secs.upd_info);
+  res.has_embedded_signature = secs.has_embedded_signature;
+  res.has_embedded_sig_key = secs.has_embedded_sig_key;
   if (res.upd_info) {
     res.parsed_upd_info = parse_upd_info(*res.upd_info);
   }

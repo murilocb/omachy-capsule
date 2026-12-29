@@ -390,6 +390,7 @@ extract_squashfs_in_process(const fs::path& path, uint64_t offset, const ElfInsp
       insp.parsed_upd_info,
       app_update_yml ? std::optional<std::string_view>(*app_update_yml) : std::nullopt,
       appstream_xmls);
+  if (app_update_yml) out.generic_electron_yml_url = parse_generic_electron_yml_url(*app_update_yml);
   out.warnings = std::move(warnings);
   return out;
 }
@@ -515,6 +516,7 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
       insp.parsed_upd_info,
       app_update_yml ? std::optional<std::string_view>(*app_update_yml) : std::nullopt,
       appstream_xmls);
+  if (app_update_yml) out.generic_electron_yml_url = parse_generic_electron_yml_url(*app_update_yml);
   return out;
 }
 
@@ -657,6 +659,41 @@ std::optional<SuggestedSource> parse_app_update_yml(std::string_view content) {
           .origin = "app_update_yml",
       };
     }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> parse_generic_electron_yml_url(std::string_view content) {
+  std::string provider;
+  std::string url;
+  size_t pos = 0;
+  while (pos <= content.size()) {
+    size_t nl = content.find('\n', pos);
+    std::string_view raw = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+    if (!raw.empty() && raw.back() == '\r') raw.remove_suffix(1);
+    if (!raw.empty() && raw.front() != ' ' && raw.front() != '\t' && raw.front() != '#') {
+      size_t colon = raw.find(':');
+      if (colon != std::string_view::npos && colon > 0) {
+        std::string key = to_lower_ascii(trim_ascii(raw.substr(0, colon)));
+        std::string val = trim_ascii(raw.substr(colon + 1));
+        if (!val.empty() && (val.front() == '\'' || val.front() == '"')) {
+          char q = val.front();
+          size_t end_q = val.find(q, 1);
+          val = (end_q != std::string::npos) ? val.substr(1, end_q - 1) : val.substr(1);
+        } else {
+          size_t hash = val.find('#');
+          if (hash != std::string::npos) val.resize(hash);
+          val = trim_ascii(val);
+        }
+        if (key == "provider") provider = to_lower_ascii(val);
+        else if (key == "url") url = val;
+      }
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+  }
+  if (provider == "generic" && url.starts_with("https://") && url.find('@') == std::string::npos) {
+    return url;
   }
   return std::nullopt;
 }
@@ -824,6 +861,8 @@ Json AppImagePreview::to_json() const {
   j["has_icon"] = has_icon;
   j["icon_kind"] = icon_kind ? Json(std::string(icon_kind_ext(*icon_kind))) : Json(nullptr);
   j["synthetic_fallback"] = synthetic_fallback;
+  j["has_embedded_signature"] = has_embedded_signature;
+  j["has_embedded_sig_key"] = has_embedded_sig_key;
   j["upd_info"] = Json::from_optional(upd_info);
 
   if (parsed_upd_info) {
@@ -893,6 +932,8 @@ AppImagePreview ExtractedAppImage::to_preview(const fs::path& path) const {
   p.has_icon = icon.has_value();
   if (icon) p.icon_kind = icon->kind;
   p.synthetic_fallback = synthetic_fallback;
+  p.has_embedded_signature = inspection.has_embedded_signature;
+  p.has_embedded_sig_key = inspection.has_embedded_sig_key;
   p.upd_info = inspection.upd_info;
   p.parsed_upd_info = inspection.parsed_upd_info;
   p.suggested_source = suggested_source;

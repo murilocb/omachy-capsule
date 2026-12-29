@@ -43,41 +43,113 @@ std::optional<ZsyncDownloadReport> try_delta_download(
   if (num_blocks == 0 || bs == 0) return std::nullopt;
 
   std::unordered_map<uint32_t, std::vector<size_t>> rsum_map;
+  std::array<uint8_t, 8192> bloom{};
+  const uint32_t rsum_mask =
+      (control.rsum_len >= 4) ? UINT32_MAX : ((1u << (control.rsum_len * 8)) - 1u);
   for (size_t i = 0; i < num_blocks; ++i) {
-    rsum_map[control.blocks[i].rsum].push_back(i);
+    uint32_t rv = control.blocks[i].rsum;
+    rsum_map[rv].push_back(i);
+    uint16_t bidx = static_cast<uint16_t>(rv & 0xFFFFu);
+    bloom[bidx >> 3] |= static_cast<uint8_t>(1u << (bidx & 7u));
   }
 
   std::ifstream seed(seed_path, std::ios::binary);
   if (!seed) return std::nullopt;
 
   std::vector<std::optional<uint64_t>> matched_seed_off(num_blocks);
-  std::vector<uint8_t> buf(bs);
-  uint64_t seed_off = 0;
   size_t matched_count = 0;
+  const size_t chunk_cap = std::max<size_t>(4 * 1024 * 1024, bs * 4);
+  std::vector<uint8_t> win(chunk_cap);
+  uint64_t buf_file_off = 0;
+  size_t carry = 0;
+  const uint16_t bs16 = static_cast<uint16_t>(bs);
 
-  while (seed) {
-    seed.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(bs));
-    size_t n = static_cast<size_t>(seed.gcount());
-    if (n == 0) break;
-    if (n < bs) std::fill(buf.begin() + static_cast<ptrdiff_t>(n), buf.end(), 0);
-
-    uint32_t rsum = zsync_rsum(buf, control.rsum_len);
-    if (auto it = rsum_map.find(rsum); it != rsum_map.end()) {
-      auto digest = md4(buf);
-      for (size_t blk_idx : it->second) {
-        if (!matched_seed_off[blk_idx] &&
-            std::memcmp(digest.data(), control.blocks[blk_idx].md4_prefix.data(),
-                        control.checksum_len) == 0) {
-          matched_seed_off[blk_idx] = seed_off;
-          ++matched_count;
-        }
+  auto try_match_window = [&](std::span<const uint8_t> blk_span, uint32_t masked_rsum, uint64_t file_off) -> bool {
+    auto it = rsum_map.find(masked_rsum);
+    if (it == rsum_map.end()) return false;
+    bool any_unmatched = false;
+    for (size_t blk_idx : it->second) {
+      if (!matched_seed_off[blk_idx]) { any_unmatched = true; break; }
+    }
+    if (!any_unmatched) return false;
+    auto digest = md4(blk_span);
+    bool hit = false;
+    for (size_t blk_idx : it->second) {
+      if (!matched_seed_off[blk_idx] &&
+          std::memcmp(digest.data(), control.blocks[blk_idx].md4_prefix.data(),
+                      control.checksum_len) == 0) {
+        matched_seed_off[blk_idx] = file_off;
+        ++matched_count;
+        hit = true;
       }
     }
-    seed_off += n;
+    return hit;
+  };
+
+  while (matched_count < num_blocks) {
+    seed.read(reinterpret_cast<char*>(win.data() + carry),
+              static_cast<std::streamsize>(chunk_cap - carry));
+    size_t got = static_cast<size_t>(seed.gcount());
+    size_t avail = carry + got;
+    if (avail == 0) break;
+
+    if (avail >= bs) {
+      size_t limit = avail - bs;
+      size_t pos = 0;
+      uint16_t a = 0;
+      uint16_t b = 0;
+      bool need_init = true;
+
+      while (pos <= limit && matched_count < num_blocks) {
+        if (need_init) {
+          a = 0;
+          b = 0;
+          const uint8_t* p = win.data() + pos;
+          for (size_t i = 0; i < bs; ++i) {
+            uint32_t v = p[i];
+            a = static_cast<uint16_t>(a + v);
+            b = static_cast<uint16_t>(b + static_cast<uint16_t>(bs - i) * v);
+          }
+          need_init = false;
+        }
+        uint32_t rv = ((static_cast<uint32_t>(a) << 16) | b) & rsum_mask;
+        uint16_t bidx = static_cast<uint16_t>(rv & 0xFFFFu);
+        if ((bloom[bidx >> 3] & static_cast<uint8_t>(1u << (bidx & 7u))) != 0) {
+          if (try_match_window(std::span<const uint8_t>(win.data() + pos, bs), rv, buf_file_off + pos)) {
+            pos += bs;
+            need_init = true;
+            continue;
+          }
+        }
+        if (pos == limit) {
+          ++pos;
+          break;
+        }
+        uint8_t out_b = win[pos];
+        uint8_t in_b = win[pos + bs];
+        a = static_cast<uint16_t>(a - out_b + in_b);
+        b = static_cast<uint16_t>(b - static_cast<uint16_t>(bs16 * out_b) + a);
+        ++pos;
+      }
+
+      if (got == 0) break;
+      size_t consumed = std::min(pos, avail);
+      size_t rem = avail - consumed;
+      if (rem > 0) std::memmove(win.data(), win.data() + consumed, rem);
+      buf_file_off += consumed;
+      carry = rem;
+    } else {
+      std::vector<uint8_t> pad(bs, 0);
+      std::memcpy(pad.data(), win.data(), avail);
+      uint32_t rv = zsync_rsum(pad, control.rsum_len);
+      try_match_window(pad, rv, buf_file_off);
+      break;
+    }
   }
 
   if (matched_count * 10 < num_blocks) return std::nullopt;
 
+  std::string range_url = control.target_url;
   uint64_t downloaded_bytes = 0;
   uint64_t reused_bytes = 0;
   std::ofstream dest(dest_path, std::ios::binary | std::ios::trunc);
@@ -94,18 +166,20 @@ std::optional<ZsyncDownloadReport> try_delta_download(
   EVP_DigestInit_ex(sha1_ctx, EVP_sha1(), nullptr);
   EVP_DigestInit_ex(sha256_ctx, EVP_sha256(), nullptr);
 
+  std::vector<uint8_t> buf(bs);
   uint64_t written = 0;
   size_t blk = 0;
   bool ok = true;
   uint64_t seed_pos = UINT64_MAX;
 
   while (blk < num_blocks) {
+    if (is_net_cancelled()) { ok = false; break; }
     if (!matched_seed_off[blk]) {
       // Consume one bounded range at a time, in file order, so the digest is incremental.
       size_t end = blk + 1;
       while (end < num_blocks && !matched_seed_off[end] && (end - blk + 1) * bs <= kMaxRangeBatch) ++end;
       uint64_t last = std::min<uint64_t>(end * bs, control.length) - 1;
-      auto range = client.get_range(control.target_url, written, last);
+      auto range = client.get_range(range_url, written, last, &range_url);
       if (!range || !*range) { ok = false; break; }
       const auto& chunk = **range;
       dest.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
@@ -206,20 +280,14 @@ std::array<uint8_t, 16> md4(std::span<const uint8_t> input) {
   uint32_t c = 0x98BADCFEu;
   uint32_t d = 0x10325476u;
 
-  uint64_t bit_len = static_cast<uint64_t>(input.size()) * 8ULL;
-  std::vector<uint8_t> msg(input.begin(), input.end());
-  msg.push_back(0x80u);
-  while ((msg.size() % 64) != 56) msg.push_back(0);
-  for (int i = 0; i < 8; ++i) msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu));
-
   auto f = [](uint32_t x, uint32_t y, uint32_t z) { return (x & y) | (~x & z); };
   auto g = [](uint32_t x, uint32_t y, uint32_t z) { return (x & y) | (x & z) | (y & z); };
   auto h = [](uint32_t x, uint32_t y, uint32_t z) { return x ^ y ^ z; };
 
-  for (size_t off = 0; off < msg.size(); off += 64) {
+  auto process_block = [&](const uint8_t* blk) {
     uint32_t x[16];
     for (size_t i = 0; i < 16; ++i) {
-      const uint8_t* p = msg.data() + off + i * 4;
+      const uint8_t* p = blk + i * 4;
       x[i] = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
              (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
     }
@@ -249,7 +317,24 @@ std::array<uint8_t, 16> md4(std::span<const uint8_t> input) {
     b += bb;
     c += cc;
     d += dd;
+  };
+
+  size_t full_end = input.size() & ~size_t{63};
+  for (size_t off = 0; off < full_end; off += 64) {
+    process_block(input.data() + off);
   }
+
+  uint8_t tail[128]{};
+  size_t rem = input.size() - full_end;
+  if (rem > 0) std::memcpy(tail, input.data() + full_end, rem);
+  tail[rem] = 0x80u;
+  size_t pad_len = (rem < 56) ? 64 : 128;
+  uint64_t bit_len = static_cast<uint64_t>(input.size()) * 8ULL;
+  for (size_t i = 0; i < 8; ++i) {
+    tail[pad_len - 8 + i] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu);
+  }
+  process_block(tail);
+  if (pad_len == 128) process_block(tail + 64);
 
   std::array<uint8_t, 16> out{};
   uint32_t words[4] = {a, b, c, d};
@@ -362,7 +447,8 @@ std::expected<ZsyncDownloadReport, std::string> download_with_zsync(
     }
   }
 
-  auto summary = client.download_to_file(control.target_url, dest_path, kMaxDownloadBytes, on_progress);
+  auto summary = client.download_to_file(control.target_url, dest_path, kMaxDownloadBytes, on_progress,
+                                         kHashSha256 | kHashSha1);
   if (!summary) return std::unexpected(summary.error());
   if (summary->sha1 != control.sha1_hex) {
     return std::unexpected("zsync SHA-1 mismatch: expected " + control.sha1_hex + ", got " + summary->sha1);

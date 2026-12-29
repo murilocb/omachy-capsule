@@ -88,6 +88,21 @@ assert.equal(store.nextCheckDelayMs("2026-12-16T05:50:00Z", 360, false, nowMs), 
 assert.equal(store.nextCheckDelayMs("2026-12-16T07:00:00Z", 360, true, nowMs), 360 * 60000)
 assert.equal(store.nextCheckDelayMs("", 0, false, nowMs), 360 * 60000)
 assert.equal(store.nextCheckDelayMs("", 99999, false, nowMs), 2147483647)
+assert.equal(store.formatSpeed(0), "")
+assert.equal(store.formatSpeed(2048), "2 KB/s")
+assert.equal(store.formatSpeed(2 * 1048576), "2.0 MB/s")
+assert.equal(store.formatEta(-1), "")
+assert.equal(store.formatEta(45), "45s")
+assert.equal(store.formatEta(125), "2m 5s")
+const sortedItems = [
+  { id: "b", name: "Beta", size_bytes: 100, launch_count: 5, last_launched_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-20T00:00:00Z" },
+  { id: "a", name: "Alpha", size_bytes: 500, launch_count: 1, last_launched_at: "2026-12-29T10:00:00Z", updated_at: "2026-12-29T00:00:00Z", favorite: true },
+]
+assert.deepEqual(store.sortItems(sortedItems, "name").map(x => x.id), ["a", "b"])
+assert.deepEqual(store.sortItems(sortedItems, "most_used").map(x => x.id), ["b", "a"])
+assert.deepEqual(store.sortItems(sortedItems, "recent").map(x => x.id), ["a", "b"])
+assert.deepEqual(store.sortItems(sortedItems, "size").map(x => x.id), ["a", "b"])
+assert.deepEqual(store.sortItems(sortedItems, "updated").map(x => x.id), ["a", "b"])
 const catalog = lang => JSON.parse(fs.readFileSync(path.join(plugin, "i18n", lang + ".json")))
 const en = catalog("en")
 assert.deepEqual(Object.keys(en).sort(), Object.keys(catalog("pt-BR")).sort())

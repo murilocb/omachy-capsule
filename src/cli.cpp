@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -22,6 +23,25 @@
 namespace capsule {
 
 namespace {
+
+void handle_cancel_signal(int) {
+  request_net_cancel();
+}
+
+struct NetCancelSignalGuard {
+  void (*prev_int)(int) = nullptr;
+  void (*prev_term)(int) = nullptr;
+  NetCancelSignalGuard() {
+    clear_net_cancel();
+    prev_int = std::signal(SIGINT, handle_cancel_signal);
+    prev_term = std::signal(SIGTERM, handle_cancel_signal);
+  }
+  ~NetCancelSignalGuard() {
+    std::signal(SIGINT, prev_int);
+    std::signal(SIGTERM, prev_term);
+    clear_net_cancel();
+  }
+};
 
 void print_json_ok(const Json& data) {
   Json env = Json::object();
@@ -71,6 +91,8 @@ Commands:
   pick-file [--kind appimage|icon]  Open native desktop file picker dialog
   sync [--import-legacy [--include-launch] [--allow-unverified]] [--watch]
   settings [opts]                   Inspect or edit global settings
+  daemon [status|install|uninstall] [--watch]
+                                    Manage systemd --user check timer and folder watcher
   register-mime                     Register .AppImage desktop MIME handler
 )";
 }
@@ -236,51 +258,16 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
                 << "Icon:       " << (preview.has_icon ? "found (sanitized)" : "none") << "\n"
                 << "Fallback:   " << (preview.synthetic_fallback ? "true" : "false") << "\n";
       if (preview.upd_info) std::cout << "UpdInfo:    " << *preview.upd_info << "\n";
+      if (preview.has_embedded_signature) {
+        std::cout << "Signature:  embedded (.sha256_sig"
+                  << (preview.has_embedded_sig_key ? " + .sig_key" : "") << ")\n";
+      }
       if (preview.suggested_source) {
         std::cout << "Suggested:  " << preview.suggested_source->kind << ":"
                   << preview.suggested_source->repo.value_or(preview.suggested_source->url.value_or(""))
                   << " (" << preview.suggested_source->origin << ")\n";
       }
       for (const auto& w : preview.warnings) std::cout << "Warning:    " << w << "\n";
-    }
-    return {};
-  }
-
-  if (cmd == "search") {
-    std::string query;
-    size_t limit = 20;
-    bool refresh = false;
-    for (size_t i = 1; i < args.size(); ++i) {
-      if (args[i] == "--refresh") refresh = true;
-      else if (args[i] == "--limit") {
-        auto v = need_val(args, i, args[i]);
-        if (!v) return std::unexpected(v.error());
-        uint64_t n = 0;
-        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
-        if (res.ec != std::errc{} || res.ptr != v->data() + v->size() || n == 0) {
-          return std::unexpected("invalid --limit value: " + *v);
-        }
-        limit = static_cast<size_t>(std::min<uint64_t>(n, 50));
-      } else {
-        if (!query.empty()) query += ' ';
-        query += args[i];
-      }
-    }
-    auto entries = search_catalog(paths, query, limit, refresh);
-    if (!entries) return std::unexpected(entries.error());
-    if (json) {
-      Json arr = Json::array();
-      for (const auto& e : *entries) arr.push_back(e.to_json());
-      print_json_ok(arr);
-    } else if (entries->empty()) {
-      std::cout << "No matching AppImages found in AppImageHub.\n";
-    } else {
-      for (const auto& e : *entries) {
-        std::printf("%-26s %-34s %s\n",
-                    e.name.c_str(),
-                    (e.kind + ":" + e.repo).c_str(),
-                    e.description.c_str());
-      }
     }
     return {};
   }
@@ -305,6 +292,45 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   auto db_res = Database::open(paths.db_path());
   if (!db_res) return std::unexpected(db_res.error());
   Database& db = *db_res;
+
+  if (cmd == "search") {
+    std::string query;
+    size_t limit = 20;
+    bool refresh = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--refresh") refresh = true;
+      else if (args[i] == "--limit") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        uint64_t n = 0;
+        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (res.ec != std::errc{} || res.ptr != v->data() + v->size() || n == 0) {
+          return std::unexpected("invalid --limit value: " + *v);
+        }
+        limit = static_cast<size_t>(std::min<uint64_t>(n, 50));
+      } else {
+        if (!query.empty()) query += ' ';
+        query += args[i];
+      }
+    }
+    auto entries = search_catalog(paths, query, limit, refresh, &db);
+    if (!entries) return std::unexpected(entries.error());
+    if (json) {
+      Json arr = Json::array();
+      for (const auto& e : *entries) arr.push_back(e.to_json());
+      print_json_ok(arr);
+    } else if (entries->empty()) {
+      std::cout << "No matching AppImages found in AppImageHub.\n";
+    } else {
+      for (const auto& e : *entries) {
+        std::printf("%-26s %-34s %s\n",
+                    e.name.c_str(),
+                    (e.kind + ":" + e.repo).c_str(),
+                    e.description.c_str());
+      }
+    }
+    return {};
+  }
 
   if (cmd == "list") {
     bool all = false, summary = false;
@@ -448,6 +474,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
 
     // Check if source is a GitHub/GitLab/Codeberg repository URL or owner/repo shorthand
     if (auto repo_spec = parse_repo_input(source); repo_spec) {
+      NetCancelSignalGuard sig_guard;
       auto rec = install_from_repo(
           paths, db, *repo_spec,
           glob ? std::optional<std::string_view>(*glob) : std::nullopt,
@@ -491,6 +518,9 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       HttpClient client;
       auto valid = client.validate_url(source);
       if (!valid) return std::unexpected(valid.error());
+      if (auto sp = check_free_disk_space(target_dir, 256ULL * 1024ULL * 1024ULL); !sp) {
+        return std::unexpected(sp.error());
+      }
       std::string fname = filename_from_url(*valid);
 
       std::string tmpl = (target_dir / ".capsule-dl-XXXXXX").string();
@@ -498,7 +528,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (fd < 0) return std::unexpected("failed to create temp file");
       ::close(fd);
       fs::path tmp_path(tmpl);
-      auto dl = client.download_to_file(*valid, tmp_path, kMaxDownloadBytes, nullptr);
+      NetCancelSignalGuard sig_guard;
+      auto dl = client.download_to_file(*valid, tmp_path, kMaxDownloadBytes, nullptr, kHashSha256);
       if (!dl) {
         fs::remove(tmp_path, ec);
         return std::unexpected(dl.error());
@@ -713,6 +744,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     std::string first_err;
     size_t ok_count = 0;
 
+    NetCancelSignalGuard sig_guard;
     for (const auto& t : targets) {
       auto res = apply_update(
           paths, db, t, allow_unverified,
@@ -947,10 +979,22 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (detect) {
       auto extracted = extract_metadata(fs::path((*app)->file_path));
       if (!extracted) return std::unexpected(extracted.error());
-      if (!extracted->suggested_source) {
+      std::optional<SuggestedSource> detected = extracted->suggested_source;
+      if (!detected && extracted->generic_electron_yml_url) {
+        if (auto probed = probe_electron_yml_url(*extracted->generic_electron_yml_url,
+                                                 parse_arch_str((*app)->arch));
+            probed) {
+          detected = SuggestedSource{
+              .kind = "electron-yml",
+              .url = *extracted->generic_electron_yml_url,
+              .origin = "electron_yml_probe",
+          };
+        }
+      }
+      if (!detected) {
         return std::unexpected("no embedded update source detected for '" + (*app)->name + "'");
       }
-      const auto& ss = *extracted->suggested_source;
+      const auto& ss = *detected;
       auto cur = db.get_update_source((*app)->id);
       if (!cur) return std::unexpected(cur.error());
       UpdateSource src;
@@ -1643,6 +1687,41 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (json) print_json_ok(out);
     else std::cout << out.dump() << "\n";
     return {};
+  }
+
+  if (cmd == "daemon") {
+    std::string action = (args.size() >= 2) ? to_lower_ascii(args[1]) : "status";
+    bool include_watch = false;
+    for (size_t i = 2; i < args.size(); ++i) {
+      if (args[i] == "--watch") include_watch = true;
+      else return std::unexpected("unknown option for daemon: " + args[i]);
+    }
+    if (action == "status") {
+      auto st = systemd_daemon_status(paths, db);
+      if (json) print_json_ok(st.to_json());
+      else {
+        std::cout << "Units dir:     " << st.units_dir << "\n"
+                  << "Check timer:   " << (st.check_timer_installed ? "installed" : "not installed")
+                  << " (every " << st.interval_minutes << "m)\n"
+                  << "Watch service: " << (st.watch_service_installed ? "installed" : "not installed") << "\n";
+      }
+      return {};
+    }
+    if (action == "install") {
+      auto st = install_systemd_daemon(paths, db, include_watch);
+      if (!st) return std::unexpected(st.error());
+      if (json) print_json_ok(st->to_json());
+      else std::cout << "Installed systemd user daemon units in " << st->units_dir << "\n";
+      return {};
+    }
+    if (action == "uninstall") {
+      auto st = uninstall_systemd_daemon(paths, db);
+      if (!st) return std::unexpected(st.error());
+      if (json) print_json_ok(st->to_json());
+      else std::cout << "Removed systemd user daemon units from " << st->units_dir << "\n";
+      return {};
+    }
+    return std::unexpected("usage: capsule daemon [status|install|uninstall] [--watch]");
   }
 
   if (cmd == "register-mime") {
