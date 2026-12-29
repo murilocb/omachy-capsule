@@ -21,7 +21,7 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.5.4",
+  expectedVersion: "0.6.0",
   cliBuilding: false,
   autoBuildAttemptedFor: "",
   checking: false,
@@ -287,7 +287,7 @@ function formatBytes(bytes) {
 }
 
 function canBulkUpdate(item) {
-  return !item.hidden && !!item.update_available && !item.version_differs
+  return !item.hidden && !!item.update_available && !item.version_differs && !(item.update_source && item.update_source.pinned)
 }
 
 function canPreview(raw) {
@@ -374,6 +374,8 @@ function formatRelativeTime(isoStr) {
 
 function releasePageUrl(src) {
   if (!src || typeof src !== "object") return ""
+  var pageUrl = String(src.available_page_url || "").trim()
+  if (/^https:\/\//i.test(pageUrl)) return pageUrl
   var kind = String(src.kind || "").toLowerCase()
   var repo = String(src.repo || "").trim()
   var url = String(src.url || "").trim().replace(/\/+$/, "")
@@ -387,6 +389,6 @@ function releasePageUrl(src) {
   if (kind === "gitlab" && validSegs) return (isHttps ? url : "https://gitlab.com") + "/" + repo + "/-/releases"
   if (kind === "codeberg" && safeTwoPart) return "https://codeberg.org/" + repo + "/releases"
   if (kind === "forgejo" && safeTwoPart && isHttps) return url + "/" + repo + "/releases"
-  if ((kind === "zsync" || kind === "static") && isHttps) return url
+  if ((kind === "zsync" || kind === "static" || kind === "electron-yml") && isHttps) return url
   return ""
 }

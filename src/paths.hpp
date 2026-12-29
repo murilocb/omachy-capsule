@@ -32,6 +32,9 @@ struct Paths {
   fs::path icons_dir() const { return state_dir / "icons"; }
   fs::path backups_dir() const { return state_dir / "backups"; }
   fs::path locks_dir() const { return state_dir / "locks"; }
+  fs::path tokens_path() const { return config_dir / "tokens.json"; }
+  fs::path catalog_cache_path() const { return state_dir / "appimagehub-feed.json"; }
+  fs::path catalog_etag_path() const { return state_dir / "appimagehub-feed.etag"; }
 
   std::expected<void, std::string> ensure_dirs() const;
   std::expected<fs::path, std::string> desktop_file_for(std::string_view app_id) const;

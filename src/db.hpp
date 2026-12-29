@@ -55,6 +55,7 @@ struct UpdateSource {
   std::optional<std::string> tag_prefix;
   bool allow_prereleases = false;
   bool allow_unverified = false;
+  bool pinned = false;
   std::optional<std::string> etag;
   std::optional<std::string> last_checked_at;
   std::optional<std::string> last_error;
@@ -62,6 +63,8 @@ struct UpdateSource {
   std::optional<std::string> available_url;
   std::optional<uint64_t> available_size;
   std::optional<std::string> available_digest;
+  std::optional<std::string> available_notes;
+  std::optional<std::string> available_page_url;
   std::optional<std::string> verification;
   std::optional<std::string> notified_version;
 
@@ -78,6 +81,8 @@ struct UpdateSource {
     available_url.reset();
     available_digest.reset();
     available_size.reset();
+    available_notes.reset();
+    available_page_url.reset();
     verification.reset();
     notified_version.reset();
   }
@@ -94,10 +99,16 @@ struct LaunchProfile {
   bool gamemode = false;
   bool mangohud = false;
   bool sandbox = false;
+  bool sandbox_net = true;
+  bool sandbox_strict_dev = false;
+  std::string sandbox_extra_paths;
+  bool portable_home = false;
   bool extract_and_run = false;
   bool manage_symlink = true;
   std::string custom_wrapper;
+  std::string custom_wm_class;
   bool autostart = false;
+  uint32_t autostart_delay = 0;
 
   Json to_json() const;
 };

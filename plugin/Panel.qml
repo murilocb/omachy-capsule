@@ -48,7 +48,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.5.4"
+  property string expectedVersion: "0.6.0"
   property string noticeText: ""
   property string errorText: ""
 
@@ -71,9 +71,14 @@ Panel {
   property string addSourceInput: ""
   property bool addInPlace: false
   property bool addAllowUnverified: false
+  property bool addSideBySide: false
   property var previewData: null
   property string previewStdout: ""
   property bool previewLoading: false
+  property string catalogQuery: ""
+  property var catalogResults: []
+  property bool catalogLoading: false
+  property string catalogStdout: ""
 
   // File picker process state
   property string pickStdout: ""
@@ -89,6 +94,12 @@ Panel {
   property bool setKeepBackup: true
   property bool setSymlinks: true
   property bool setWatchFolder: true
+  property bool setHasGithubToken: false
+  property bool setHasGitlabToken: false
+  property string setGithubToken: ""
+  property string setGitlabToken: ""
+  property bool setClearGithubToken: false
+  property bool setClearGitlabToken: false
 
   // Per-app config editor form state
   property string editAppId: ""
@@ -101,16 +112,23 @@ Panel {
   property string editTagPrefix: ""
   property bool editPrereleases: false
   property bool editAllowUnverified: false
+  property bool editPinned: false
   property string editArgs: ""
   property string editEnvText: ""
   property string editWrapper: ""
+  property string editWmClass: ""
   property string editHidpi: "auto"
   property string editWayland: "auto"
   property bool editGamemode: false
   property bool editMangohud: false
   property bool editSandbox: false
+  property bool editSandboxNet: true
+  property bool editSandboxStrictDev: false
+  property string editSandboxPaths: ""
+  property bool editPortableHome: false
   property bool editExtractAndRun: false
   property bool editAutostart: false
+  property string editAutostartDelay: "0"
 
   property var unsubscribe: null
   property string fallbackListStdout: ""
@@ -215,9 +233,16 @@ Panel {
     if (p.args && p.args.trim() !== "") parts.push(p.args.trim())
     if (p.gamemode) parts.push("GameMode")
     if (p.mangohud) parts.push("MangoHud")
-    if (p.sandbox) parts.push("Sandbox")
+    if (p.sandbox) {
+      var sb = "Sandbox"
+      if (p.sandbox_net === false) sb += ":NoNet"
+      if (p.sandbox_strict_dev) sb += ":Strict"
+      parts.push(sb)
+    }
+    if (p.portable_home) parts.push("Portable")
     if (p.extract_and_run) parts.push("Extract&Run")
-    if (p.autostart) parts.push("Autostart")
+    if (p.custom_wm_class && p.custom_wm_class.trim() !== "") parts.push("WM:" + p.custom_wm_class.trim())
+    if (p.autostart) parts.push(p.autostart_delay > 0 ? ("Autostart +" + p.autostart_delay + "s") : "Autostart")
     if (p.wayland_hint && p.wayland_hint !== "auto") parts.push(p.wayland_hint)
     if (p.hidpi_scale && p.hidpi_scale !== "auto") parts.push("HiDPI:" + p.hidpi_scale)
     var envStr = Store.formatEnvMap(p.env)
@@ -277,7 +302,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.5.4"
+    expectedVersion = Store.data.expectedVersion || "0.6.0"
     if (noticeText !== Store.data.notice) {
       noticeText = Store.data.notice || ""
       if (noticeText) noticeClearTimer.restart()
@@ -295,6 +320,12 @@ Panel {
     setKeepBackup = s.keep_backup !== false
     setSymlinks = s.create_symlinks !== false
     setWatchFolder = s.watch_folder !== false
+    setHasGithubToken = !!s.has_github_token
+    setHasGitlabToken = !!s.has_gitlab_token
+    setGithubToken = ""
+    setGitlabToken = ""
+    setClearGithubToken = false
+    setClearGitlabToken = false
   }
 
   function loadConfigFormFor(item) {
@@ -310,18 +341,25 @@ Panel {
     editTagPrefix = src && src.tag_prefix ? src.tag_prefix : ""
     editPrereleases = src ? !!src.allow_prereleases : false
     editAllowUnverified = src ? !!src.allow_unverified : false
+    editPinned = src ? !!src.pinned : false
 
     var prof = item.launch_profile || {}
     editArgs = prof.args || ""
     editEnvText = Store.formatEnvMap(prof.env)
     editWrapper = prof.custom_wrapper || ""
+    editWmClass = prof.custom_wm_class || ""
     editHidpi = prof.hidpi_scale || "auto"
     editWayland = prof.wayland_hint || "auto"
     editGamemode = !!prof.gamemode
     editMangohud = !!prof.mangohud
     editSandbox = !!prof.sandbox
+    editSandboxNet = prof.sandbox_net !== false
+    editSandboxStrictDev = !!prof.sandbox_strict_dev
+    editSandboxPaths = prof.sandbox_extra_paths || ""
+    editPortableHome = !!prof.portable_home
     editExtractAndRun = !!prof.extract_and_run
     editAutostart = !!prof.autostart
+    editAutostartDelay = String(prof.autostart_delay || 0)
   }
 
   function service() { return Store.service() }
@@ -382,13 +420,14 @@ Panel {
       return Store.setError(strings.t("service.requireCli"))
     }
     if (editSandbox && editWrapper.trim()) return Store.setError(strings.t("editor.conflict"))
+    if (editSandbox && editPortableHome) return Store.setError(strings.t("editor.portableConflict"))
     if (!Store.parseEnvText(editEnvText)) return Store.setError(strings.t("editor.badEnv"))
     var trimmedName = editDisplayName.trim()
     if (trimmedName !== editOrigCustomName) {
       svc.renameApp(item.id, trimmedName)
     }
     var usesRepo = editKind === "github" || editKind === "gitlab" || editKind === "codeberg" || editKind === "forgejo"
-    var usesUrl = editKind === "zsync" || editKind === "static" || editKind === "gitlab" || editKind === "forgejo"
+    var usesUrl = editKind === "zsync" || editKind === "static" || editKind === "electron-yml" || editKind === "gitlab" || editKind === "forgejo"
     var nextRepo = usesRepo ? editRepo.trim() : ""
     var nextUrl = usesUrl ? editUrl.trim() : ""
     if (nextRepo !== "" || nextUrl !== "") {
@@ -399,20 +438,27 @@ Panel {
         glob: editGlob.trim(),
         tagPrefix: editTagPrefix.trim(),
         prereleases: editPrereleases,
-        allowUnverified: editAllowUnverified
+        allowUnverified: editAllowUnverified,
+        pinned: editPinned
       })
     }
     svc.saveConfig(item.id, item.name, {
       args: editArgs.trim(),
       envText: editEnvText.trim(),
       wrapper: editWrapper.trim(),
+      wmClass: editWmClass.trim(),
       hidpi: editHidpi.trim() || "auto",
       wayland: editWayland.trim() || "auto",
       gamemode: editGamemode,
       mangohud: editMangohud,
       sandbox: editSandbox,
+      sandboxNet: editSandboxNet,
+      sandboxStrictDev: editSandboxStrictDev,
+      sandboxPaths: editSandboxPaths.trim(),
+      portableHome: editPortableHome,
       extractAndRun: editExtractAndRun,
-      autostart: editAutostart
+      autostart: editAutostart,
+      autostartDelay: editAutostartDelay.trim()
     })
     inspectorTab = "overview"
   }
@@ -499,6 +545,15 @@ Panel {
     previewProc.running = true
   }
 
+  function runCatalogSearch(query) {
+    var trimmed = String(query || "").trim()
+    if (cliMissing || cliOutdated || trimmed.length < 2 || catalogSearchProc.running) return
+    catalogStdout = ""
+    catalogLoading = true
+    catalogSearchProc.command = [capsuleBin, "--json", "search", trimmed, "--limit", "10"]
+    catalogSearchProc.running = true
+  }
+
   onOpenedChanged: {
     if (opened) {
       pickingFile = false
@@ -563,6 +618,24 @@ Panel {
       } else {
         root.previewData = null
         Store.setError(env.error || strings.t("integrate.failed"))
+      }
+    }
+  }
+
+  Process {
+    id: catalogSearchProc
+    stdout: SplitParser {
+      onRead: function(line) { root.catalogStdout += line + "\n" }
+    }
+    onExited: function(code) {
+      root.catalogLoading = false
+      var env = Store.parseEnvelope(root.catalogStdout)
+      root.catalogStdout = ""
+      if (code === 0 && env.ok && Array.isArray(env.data)) {
+        root.catalogResults = env.data
+      } else {
+        root.catalogResults = []
+        Store.setError(env.error || strings.t("integrate.searchFailed"))
       }
     }
   }

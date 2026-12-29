@@ -38,6 +38,7 @@ struct IntegrateOptions {
   std::optional<std::string> name_override;
   bool in_place = false;
   bool copy_instead_of_move = false;
+  bool side_by_side = false;
   std::optional<std::string> version_override;
   std::optional<bool> create_symlink;
   std::optional<std::string> download_name;
@@ -114,7 +115,8 @@ struct StorageStats {
 
 std::expected<void, std::string> set_app_autostart(const Paths& paths,
                                                    const AppRecord& app,
-                                                   bool enabled);
+                                                   bool enabled,
+                                                   uint32_t delay_secs = 0);
 std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
                                                           Database& db,
                                                           std::string_view target,

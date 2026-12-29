@@ -40,12 +40,18 @@ Commands:
   list [--all] [--summary]          List integrated AppImages with live running/update status
   status [--brief]                  Show system and library status counts
   preview <FILE|REPO>               Inspect a local AppImage or GitHub/GitLab/Codeberg repo
+  search <QUERY> [--limit N] [--refresh]
+                                    Search the AppImageHub catalog (cached locally)
+  run <FILE> [--sandbox] [--no-net] [-- args...]
+                                    Try a local AppImage once without integrating it
   integrate <SOURCE> [opts]         Integrate a local .AppImage, https:// URL, or owner/repo
-  launch <TARGET> [--new-instance] [--action <ID>]
+  launch <TARGET> [--new-instance] [--action <ID>] [--delay <SECS>]
                                     Launch app, Desktop Action, or focus its Hyprland window
   quit <TARGET>                     Gracefully stop running processes for an AppImage
   check [TARGET] [--notify]         Check for updates in parallel with ETag caching
-  update [TARGET | --all] [opts]    Download, verify, and atomically update
+  versions <TARGET> [--limit N]     List recent upstream releases for an integrated app
+  update [TARGET | --all] [--version <TAG>] [opts]
+                                    Download, verify, and atomically update or switch version
   rollback <TARGET>                 Restore previous version backup atomically
   remove <TARGET> [--trash|--delete-file] [--data-dir PATH ... | --clean-data]
                                     Unintegrate app, optionally trashing binary and app data
@@ -99,7 +105,7 @@ std::expected<UpdateSource, std::string> parse_source_spec(std::string_view app_
       return std::unexpected("invalid repository '" + val + "' for " + kind);
     }
     src.repo = val;
-  } else if (kind == "zsync" || kind == "static") {
+  } else if (kind == "zsync" || kind == "static" || kind == "electron-yml") {
     if (!val.starts_with("https://")) {
       return std::unexpected("URL for " + kind + " must use https://");
     }
@@ -197,7 +203,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
           *repo,
           glob ? std::optional<std::string_view>(*glob) : std::nullopt,
           tag_prefix ? std::optional<std::string_view>(*tag_prefix) : std::nullopt,
-          prereleases);
+          prereleases,
+          &paths);
       if (!resolved) return std::unexpected(resolved.error());
       if (json) {
         print_json_ok(resolved->to_json());
@@ -236,6 +243,62 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       }
       for (const auto& w : preview.warnings) std::cout << "Warning:    " << w << "\n";
     }
+    return {};
+  }
+
+  if (cmd == "search") {
+    std::string query;
+    size_t limit = 20;
+    bool refresh = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--refresh") refresh = true;
+      else if (args[i] == "--limit") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        uint64_t n = 0;
+        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (res.ec != std::errc{} || res.ptr != v->data() + v->size() || n == 0) {
+          return std::unexpected("invalid --limit value: " + *v);
+        }
+        limit = static_cast<size_t>(std::min<uint64_t>(n, 50));
+      } else {
+        if (!query.empty()) query += ' ';
+        query += args[i];
+      }
+    }
+    auto entries = search_catalog(paths, query, limit, refresh);
+    if (!entries) return std::unexpected(entries.error());
+    if (json) {
+      Json arr = Json::array();
+      for (const auto& e : *entries) arr.push_back(e.to_json());
+      print_json_ok(arr);
+    } else if (entries->empty()) {
+      std::cout << "No matching AppImages found in AppImageHub.\n";
+    } else {
+      for (const auto& e : *entries) {
+        std::printf("%-26s %-34s %s\n",
+                    e.name.c_str(),
+                    (e.kind + ":" + e.repo).c_str(),
+                    e.description.c_str());
+      }
+    }
+    return {};
+  }
+
+  if (cmd == "run") {
+    std::string target;
+    bool use_sandbox = false;
+    bool no_net = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--sandbox") use_sandbox = true;
+      else if (args[i] == "--no-net") no_net = true;
+      else if (target.empty()) target = args[i];
+      else passthrough.push_back(args[i]);
+    }
+    if (target.empty()) return std::unexpected("usage: capsule run <FILE> [--sandbox] [--no-net] [-- args...]");
+    auto rc = run_appimage_ephemeral(paths, expand_tilde(target, paths.home_dir), use_sandbox, !no_net, passthrough);
+    if (!rc) return std::unexpected(rc.error());
+    if (*rc != 0) return std::unexpected("AppImage exited with code " + std::to_string(*rc));
     return {};
   }
 
@@ -319,7 +382,11 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     payload["hidden"] = counts->hidden;
     payload["updates_available"] = counts->updates;
     if (json && std::find(args.begin(), args.end(), "--brief") != args.end()) {
-      payload["settings"] = settings->to_json();
+      Json sj = settings->to_json();
+      auto stored_tok = load_stored_tokens(paths);
+      sj["has_github_token"] = stored_tok.github.has_value();
+      sj["has_gitlab_token"] = stored_tok.gitlab.has_value();
+      payload["settings"] = std::move(sj);
       payload["last_checked_at"] = Json::from_optional(db.latest_checked_at());
       print_json_ok(payload);
       return {};
@@ -367,6 +434,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       else if (a == "--version") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); opts.version_override = *v; }
       else if (a == "--in-place") opts.in_place = true;
       else if (a == "--copy") opts.copy_instead_of_move = true;
+      else if (a == "--side-by-side") opts.side_by_side = true;
       else if (a == "--no-symlink") opts.create_symlink = false;
       else if (a == "--update-source") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); update_src_spec = *v; }
       else if (a == "--glob") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); glob = *v; }
@@ -480,6 +548,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   if (cmd == "launch") {
     std::string target;
     bool new_instance = false;
+    uint32_t delay_secs = 0;
     std::optional<std::string> action_id;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--new-instance") new_instance = true;
@@ -487,13 +556,23 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         auto v = need_val(args, i, args[i]);
         if (!v) return std::unexpected(v.error());
         action_id = *v;
+      } else if (args[i] == "--delay") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        uint64_t n = 0;
+        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (res.ec != std::errc{} || res.ptr != v->data() + v->size()) {
+          return std::unexpected("invalid --delay value: " + *v);
+        }
+        delay_secs = static_cast<uint32_t>(std::min<uint64_t>(n, 300));
       } else if (target.empty()) target = args[i];
       else passthrough.push_back(args[i]);
     }
-    if (target.empty()) return std::unexpected("usage: capsule launch <TARGET> [--new-instance] [--action <ID>] [-- args...]");
+    if (target.empty()) return std::unexpected("usage: capsule launch <TARGET> [--new-instance] [--action <ID>] [--delay <SECS>] [-- args...]");
     auto focused = launch_app(
         paths, db, target, new_instance, passthrough,
-        action_id ? std::optional<std::string_view>(*action_id) : std::nullopt);
+        action_id ? std::optional<std::string_view>(*action_id) : std::nullopt,
+        delay_secs);
     if (!focused) return std::unexpected(focused.error());
     if (*focused && json) {
       Json o = Json::object();
@@ -545,6 +624,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
           badge = "up to date (304 cached)";
         } else if (r.status == "up_to_date") {
           badge = "up to date";
+        } else if (r.status == "pinned") {
+          badge = "pinned (skipped)";
         } else if (r.status == "error") {
           badge = "ERROR: " + r.error.value_or("unknown");
         }
@@ -554,14 +635,61 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     return {};
   }
 
+  if (cmd == "versions") {
+    std::string target;
+    size_t limit = 15;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--limit") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        uint64_t n = 0;
+        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (res.ec != std::errc{} || res.ptr != v->data() + v->size() || n == 0) {
+          return std::unexpected("invalid --limit value: " + *v);
+        }
+        limit = static_cast<size_t>(std::min<uint64_t>(n, 50));
+      } else if (target.empty()) {
+        target = args[i];
+      } else {
+        return std::unexpected("unexpected argument for versions: " + args[i]);
+      }
+    }
+    if (target.empty()) return std::unexpected("usage: capsule versions <TARGET> [--limit N]");
+    auto rels = list_releases(paths, db, target, limit);
+    if (!rels) return std::unexpected(rels.error());
+    if (json) {
+      Json arr = Json::array();
+      for (const auto& r : *rels) arr.push_back(r.to_json());
+      print_json_ok(arr);
+    } else if (rels->empty()) {
+      std::cout << "No matching AppImage releases found.\n";
+    } else {
+      for (const auto& r : *rels) {
+        std::printf("%-18s %-11s %-10s %s%s\n",
+                    r.tag.c_str(),
+                    r.published_at ? r.published_at->substr(0, std::min<size_t>(10, r.published_at->size())).c_str() : "-",
+                    r.verification.c_str(),
+                    r.asset_name.c_str(),
+                    r.prerelease ? " [prerelease]" : "");
+      }
+    }
+    return {};
+  }
+
   if (cmd == "update") {
     std::optional<std::string> target;
+    std::optional<std::string> version_override;
     bool all = false, allow_unverified = false;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--all") all = true;
       else if (args[i] == "--allow-unverified") allow_unverified = true;
-      else if (!target) target = args[i];
+      else if (args[i] == "--version") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        version_override = *v;
+      } else if (!target) target = args[i];
     }
+    if (all && version_override) return std::unexpected("--version cannot be combined with --all");
 
     std::vector<std::string> targets;
     if (all) {
@@ -569,7 +697,10 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (!apps) return std::unexpected(apps.error());
       for (auto& a : *apps) {
         auto v = db.build_app_view(a, {});
-        if (v && v->update_available && !v->version_differs) targets.push_back(v->app.id);
+        if (v && v->update_available && !v->version_differs &&
+            !(v->update_source && v->update_source->pinned)) {
+          targets.push_back(v->app.id);
+        }
       }
     } else if (target) {
       targets.push_back(*target);
@@ -583,13 +714,16 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     size_t ok_count = 0;
 
     for (const auto& t : targets) {
-      auto res = apply_update(paths, db, t, allow_unverified, [&](const UpdateProgressEvent& ev) {
-        if (json) {
-          std::cout << ev.to_json().dump() << std::endl;
-        } else if (ev.event == "stage" && ev.message) {
-          std::cerr << "[" << ev.app_id << "] " << *ev.message << "\n";
-        }
-      });
+      auto res = apply_update(
+          paths, db, t, allow_unverified,
+          [&](const UpdateProgressEvent& ev) {
+            if (json) {
+              std::cout << ev.to_json().dump() << std::endl;
+            } else if (ev.event == "stage" && ev.message) {
+              std::cerr << "[" << ev.app_id << "] " << *ev.message << "\n";
+            }
+          },
+          version_override ? std::optional<std::string_view>(*version_override) : std::nullopt);
       if (res) {
         ++ok_count;
         updated_arr.push_back(res->to_json());
@@ -764,7 +898,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
 
     bool clear = false, detect = false, mutated = false;
     std::optional<std::string> kind, repo, url, glob, tag_prefix;
-    std::optional<bool> prereleases, allow_unverified;
+    std::optional<bool> prereleases, allow_unverified, pinned;
 
     for (size_t i = 2; i < args.size(); ++i) {
       const auto& a = args[i];
@@ -783,6 +917,10 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         auto b = parse_bool_flag(*v); if (!b) return std::unexpected(b.error());
         allow_unverified = *b; mutated = true;
+      } else if (a == "--pin") {
+        auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
+        auto b = parse_bool_flag(*v); if (!b) return std::unexpected(b.error());
+        pinned = *b; mutated = true;
       } else {
         return std::unexpected("unknown option for source: " + a);
       }
@@ -844,7 +982,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       UpdateSource src = cur->value_or(UpdateSource{.app_id = (*app)->id, .kind = "github"});
       if (kind) src.kind = to_lower_ascii(*kind);
       if (src.kind != "github" && src.kind != "gitlab" && src.kind != "codeberg" &&
-          src.kind != "forgejo" && src.kind != "zsync" && src.kind != "static") {
+          src.kind != "forgejo" && src.kind != "zsync" && src.kind != "static" &&
+          src.kind != "electron-yml") {
         return std::unexpected("unsupported update source kind '" + src.kind + "'");
       }
       if (repo) src.repo = repo->empty() ? std::nullopt : repo;
@@ -859,6 +998,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (tag_prefix) src.tag_prefix = tag_prefix->empty() ? std::nullopt : tag_prefix;
       if (prereleases) src.allow_prereleases = *prereleases;
       if (allow_unverified) src.allow_unverified = *allow_unverified;
+      if (pinned) src.pinned = *pinned;
       if (*cur && !src.same_origin(**cur)) {
         src.reset_cache();
         if (!allow_unverified) src.allow_unverified = false;
@@ -889,7 +1029,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (!prof_res) return std::unexpected(prof_res.error());
     LaunchProfile prof = *prof_res;
     bool mutated = false;
-    bool symlink_changed = false, autostart_changed = false;
+    bool symlink_changed = false, autostart_changed = false, wm_class_changed = false;
     std::optional<bool> favorite_change;
 
     for (size_t i = 2; i < args.size(); ++i) {
@@ -911,13 +1051,29 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       } else if (a == "--hidpi") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); prof.hidpi_scale = *v; mutated = true; }
       else if (a == "--wayland") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); prof.wayland_hint = *v; mutated = true; }
       else if (a == "--wrapper") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); prof.custom_wrapper = *v; mutated = true; }
-      else if (a == "--gamemode" || a == "--mangohud" || a == "--sandbox" ||
-               a == "--extract-and-run" || a == "--symlink" || a == "--autostart" || a == "--favorite") {
+      else if (a == "--sandbox-paths") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); prof.sandbox_extra_paths = *v; mutated = true; }
+      else if (a == "--wm-class") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); prof.custom_wm_class = sanitize_desktop_value(trim_ascii(*v)); mutated = true; wm_class_changed = true; }
+      else if (a == "--autostart-delay") {
+        auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
+        uint64_t n = 0;
+        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (res.ec != std::errc{} || res.ptr != v->data() + v->size()) {
+          return std::unexpected("invalid --autostart-delay value: " + *v);
+        }
+        prof.autostart_delay = static_cast<uint32_t>(std::min<uint64_t>(n, 300));
+        mutated = true;
+        autostart_changed = true;
+      } else if (a == "--gamemode" || a == "--mangohud" || a == "--sandbox" ||
+                 a == "--sandbox-net" || a == "--sandbox-strict-dev" || a == "--portable-home" ||
+                 a == "--extract-and-run" || a == "--symlink" || a == "--autostart" || a == "--favorite") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         auto b = parse_bool_flag(*v); if (!b) return std::unexpected(b.error());
         if (a == "--gamemode") { prof.gamemode = *b; mutated = true; }
         else if (a == "--mangohud") { prof.mangohud = *b; mutated = true; }
         else if (a == "--sandbox") { prof.sandbox = *b; mutated = true; }
+        else if (a == "--sandbox-net") { prof.sandbox_net = *b; mutated = true; }
+        else if (a == "--sandbox-strict-dev") { prof.sandbox_strict_dev = *b; mutated = true; }
+        else if (a == "--portable-home") { prof.portable_home = *b; mutated = true; }
         else if (a == "--extract-and-run") { prof.extract_and_run = *b; mutated = true; }
         else if (a == "--symlink") { prof.manage_symlink = *b; mutated = true; symlink_changed = true; }
         else if (a == "--autostart") { prof.autostart = *b; mutated = true; autostart_changed = true; }
@@ -929,6 +1085,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
 
     if (prof.sandbox && !trim_ascii(prof.custom_wrapper).empty())
       return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
+    if (prof.sandbox && prof.portable_home)
+      return std::unexpected("Bubblewrap sandbox and portable home cannot be enabled together");
     if (symlink_changed) {
       if (auto ok = set_cli_symlink(paths, **app, prof.manage_symlink); !ok) return std::unexpected(ok.error());
       if (auto ok = db.upsert_app(**app); !ok) return std::unexpected(ok.error());
@@ -938,8 +1096,25 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     }
     if (mutated) {
       if (autostart_changed) {
-        if (auto ok = set_app_autostart(paths, **app, prof.autostart); !ok) {
+        if (auto ok = set_app_autostart(paths, **app, prof.autostart, prof.autostart_delay); !ok) {
           return std::unexpected(ok.error());
+        }
+      }
+      if (wm_class_changed) {
+        std::error_code ec;
+        if (fs::is_regular_file((*app)->desktop_path, ec)) {
+          std::ifstream din((*app)->desktop_path);
+          if (din) {
+            std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+            if (auto df = DesktopFile::parse(txt); df) {
+              if (!prof.custom_wm_class.empty()) df->set("StartupWMClass", prof.custom_wm_class);
+              else if ((*app)->wm_class && !(*app)->wm_class->empty()) df->set("StartupWMClass", *(*app)->wm_class);
+              else df->remove_key("StartupWMClass");
+              if (auto ok = write_desktop((*app)->desktop_path, *df, (*app)->id); !ok) {
+                return std::unexpected(ok.error());
+              }
+            }
+          }
         }
       }
       if (auto ok = db.upsert_launch_profile(prof); !ok) return std::unexpected(ok.error());
@@ -1055,6 +1230,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         sj["tag_prefix"] = Json::from_optional(src.tag_prefix);
         sj["allow_prereleases"] = src.allow_prereleases;
         sj["allow_unverified"] = src.allow_unverified;
+        sj["pinned"] = src.pinned;
         item["update_source"] = std::move(sj);
       } else {
         item["update_source"] = nullptr;
@@ -1169,12 +1345,14 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (const auto* name = item.find("custom_name")) info["custom_name"] = *name;
       if (const auto* lp = item.find("launch_profile"); lp && lp->is_object()) {
         Json preview_prof = Json::object();
-        for (const auto* key : {"args", "hidpi_scale", "wayland_hint", "custom_wrapper"}) {
+        for (const auto* key : {"args", "hidpi_scale", "wayland_hint", "custom_wrapper", "sandbox_extra_paths", "custom_wm_class"}) {
           if (auto v = lp->get_string(key)) preview_prof[key] = *v;
         }
-        for (const auto* key : {"gamemode", "mangohud", "sandbox", "extract_and_run", "manage_symlink", "autostart"}) {
+        for (const auto* key : {"gamemode", "mangohud", "sandbox", "sandbox_net", "sandbox_strict_dev",
+                                "portable_home", "extract_and_run", "manage_symlink", "autostart"}) {
           if (auto b = lp->get_bool(key)) preview_prof[key] = *b;
         }
+        if (auto n = lp->get_int("autostart_delay")) preview_prof["autostart_delay"] = *n;
         if (const Json* ej = lp->find("env"); ej && ej->is_object()) {
           Json env_obj = Json::object();
           for (const auto& [k, v] : extract_import_env(*ej)) env_obj[k] = v;
@@ -1184,9 +1362,11 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         if (include_launch) {
           auto local = db.get_launch_profile(*id);
           if (!local) return std::unexpected(local.error());
-          if (lp->get_bool("sandbox").value_or(local->sandbox) &&
-              !trim_ascii(lp->get_string("custom_wrapper").value_or(local->custom_wrapper)).empty())
+          bool next_sb = lp->get_bool("sandbox").value_or(local->sandbox);
+          if (next_sb && !trim_ascii(lp->get_string("custom_wrapper").value_or(local->custom_wrapper)).empty())
             return std::unexpected(*id + ": Bubblewrap and a custom wrapper cannot be enabled together");
+          if (next_sb && lp->get_bool("portable_home").value_or(local->portable_home))
+            return std::unexpected(*id + ": Bubblewrap sandbox and portable home cannot be enabled together");
         }
       }
       review["apps"].push_back(std::move(info));
@@ -1290,7 +1470,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
               src.app_id = id;
               src.kind = to_lower_ascii(*kind);
               if (src.kind != "github" && src.kind != "gitlab" && src.kind != "codeberg" &&
-                  src.kind != "forgejo" && src.kind != "zsync" && src.kind != "static") {
+                  src.kind != "forgejo" && src.kind != "zsync" && src.kind != "static" &&
+                  src.kind != "electron-yml") {
                 return std::unexpected("unsupported update source kind: " + src.kind);
               }
               src.repo = us->get_string("repo");
@@ -1304,6 +1485,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
               src.filename_glob = us->get_string("filename_glob");
               src.tag_prefix = us->get_string("tag_prefix");
               src.allow_prereleases = us->get_bool("allow_prereleases").value_or(false);
+              src.pinned = us->get_bool("pinned").value_or(false);
               auto local = db.get_update_source(id);
               if (!local) return std::unexpected(local.error());
               src.allow_unverified = (*local && src.same_origin(**local) && (*local)->allow_unverified) ||
@@ -1322,21 +1504,31 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
             if (auto v = lp->get_string("hidpi_scale")) prof.hidpi_scale = *v;
             if (auto v = lp->get_string("wayland_hint")) prof.wayland_hint = *v;
             if (auto v = lp->get_string("custom_wrapper")) prof.custom_wrapper = *v;
+            if (auto v = lp->get_string("sandbox_extra_paths")) prof.sandbox_extra_paths = *v;
+            if (auto v = lp->get_string("custom_wm_class")) prof.custom_wm_class = sanitize_desktop_value(trim_ascii(*v));
             if (auto b = lp->get_bool("gamemode")) prof.gamemode = *b;
             if (auto b = lp->get_bool("mangohud")) prof.mangohud = *b;
             if (auto b = lp->get_bool("sandbox")) prof.sandbox = *b;
+            if (auto b = lp->get_bool("sandbox_net")) prof.sandbox_net = *b;
+            if (auto b = lp->get_bool("sandbox_strict_dev")) prof.sandbox_strict_dev = *b;
+            if (auto b = lp->get_bool("portable_home")) prof.portable_home = *b;
             if (auto b = lp->get_bool("extract_and_run")) prof.extract_and_run = *b;
             if (auto b = lp->get_bool("manage_symlink")) prof.manage_symlink = *b;
             if (auto b = lp->get_bool("autostart")) prof.autostart = *b;
+            if (auto n = lp->get_int("autostart_delay"); n && *n >= 0) {
+              prof.autostart_delay = static_cast<uint32_t>(std::min<int64_t>(*n, 300));
+            }
             if (const Json* ej = lp->find("env"); ej && ej->is_object()) {
               prof.env = extract_import_env(*ej);
             }
             if (prof.sandbox && !trim_ascii(prof.custom_wrapper).empty())
               return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
+            if (prof.sandbox && prof.portable_home)
+              return std::unexpected("Bubblewrap sandbox and portable home cannot be enabled together");
             if (auto ok = db.upsert_launch_profile(prof); !ok) return ok;
             auto record = db.get_app(id);
             if (!record || !*record) return std::unexpected("app missing during import");
-            if (auto ok = set_app_autostart(paths, **record, prof.autostart); !ok) return ok;
+            if (auto ok = set_app_autostart(paths, **record, prof.autostart, prof.autostart_delay); !ok) return ok;
             if (auto ok = set_cli_symlink(paths, **record, prof.manage_symlink); !ok) return ok;
             if (auto ok = db.upsert_app(**record); !ok) return ok;
           }
@@ -1396,13 +1588,23 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     auto s_res = db.get_settings(paths);
     if (!s_res) return std::unexpected(s_res.error());
     Settings s = *s_res;
+    TokenStore tokens = load_stored_tokens(paths);
     bool mutated = false;
+    bool tokens_mutated = false;
 
     for (size_t i = 1; i < args.size(); ++i) {
       const auto& a = args[i];
       if (a == "--appimages-dir") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         s.appimages_dir = *v; mutated = true;
+      } else if (a == "--github-token") {
+        auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
+        tokens.github = v->empty() ? std::nullopt : std::optional<std::string>(*v);
+        tokens_mutated = true;
+      } else if (a == "--gitlab-token") {
+        auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
+        tokens.gitlab = v->empty() ? std::nullopt : std::optional<std::string>(*v);
+        tokens_mutated = true;
       } else if (a == "--interval") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         uint64_t n = 0;
@@ -1431,8 +1633,15 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (mutated) {
       if (auto ok = db.save_settings(s); !ok) return std::unexpected(ok.error());
     }
-    if (json) print_json_ok(s.to_json());
-    else std::cout << s.to_json().dump() << "\n";
+    if (tokens_mutated) {
+      if (auto ok = save_stored_tokens(paths, tokens); !ok) return std::unexpected(ok.error());
+    }
+    Json out = s.to_json();
+    TokenStore active = load_stored_tokens(paths);
+    out["has_github_token"] = active.github.has_value();
+    out["has_gitlab_token"] = active.gitlab.has_value();
+    if (json) print_json_ok(out);
+    else std::cout << out.dump() << "\n";
     return {};
   }
 

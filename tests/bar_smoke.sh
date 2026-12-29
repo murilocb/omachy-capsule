@@ -210,11 +210,11 @@ case "$*" in
   "--json remove beta --trash --data-dir /tmp/cfg/beta")
     echo '{"ok":true,"data":{"removed":"beta","name":"Beta","trashed":true,"cleaned_data":true}}'
     ;;
-  "--json source alpha --kind github --repo bad --url  --glob  --tag-prefix  --prereleases false --allow-unverified false")
+  "--json source alpha --kind github --repo bad --url  --glob  --tag-prefix  --prereleases false --allow-unverified false --pin false")
     echo '{"ok":false,"error":"invalid repository format (expected owner/repo): bad"}'
     exit 1
     ;;
-  "--json config alpha --args  --env-clear --wrapper  --hidpi auto --wayland auto --gamemode false --mangohud false --sandbox false --extract-and-run false --autostart false")
+  "--json config alpha --args  --env-clear --wrapper  --hidpi auto --wayland auto --gamemode false --mangohud false --sandbox false --sandbox-net true --sandbox-strict-dev false --sandbox-paths  --portable-home false --extract-and-run false --wm-class  --autostart false --autostart-delay 0")
     echo '{"ok":true,"data":{"app_id":"alpha"}}'
     ;;
   *) exit 2 ;;
@@ -244,6 +244,12 @@ ShellRoot {
     property bool setKeepBackup: true
     property bool setSymlinks: true
     property bool setWatchFolder: false
+    property string setGithubToken: ""
+    property string setGitlabToken: ""
+    property bool setHasGithubToken: false
+    property bool setHasGitlabToken: false
+    property bool setClearGithubToken: false
+    property bool setClearGitlabToken: false
     property real appsTotalBytes: 1000
     property int backupsCount: 2
     property real backupsTotalBytes: 500

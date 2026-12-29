@@ -28,8 +28,14 @@ struct DownloadSummary {
   uint64_t bytes = 0;
   std::string sha256;
   std::string sha1;
+  std::string sha512;
   std::string final_url;
   std::optional<std::string> etag;
+};
+
+struct TokenStore {
+  std::optional<std::string> github;
+  std::optional<std::string> gitlab;
 };
 
 using ProgressCallback = std::function<void(uint64_t downloaded, std::optional<uint64_t> total)>;
@@ -45,7 +51,9 @@ public:
       std::optional<std::string_view> etag,
       std::optional<std::string_view> github_token,
       std::optional<std::string_view> accept,
-      size_t max_bytes, bool metadata_only = false) const;
+      size_t max_bytes,
+      bool metadata_only = false,
+      std::optional<std::string_view> gitlab_token = std::nullopt) const;
 
   /// Returns std::nullopt if server returned HTTP 200 (no Range support) instead of 206.
   std::expected<std::optional<std::vector<uint8_t>>, std::string> get_range(
@@ -67,6 +75,10 @@ std::expected<std::string, std::string> validate_url_policy(std::string_view raw
                                                             bool allow_local_http);
 std::expected<std::string, std::string> resolve_relative_url(std::string_view base_url,
                                                              std::string_view relative);
-std::optional<std::string> discover_github_token();
+struct Paths;
+TokenStore load_stored_tokens(const Paths& paths);
+std::expected<void, std::string> save_stored_tokens(const Paths& paths, const TokenStore& tokens);
+std::optional<std::string> discover_github_token(const Paths* paths = nullptr);
+std::optional<std::string> discover_gitlab_token(const Paths* paths = nullptr);
 
 } // namespace capsule

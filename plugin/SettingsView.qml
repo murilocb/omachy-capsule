@@ -176,6 +176,65 @@ ColumnLayout {
         PanelSeparator { Layout.fillWidth: true }
 
         PanelSectionHeader {
+          text: catalog.t("settings.tokensSection")
+          foreground: host.fg
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+          TextField {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            password: true
+            placeholderText: catalog.t(!!host.setHasGithubToken && !host.setClearGithubToken ? "settings.githubTokenSet" : "settings.githubToken")
+            text: host.setGithubToken || ""
+            foreground: host.fg
+            accent: host.accentCol
+            onTextChanged: {
+              if (host.setGithubToken !== undefined) host.setGithubToken = text
+              if (text.length > 0 && host.setClearGithubToken !== undefined) host.setClearGithubToken = false
+            }
+          }
+          Button {
+            visible: !!host.setHasGithubToken && !host.setClearGithubToken && (host.setGithubToken || "").length === 0
+            text: catalog.t("settings.clearToken")
+            fontSize: Style.font.caption
+            foreground: host.urgentCol
+            bordered: true
+            onClicked: { if (host.setClearGithubToken !== undefined) host.setClearGithubToken = true }
+          }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+          TextField {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            password: true
+            placeholderText: catalog.t(!!host.setHasGitlabToken && !host.setClearGitlabToken ? "settings.gitlabTokenSet" : "settings.gitlabToken")
+            text: host.setGitlabToken || ""
+            foreground: host.fg
+            accent: host.accentCol
+            onTextChanged: {
+              if (host.setGitlabToken !== undefined) host.setGitlabToken = text
+              if (text.length > 0 && host.setClearGitlabToken !== undefined) host.setClearGitlabToken = false
+            }
+          }
+          Button {
+            visible: !!host.setHasGitlabToken && !host.setClearGitlabToken && (host.setGitlabToken || "").length === 0
+            text: catalog.t("settings.clearToken")
+            fontSize: Style.font.caption
+            foreground: host.urgentCol
+            bordered: true
+            onClicked: { if (host.setClearGitlabToken !== undefined) host.setClearGitlabToken = true }
+          }
+        }
+
+        PanelSeparator { Layout.fillWidth: true }
+
+        PanelSectionHeader {
           text: catalog.t("settings.maintenanceSection")
           foreground: host.fg
         }
@@ -325,7 +384,7 @@ ColumnLayout {
       onClicked: {
         var svc = settingsPage.resolveService("save-settings")
         if (svc) {
-          svc.saveGlobalSettings({
+          var payload = {
             appimages_dir: host.setDir.trim(),
             auto_check_enabled: host.setAutoCheck,
             check_interval_minutes: parseInt(host.setInterval, 10) || 360,
@@ -333,8 +392,17 @@ ColumnLayout {
             keep_backup: host.setKeepBackup,
             create_symlinks: host.setSymlinks,
             watch_folder: host.setWatchFolder
-          })
+          }
+          if (host.setClearGithubToken) payload.github_token = ""
+          else if (host.setGithubToken.trim().length > 0) payload.github_token = host.setGithubToken.trim()
+          if (host.setClearGitlabToken) payload.gitlab_token = ""
+          else if (host.setGitlabToken.trim().length > 0) payload.gitlab_token = host.setGitlabToken.trim()
+          svc.saveGlobalSettings(payload)
         }
+        host.setGithubToken = ""
+        host.setGitlabToken = ""
+        host.setClearGithubToken = false
+        host.setClearGitlabToken = false
         host.openView("library")
       }
     }

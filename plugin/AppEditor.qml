@@ -38,7 +38,7 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: Style.space(4)
     Repeater {
-      model: ["github", "gitlab", "codeberg", "zsync", "static"]
+      model: ["github", "gitlab", "codeberg", "zsync", "electron-yml", "static"]
       delegate: Button {
         required property string modelData
         text: modelData
@@ -67,7 +67,7 @@ ColumnLayout {
   TextField {
     Layout.fillWidth: true
     Layout.minimumWidth: 0
-    visible: host.editKind === "zsync" || host.editKind === "static" || host.editKind === "gitlab" || host.editKind === "forgejo"
+    visible: host.editKind === "zsync" || host.editKind === "static" || host.editKind === "electron-yml" || host.editKind === "gitlab" || host.editKind === "forgejo"
     placeholderText: catalog.t("editor.url")
     text: host.editUrl
     foreground: host.fg
@@ -139,6 +139,24 @@ ColumnLayout {
         onToggled: host.editAllowUnverified = !host.editAllowUnverified
       }
     }
+
+    RowLayout {
+      Layout.fillWidth: true
+      Text {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        elide: Text.ElideRight
+        text: catalog.t("editor.pinned")
+        textFormat: Text.PlainText
+        font.family: host.fontFam
+        font.pixelSize: Style.font.caption
+        color: host.fgDim
+      }
+      ToggleSwitch {
+        checked: host.editPinned
+        onToggled: host.editPinned = !host.editPinned
+      }
+    }
   }
 
   PanelSectionHeader {
@@ -174,6 +192,29 @@ ColumnLayout {
     foreground: host.fg
     accent: host.accentCol
     onTextChanged: host.editWrapper = text
+  }
+
+  RowLayout {
+    Layout.fillWidth: true
+    spacing: Style.space(6)
+    TextField {
+      Layout.fillWidth: true
+      Layout.minimumWidth: 0
+      placeholderText: catalog.t("editor.wmClass")
+      text: host.editWmClass
+      foreground: host.fg
+      accent: host.accentCol
+      onTextChanged: host.editWmClass = text
+    }
+    TextField {
+      Layout.preferredWidth: Style.space(110)
+      Layout.minimumWidth: Style.space(84)
+      placeholderText: catalog.t("editor.autostartDelay")
+      text: host.editAutostartDelay
+      foreground: host.fg
+      accent: host.accentCol
+      onTextChanged: host.editAutostartDelay = text
+    }
   }
 
   RowLayout {
@@ -283,6 +324,24 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         elide: Text.ElideRight
+        text: catalog.t("editor.portableHome")
+        textFormat: Text.PlainText
+        font.family: host.fontFam
+        font.pixelSize: Style.font.caption
+        color: host.fgDim
+      }
+      ToggleSwitch {
+        checked: host.editPortableHome
+        onToggled: host.editPortableHome = !host.editPortableHome
+      }
+    }
+
+    RowLayout {
+      Layout.fillWidth: true
+      Text {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        elide: Text.ElideRight
         text: catalog.t("editor.autostart")
         textFormat: Text.PlainText
         font.family: host.fontFam
@@ -293,6 +352,65 @@ ColumnLayout {
         checked: host.editAutostart
         onToggled: host.editAutostart = !host.editAutostart
       }
+    }
+  }
+
+  ColumnLayout {
+    Layout.fillWidth: true
+    visible: host.editSandbox
+    spacing: Style.space(6)
+
+    GridLayout {
+      Layout.fillWidth: true
+      columns: 2
+      columnSpacing: Style.space(10)
+      rowSpacing: Style.space(4)
+
+      RowLayout {
+        Layout.fillWidth: true
+        Text {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          elide: Text.ElideRight
+          text: catalog.t("editor.sandboxNet")
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        ToggleSwitch {
+          checked: host.editSandboxNet
+          onToggled: host.editSandboxNet = !host.editSandboxNet
+        }
+      }
+
+      RowLayout {
+        Layout.fillWidth: true
+        Text {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          elide: Text.ElideRight
+          text: catalog.t("editor.sandboxStrictDev")
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        ToggleSwitch {
+          checked: host.editSandboxStrictDev
+          onToggled: host.editSandboxStrictDev = !host.editSandboxStrictDev
+        }
+      }
+    }
+
+    TextField {
+      Layout.fillWidth: true
+      Layout.minimumWidth: 0
+      placeholderText: catalog.t("editor.sandboxPaths")
+      text: host.editSandboxPaths
+      foreground: host.fg
+      accent: host.accentCol
+      onTextChanged: host.editSandboxPaths = text
     }
   }
 

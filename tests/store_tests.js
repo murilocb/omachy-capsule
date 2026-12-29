@@ -37,9 +37,10 @@ assert.equal(store.data.installedCount, 0)
 assert.equal(store.data.countReady, true)
 store.setItems([
   {update_available: true}, {update_available: true, version_differs: true},
+  {update_available: true, update_source: {pinned: true}},
   {hidden: true, running: true, update_available: true}
 ])
-assert.equal(store.data.updateCount, 2)
+assert.equal(store.data.updateCount, 3)
 assert.equal(store.data.bulkUpdateCount, 1)
 assert.equal(store.data.runningCount, 0)
 assert.equal(store.data.hiddenCount, 1)
@@ -74,6 +75,8 @@ assert.equal(store.releasePageUrl({ kind: "github", repo: "owner/repo?x=1" }), "
 assert.equal(store.releasePageUrl({ kind: "static", url: "file:///etc/passwd" }), "")
 assert.equal(store.releasePageUrl({ kind: "static", url: "http://example.com/a.AppImage" }), "")
 assert.equal(store.releasePageUrl({ kind: "static", url: "https://example.com/a.AppImage" }), "https://example.com/a.AppImage")
+assert.equal(store.releasePageUrl({ kind: "electron-yml", url: "https://data.trezor.io/suite/releases/desktop/latest" }), "https://data.trezor.io/suite/releases/desktop/latest")
+assert.equal(store.releasePageUrl({ kind: "github", repo: "owner/repo", available_page_url: "https://github.com/owner/repo/releases/tag/v2.0" }), "https://github.com/owner/repo/releases/tag/v2.0")
 assert.equal(store.parseDropUrls(["file:///tmp/100%.AppImage"]), "/tmp/100%.AppImage")
 assert.equal(store.parseDropUrls(["file:///tmp/ok%20app.AppImage"]), "/tmp/ok app.AppImage")
 const nowMs = Date.parse("2026-12-16T06:00:00Z")

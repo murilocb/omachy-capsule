@@ -98,6 +98,9 @@ UpdateSource row_to_source(sqlite3_stmt* st) {
   u.available_digest = col_opt_text(st, 14);
   u.verification = col_opt_text(st, 15);
   u.notified_version = col_opt_text(st, 16);
+  u.pinned = sqlite3_column_int64(st, 17) != 0;
+  u.available_notes = col_opt_text(st, 18);
+  u.available_page_url = col_opt_text(st, 19);
   return u;
 }
 
@@ -163,6 +166,7 @@ Json UpdateSource::to_json() const {
   j["tag_prefix"] = Json::from_optional(tag_prefix);
   j["allow_prereleases"] = allow_prereleases;
   j["allow_unverified"] = allow_unverified;
+  j["pinned"] = pinned;
   j["etag"] = Json::from_optional(etag);
   j["last_checked_at"] = Json::from_optional(last_checked_at);
   j["last_error"] = Json::from_optional(last_error);
@@ -170,6 +174,8 @@ Json UpdateSource::to_json() const {
   j["available_url"] = Json::from_optional(available_url);
   j["available_size"] = Json::from_optional(available_size);
   j["available_digest"] = Json::from_optional(available_digest);
+  j["available_notes"] = Json::from_optional(available_notes);
+  j["available_page_url"] = Json::from_optional(available_page_url);
   j["verification"] = Json::from_optional(verification);
   j["notified_version"] = Json::from_optional(notified_version);
   return j;
@@ -187,10 +193,16 @@ Json LaunchProfile::to_json() const {
   j["gamemode"] = gamemode;
   j["mangohud"] = mangohud;
   j["sandbox"] = sandbox;
+  j["sandbox_net"] = sandbox_net;
+  j["sandbox_strict_dev"] = sandbox_strict_dev;
+  j["sandbox_extra_paths"] = sandbox_extra_paths;
+  j["portable_home"] = portable_home;
   j["extract_and_run"] = extract_and_run;
   j["manage_symlink"] = manage_symlink;
   j["custom_wrapper"] = custom_wrapper;
+  j["custom_wm_class"] = custom_wm_class;
   j["autostart"] = autostart;
+  j["autostart_delay"] = static_cast<int64_t>(autostart_delay);
   return j;
 }
 
@@ -295,18 +307,21 @@ std::expected<Database, std::string> Database::open(const fs::path& path) {
 }
 
 std::expected<void, std::string> Database::migrate() {
+  int user_ver = 0;
   {
     StmtGuard g;
     if (sqlite3_prepare_v2(conn_, "PRAGMA user_version", -1, &g.stmt, nullptr) != SQLITE_OK ||
         sqlite3_step(g.stmt) != SQLITE_ROW) return std::unexpected(sqlite3_errmsg(conn_));
-    if (sqlite3_column_int(g.stmt, 0) >= 1) return {};
+    user_ver = sqlite3_column_int(g.stmt, 0);
+    if (user_ver >= 2) return {};
   }
   if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
   auto fail_rollback = [this](std::string err) -> std::expected<void, std::string> {
     (void)exec_sql("ROLLBACK");
     return std::unexpected(std::move(err));
   };
-  if (auto ok = exec_sql(R"SQL(
+  if (user_ver < 1) {
+    if (auto ok = exec_sql(R"SQL(
     CREATE TABLE IF NOT EXISTS apps (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -349,7 +364,10 @@ std::expected<void, std::string> Database::migrate() {
       available_size INTEGER,
       available_digest TEXT,
       verification TEXT,
-      notified_version TEXT
+      notified_version TEXT,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      available_notes TEXT,
+      available_page_url TEXT
     );
     CREATE TABLE IF NOT EXISTS launch_profiles (
       app_id TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
@@ -363,7 +381,13 @@ std::expected<void, std::string> Database::migrate() {
       extract_and_run INTEGER NOT NULL DEFAULT 0,
       manage_symlink INTEGER NOT NULL DEFAULT 1,
       custom_wrapper TEXT NOT NULL DEFAULT '',
-      autostart INTEGER NOT NULL DEFAULT 0
+      autostart INTEGER NOT NULL DEFAULT 0,
+      sandbox_net INTEGER NOT NULL DEFAULT 1,
+      sandbox_strict_dev INTEGER NOT NULL DEFAULT 0,
+      sandbox_extra_paths TEXT NOT NULL DEFAULT '',
+      portable_home INTEGER NOT NULL DEFAULT 0,
+      custom_wm_class TEXT NOT NULL DEFAULT '',
+      autostart_delay INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
@@ -371,32 +395,51 @@ std::expected<void, std::string> Database::migrate() {
     );
     CREATE INDEX IF NOT EXISTS idx_apps_file_path ON apps(file_path);
   )SQL");
-      !ok) {
-    return fail_rollback(ok.error());
-  }
+        !ok) {
+      return fail_rollback(ok.error());
+    }
 
-  for (auto [table, column, type] : std::initializer_list<std::tuple<const char*, const char*, const char*>>{
-           {"apps","favorite","INTEGER NOT NULL DEFAULT 0"}, {"apps","custom_name","TEXT"},
-           {"apps","file_mtime","INTEGER NOT NULL DEFAULT 0"},
-           {"launch_profiles","custom_wrapper","TEXT NOT NULL DEFAULT ''"},
-           {"launch_profiles","autostart","INTEGER NOT NULL DEFAULT 0"}}) {
-    if (sqlite3_table_column_metadata(conn_, nullptr, table, column, nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK) continue;
-    auto sql = std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " + type;
-    if (auto ok = exec_sql(sql.c_str()); !ok) return fail_rollback(ok.error());
+    for (auto [table, column, type] : std::initializer_list<std::tuple<const char*, const char*, const char*>>{
+             {"apps","favorite","INTEGER NOT NULL DEFAULT 0"}, {"apps","custom_name","TEXT"},
+             {"apps","file_mtime","INTEGER NOT NULL DEFAULT 0"},
+             {"launch_profiles","custom_wrapper","TEXT NOT NULL DEFAULT ''"},
+             {"launch_profiles","autostart","INTEGER NOT NULL DEFAULT 0"}}) {
+      if (sqlite3_table_column_metadata(conn_, nullptr, table, column, nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK) continue;
+      auto sql = std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " + type;
+      if (auto ok = exec_sql(sql.c_str()); !ok) return fail_rollback(ok.error());
+    }
+    // Leave old conflicting records accessible for repair. Never drop a user's data.
+    StmtGuard dup;
+    if (sqlite3_prepare_v2(conn_, "SELECT 1 FROM apps GROUP BY file_path HAVING COUNT(*)>1 LIMIT 1",
+                           -1, &dup.stmt, nullptr) != SQLITE_OK) return fail_rollback(sqlite3_errmsg(conn_));
+    int rc = sqlite3_step(dup.stmt);
+    if (rc == SQLITE_DONE) {
+      if (auto ok = exec_sql("CREATE UNIQUE INDEX IF NOT EXISTS unique_app_file ON apps(file_path)"); !ok) return fail_rollback(ok.error());
+    } else if (rc != SQLITE_ROW) return fail_rollback(sqlite3_errmsg(conn_));
+    // Older releases could cache an asset from a different source.
+    if (auto ok = exec_sql("UPDATE update_sources SET etag=NULL,available_version=NULL,available_url=NULL,"
+                           "available_size=NULL,available_digest=NULL,verification=NULL,notified_version=NULL,last_error=NULL,last_checked_at=NULL;");
+        !ok) {
+      return fail_rollback(ok.error());
+    }
   }
-  // Leave old conflicting records accessible for repair. Never drop a user's data.
-  StmtGuard dup;
-  if (sqlite3_prepare_v2(conn_, "SELECT 1 FROM apps GROUP BY file_path HAVING COUNT(*)>1 LIMIT 1",
-                         -1, &dup.stmt, nullptr) != SQLITE_OK) return fail_rollback(sqlite3_errmsg(conn_));
-  int rc = sqlite3_step(dup.stmt);
-  if (rc == SQLITE_DONE) {
-    if (auto ok = exec_sql("CREATE UNIQUE INDEX IF NOT EXISTS unique_app_file ON apps(file_path)"); !ok) return fail_rollback(ok.error());
-  } else if (rc != SQLITE_ROW) return fail_rollback(sqlite3_errmsg(conn_));
-  // Older releases could cache an asset from a different source.
-  if (auto ok = exec_sql("UPDATE update_sources SET etag=NULL,available_version=NULL,available_url=NULL,"
-                         "available_size=NULL,available_digest=NULL,verification=NULL,notified_version=NULL,last_error=NULL,last_checked_at=NULL;"
-                         "PRAGMA user_version=1; COMMIT;");
-      !ok) {
+  if (user_ver < 2) {
+    for (auto [table, column, type] : std::initializer_list<std::tuple<const char*, const char*, const char*>>{
+             {"update_sources","pinned","INTEGER NOT NULL DEFAULT 0"},
+             {"update_sources","available_notes","TEXT"},
+             {"update_sources","available_page_url","TEXT"},
+             {"launch_profiles","sandbox_net","INTEGER NOT NULL DEFAULT 1"},
+             {"launch_profiles","sandbox_strict_dev","INTEGER NOT NULL DEFAULT 0"},
+             {"launch_profiles","sandbox_extra_paths","TEXT NOT NULL DEFAULT ''"},
+             {"launch_profiles","portable_home","INTEGER NOT NULL DEFAULT 0"},
+             {"launch_profiles","custom_wm_class","TEXT NOT NULL DEFAULT ''"},
+             {"launch_profiles","autostart_delay","INTEGER NOT NULL DEFAULT 0"}}) {
+      if (sqlite3_table_column_metadata(conn_, nullptr, table, column, nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK) continue;
+      auto sql = std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " + type;
+      if (auto ok = exec_sql(sql.c_str()); !ok) return fail_rollback(ok.error());
+    }
+  }
+  if (auto ok = exec_sql("PRAGMA user_version=2; COMMIT;"); !ok) {
     return fail_rollback(ok.error());
   }
   return {};
@@ -532,7 +575,7 @@ Database::find_app_by_target(std::string_view target) const {
 std::expected<LibraryCounts, std::string> Database::library_counts() const {
   StmtGuard g;
   constexpr auto sql =
-      "SELECT a.hidden,a.version,a.sha256,u.available_version,u.available_digest,u.tag_prefix FROM apps a "
+      "SELECT a.hidden,a.version,a.sha256,u.available_version,u.available_digest,u.tag_prefix,COALESCE(u.pinned,0) FROM apps a "
       "LEFT JOIN update_sources u ON u.app_id=a.id";
   if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK)
     return std::unexpected(sqlite3_errmsg(conn_));
@@ -541,6 +584,7 @@ std::expected<LibraryCounts, std::string> Database::library_counts() const {
   while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) {
     ++counts.total;
     if (sqlite3_column_int(g.stmt, 0)) { ++counts.hidden; continue; }
+    if (sqlite3_column_int(g.stmt, 6)) continue;
     auto cur_ver = col_opt_text(g.stmt, 1);
     auto cur_sha = col_opt_text(g.stmt, 2);
     auto avail_ver = col_opt_text(g.stmt, 3);
@@ -642,12 +686,12 @@ std::expected<void, std::string> Database::upsert_update_source(const UpdateSour
       app_id, kind, repo, url, filename_glob, tag_prefix,
       allow_prereleases, allow_unverified, etag, last_checked_at, last_error,
       available_version, available_url, available_size, available_digest,
-      verification, notified_version
+      verification, notified_version, pinned, available_notes, available_page_url
     ) VALUES (
       ?1, ?2, ?3, ?4, ?5, ?6,
       ?7, ?8, ?9, ?10, ?11,
       ?12, ?13, ?14, ?15,
-      ?16, ?17
+      ?16, ?17, ?18, ?19, ?20
     )
     ON CONFLICT(app_id) DO UPDATE SET
       kind = excluded.kind,
@@ -665,7 +709,10 @@ std::expected<void, std::string> Database::upsert_update_source(const UpdateSour
       available_size = excluded.available_size,
       available_digest = excluded.available_digest,
       verification = excluded.verification,
-      notified_version = excluded.notified_version
+      notified_version = excluded.notified_version,
+      pinned = excluded.pinned,
+      available_notes = excluded.available_notes,
+      available_page_url = excluded.available_page_url
   )SQL";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -688,6 +735,9 @@ std::expected<void, std::string> Database::upsert_update_source(const UpdateSour
   bind_opt_text(g.stmt, 15, src.available_digest);
   bind_opt_text(g.stmt, 16, src.verification);
   bind_opt_text(g.stmt, 17, src.notified_version);
+  sqlite3_bind_int64(g.stmt, 18, src.pinned ? 1 : 0);
+  bind_opt_text(g.stmt, 19, src.available_notes);
+  bind_opt_text(g.stmt, 20, src.available_page_url);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return {};
 }
@@ -698,7 +748,7 @@ Database::get_update_source(std::string_view app_id) const {
       "SELECT app_id, kind, repo, url, filename_glob, tag_prefix,"
       " allow_prereleases, allow_unverified, etag, last_checked_at, last_error,"
       " available_version, available_url, available_size, available_digest,"
-      " verification, notified_version"
+      " verification, notified_version, pinned, available_notes, available_page_url"
       " FROM update_sources WHERE app_id = ?1";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -717,7 +767,7 @@ Database::get_all_update_sources() const {
       "SELECT app_id, kind, repo, url, filename_glob, tag_prefix,"
       " allow_prereleases, allow_unverified, etag, last_checked_at, last_error,"
       " available_version, available_url, available_size, available_digest,"
-      " verification, notified_version"
+      " verification, notified_version, pinned, available_notes, available_page_url"
       " FROM update_sources";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -761,7 +811,9 @@ std::expected<void, std::string> Database::clear_available_update(std::string_vi
   StmtGuard g;
   static constexpr const char* kSql =
       "UPDATE update_sources SET available_version = NULL, available_url = NULL,"
-      " available_size = NULL, available_digest = NULL, verification = NULL, last_error = NULL, etag = NULL, notified_version = NULL"
+      " available_size = NULL, available_digest = NULL, available_notes = NULL,"
+      " available_page_url = NULL, verification = NULL, last_error = NULL,"
+      " etag = NULL, notified_version = NULL"
       " WHERE app_id = ?1";
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
     return std::unexpected(sqlite3_errmsg(conn_));
@@ -774,6 +826,8 @@ std::expected<void, std::string> Database::clear_available_update(std::string_vi
 std::expected<void, std::string> Database::upsert_launch_profile(const LaunchProfile& p) {
   if (p.sandbox && !trim_ascii(p.custom_wrapper).empty())
     return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
+  if (p.sandbox && p.portable_home)
+    return std::unexpected("Bubblewrap sandbox and portable home cannot be enabled together");
   Json env_obj = Json::object();
   for (const auto& [k, v] : p.env) env_obj[k] = v;
   std::string env_json = env_obj.dump();
@@ -782,8 +836,9 @@ std::expected<void, std::string> Database::upsert_launch_profile(const LaunchPro
     INSERT INTO launch_profiles (
       app_id, args, env_json, hidpi_scale, wayland_hint,
       gamemode, mangohud, sandbox, extract_and_run, manage_symlink,
-      custom_wrapper, autostart
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+      custom_wrapper, autostart, sandbox_net, sandbox_strict_dev,
+      sandbox_extra_paths, portable_home, custom_wm_class, autostart_delay
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
     ON CONFLICT(app_id) DO UPDATE SET
       args = excluded.args,
       env_json = excluded.env_json,
@@ -795,7 +850,13 @@ std::expected<void, std::string> Database::upsert_launch_profile(const LaunchPro
       extract_and_run = excluded.extract_and_run,
       manage_symlink = excluded.manage_symlink,
       custom_wrapper = excluded.custom_wrapper,
-      autostart = excluded.autostart
+      autostart = excluded.autostart,
+      sandbox_net = excluded.sandbox_net,
+      sandbox_strict_dev = excluded.sandbox_strict_dev,
+      sandbox_extra_paths = excluded.sandbox_extra_paths,
+      portable_home = excluded.portable_home,
+      custom_wm_class = excluded.custom_wm_class,
+      autostart_delay = excluded.autostart_delay
   )SQL";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -813,6 +874,12 @@ std::expected<void, std::string> Database::upsert_launch_profile(const LaunchPro
   sqlite3_bind_int64(g.stmt, 10, p.manage_symlink ? 1 : 0);
   bind_text(g.stmt, 11, p.custom_wrapper);
   sqlite3_bind_int64(g.stmt, 12, p.autostart ? 1 : 0);
+  sqlite3_bind_int64(g.stmt, 13, p.sandbox_net ? 1 : 0);
+  sqlite3_bind_int64(g.stmt, 14, p.sandbox_strict_dev ? 1 : 0);
+  bind_text(g.stmt, 15, p.sandbox_extra_paths);
+  sqlite3_bind_int64(g.stmt, 16, p.portable_home ? 1 : 0);
+  bind_text(g.stmt, 17, p.custom_wm_class);
+  sqlite3_bind_int64(g.stmt, 18, static_cast<sqlite3_int64>(std::min<uint32_t>(p.autostart_delay, 300u)));
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return {};
 }
@@ -822,7 +889,8 @@ Database::get_launch_profile(std::string_view app_id) const {
   static constexpr const char* kSql =
       "SELECT app_id, args, env_json, hidpi_scale, wayland_hint,"
       " gamemode, mangohud, sandbox, extract_and_run, manage_symlink,"
-      " custom_wrapper, autostart"
+      " custom_wrapper, autostart, sandbox_net, sandbox_strict_dev,"
+      " sandbox_extra_paths, portable_home, custom_wm_class, autostart_delay"
       " FROM launch_profiles WHERE app_id = ?1";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -848,6 +916,13 @@ Database::get_launch_profile(std::string_view app_id) const {
     p.manage_symlink = sqlite3_column_int64(g.stmt, 9) != 0;
     p.custom_wrapper = col_text(g.stmt, 10);
     p.autostart = sqlite3_column_int64(g.stmt, 11) != 0;
+    p.sandbox_net = sqlite3_column_int64(g.stmt, 12) != 0;
+    p.sandbox_strict_dev = sqlite3_column_int64(g.stmt, 13) != 0;
+    p.sandbox_extra_paths = col_text(g.stmt, 14);
+    p.portable_home = sqlite3_column_int64(g.stmt, 15) != 0;
+    p.custom_wm_class = col_text(g.stmt, 16);
+    sqlite3_int64 dl = sqlite3_column_int64(g.stmt, 17);
+    p.autostart_delay = dl > 0 ? static_cast<uint32_t>(std::min<sqlite3_int64>(dl, 300)) : 0u;
     return p;
   }
   if (rc == SQLITE_DONE) {
@@ -863,7 +938,8 @@ Database::get_all_launch_profiles() const {
   static constexpr const char* kSql =
       "SELECT app_id, args, env_json, hidpi_scale, wayland_hint,"
       " gamemode, mangohud, sandbox, extract_and_run, manage_symlink,"
-      " custom_wrapper, autostart"
+      " custom_wrapper, autostart, sandbox_net, sandbox_strict_dev,"
+      " sandbox_extra_paths, portable_home, custom_wm_class, autostart_delay"
       " FROM launch_profiles";
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -889,6 +965,13 @@ Database::get_all_launch_profiles() const {
     p.manage_symlink = sqlite3_column_int64(g.stmt, 9) != 0;
     p.custom_wrapper = col_text(g.stmt, 10);
     p.autostart = sqlite3_column_int64(g.stmt, 11) != 0;
+    p.sandbox_net = sqlite3_column_int64(g.stmt, 12) != 0;
+    p.sandbox_strict_dev = sqlite3_column_int64(g.stmt, 13) != 0;
+    p.sandbox_extra_paths = col_text(g.stmt, 14);
+    p.portable_home = sqlite3_column_int64(g.stmt, 15) != 0;
+    p.custom_wm_class = col_text(g.stmt, 16);
+    sqlite3_int64 dl = sqlite3_column_int64(g.stmt, 17);
+    p.autostart_delay = dl > 0 ? static_cast<uint32_t>(std::min<sqlite3_int64>(dl, 300)) : 0u;
     std::string id = p.app_id;
     out.emplace(std::move(id), std::move(p));
   }
@@ -967,7 +1050,7 @@ AppView Database::build_app_view(AppRecord app,
       (src.has_value() && src->tag_prefix)
           ? std::optional<std::string_view>(*src->tag_prefix)
           : std::nullopt;
-  if (src && src->available_version) {
+  if (src && src->available_version && !src->pinned) {
     auto st = evaluate_update_status(
         app.version, app.sha256, src->available_version, src->available_digest, tp);
     v.update_available = st.available;

@@ -374,6 +374,25 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   std::string app_id = opts.id_override ? slugify(*opts.id_override) : preview.suggested_id;
   if (auto ok = validate_flat_id(app_id); !ok) return std::unexpected(ok.error());
 
+  int side_by_side_num = 0;
+  if (opts.side_by_side && !opts.id_override) {
+    auto probe_existing = db.get_app(app_id);
+    if (!probe_existing) return std::unexpected(probe_existing.error());
+    if (*probe_existing) {
+      std::string base_id = app_id;
+      for (int n = 2; n <= 99; ++n) {
+        std::string cand = base_id + "-" + std::to_string(n);
+        auto ex = db.get_app(cand);
+        if (!ex) return std::unexpected(ex.error());
+        if (!*ex) {
+          app_id = cand;
+          side_by_side_num = n;
+          break;
+        }
+      }
+    }
+  }
+
   auto lock = AppLock::acquire(paths, app_id);
   if (!lock) return std::unexpected(lock.error());
 
@@ -389,15 +408,35 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
   } else if (existing && existing->custom_name && !trim_ascii(*existing->custom_name).empty()) {
     custom_name = existing->custom_name;
     display_name = *custom_name;
+  } else if (side_by_side_num >= 2) {
+    display_name = preview.name + " (" + std::to_string(side_by_side_num) + ")";
+    custom_name = display_name;
   } else {
     display_name = preview.name;
   }
   const bool keep_hidden = existing ? existing->hidden : false;
 
   const bool install = opts.download_name || (!opts.in_place && settings.move_on_integrate);
-  fs::path dest_path = install ? fs::canonical(appimages_dir, ec) / logical.filename() : canon_src;
+  fs::path dest_dir = fs::canonical(appimages_dir, ec);
   if (ec) return std::unexpected("cannot resolve AppImages directory: " + ec.message());
+  fs::path dest_path = install ? dest_dir / logical.filename() : canon_src;
   const bool publish = dest_path != canon_src;
+  if (publish && opts.side_by_side && fs::exists(fs::symlink_status(dest_path, ec))) {
+    std::string fname = logical.filename().string();
+    std::string stem = fname;
+    std::string ext;
+    if (to_lower_ascii(fname).ends_with(".appimage")) {
+      stem = fname.substr(0, fname.size() - 9);
+      ext = fname.substr(fname.size() - 9);
+    }
+    for (int n = std::max(2, side_by_side_num); n <= 99; ++n) {
+      fs::path cand = dest_dir / (stem + "-" + std::to_string(n) + ext);
+      if (!fs::exists(fs::symlink_status(cand, ec))) {
+        dest_path = cand;
+        break;
+      }
+    }
+  }
   if (publish && !opts.download_name) {
     auto registered = db.find_app_by_file_path(canon_src.string());
     if (!registered) return std::unexpected(registered.error());
@@ -432,13 +471,17 @@ std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
     icon_path = fs::path(*existing->icon_path);
   }
 
+  auto prof_res = db.get_launch_profile(app_id);
+  if (!prof_res) return std::unexpected(prof_res.error());
+
   DesktopFile df = extracted->desktop;
   df.rewrite_for_capsule(resolve_capsule_bin(paths), app_id, dest_path, icon_path, display_name);
+  if (!trim_ascii(prof_res->custom_wm_class).empty()) {
+    df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof_res->custom_wm_class)));
+  }
   if (keep_hidden) df.set("NoDisplay", "true");
   if (auto ok = write_desktop(*desktop_path, df, app_id); !ok) return std::unexpected(ok.error());
 
-  auto prof_res = db.get_launch_profile(app_id);
-  if (!prof_res) return std::unexpected(prof_res.error());
   bool want_symlink = opts.create_symlink.value_or(settings.create_symlinks && prof_res->manage_symlink);
   std::optional<std::string> symlink_path;
   if (want_symlink) {
@@ -572,6 +615,9 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
     }
     DesktopFile df = extracted->desktop;
     df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, dest_path, ic, app.name);
+    if (auto prof = db.get_launch_profile(app.id); prof && !trim_ascii(prof->custom_wm_class).empty()) {
+      df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof->custom_wm_class)));
+    }
     if (app.hidden) df.set("NoDisplay", "true");
     if (auto ok = write_desktop(app.desktop_path, df, app.id); !ok) desktop_error = ok.error();
   }
@@ -864,7 +910,8 @@ Json BackupCleanupReport::to_json() const {
 
 std::expected<void, std::string> set_app_autostart(const Paths& paths,
                                                    const AppRecord& app,
-                                                   bool enabled) {
+                                                   bool enabled,
+                                                   uint32_t delay_secs) {
   auto as_path = paths.autostart_file_for(app.id);
   if (!as_path) return std::unexpected(as_path.error());
   std::error_code ec;
@@ -878,15 +925,20 @@ std::expected<void, std::string> set_app_autostart(const Paths& paths,
 
   fs::create_directories(paths.autostart_dir, ec);
   fs::path bin = resolve_capsule_bin(paths);
+  uint32_t clamped_delay = std::min<uint32_t>(delay_secs, 300u);
+  std::string exec_line = quote_exec_arg(bin.string()) + " launch ";
+  if (clamped_delay > 0) exec_line += "--delay " + std::to_string(clamped_delay) + " ";
+  exec_line += quote_exec_arg(app.id);
   std::string content =
       "[Desktop Entry]\n"
       "Type=Application\n"
       "Name=" + sanitize_desktop_value(app.name) + "\n"
-      "Exec=" + quote_exec_arg(bin.string()) + " launch " + quote_exec_arg(app.id) + "\n"
+      "Exec=" + exec_line + "\n"
       "TryExec=" + sanitize_desktop_value(app.file_path) + "\n"
       "Icon=" + sanitize_desktop_value(app.icon_path.value_or("application-x-executable")) + "\n"
       "Terminal=false\n"
-      "X-GNOME-Autostart-enabled=true\n"
+      "X-GNOME-Autostart-enabled=true\n" +
+      (clamped_delay > 0 ? ("X-GNOME-Autostart-Delay=" + std::to_string(clamped_delay) + "\n") : "") +
       "X-Capsule-Autostart=true\n"
       "X-Capsule-AppId=" + sanitize_desktop_value(app.id) + "\n";
 
@@ -1041,7 +1093,7 @@ std::expected<AppRecord, std::string> rename_app(const Paths& paths,
     }
   }
   if (auto prof = db.get_launch_profile(app.id); prof && prof->autostart) {
-    (void)set_app_autostart(paths, app, true);
+    (void)set_app_autostart(paths, app, true, prof->autostart_delay);
   }
   return app;
 }
@@ -1202,6 +1254,17 @@ std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppReco
         .kind = "sandbox",
         .size_bytes = dir_size_bytes(sandbox_dir),
     });
+  }
+
+  for (std::string_view suffix : {".home", ".config"}) {
+    fs::path pdir(app.file_path + std::string(suffix));
+    if (fs::is_directory(fs::symlink_status(pdir, ec))) {
+      out.push_back(AppDataDir{
+          .path = pdir.string(),
+          .kind = "portable",
+          .size_bytes = dir_size_bytes(pdir),
+      });
+    }
   }
 
   // 2. XDG config & cache directories matching app.id or StartupWMClass safely
@@ -1371,6 +1434,9 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
           DesktopFile df = extracted->desktop;
           std::optional<fs::path> ic = app.icon_path ? std::optional<fs::path>(*app.icon_path) : std::nullopt;
           df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, file_path, ic, app.name);
+          if (!trim_ascii(prof.custom_wm_class).empty()) {
+            df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof.custom_wm_class)));
+          }
           if (app.hidden) df.set("NoDisplay", "true");
           if (write_desktop(*desired, df, app.id, !legacy)) {
             if (legacy) {
@@ -1419,7 +1485,7 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
     if (prof.autostart) {
       if (auto as_p = paths.autostart_file_for(app.id); as_p && !fs::is_regular_file(*as_p, ec)) {
         bool fixed_as = false;
-        if (fix && set_app_autostart(paths, app, true)) fixed_as = true;
+        if (fix && set_app_autostart(paths, app, true, prof.autostart_delay)) fixed_as = true;
         rep.issues.push_back({app.id, "autostart", "Autostart desktop entry missing", fixed_as});
         if (fixed_as) ++rep.fixed_count;
       }

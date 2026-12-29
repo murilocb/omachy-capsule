@@ -1302,6 +1302,114 @@ TEST_CASE(v054_autodetect_digest_and_url_inference) {
   EXPECT(!run_cli({"source", plain_app.id, "--detect"}, p, json).has_value());
 }
 
+TEST_CASE(v060_tokens_electron_yml_catalog_pin_sandbox_and_side_by_side) {
+  std::string yml =
+      "version: 26.12.1\n"
+      "files:\n"
+      "  - url: Trezor-Suite-26.12.1-linux-arm64.AppImage\n"
+      "    sha512: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n"
+      "    size: 100\n"
+      "  - url: Trezor-Suite-26.12.1-linux-x86_64.AppImage\n"
+      "    sha512: J5q4R7kc8+hGB0jfyCsngUUb8M194TYNuq6pd/MsiBQVG3fbK/NdeLpjwp/8xvywGwrmNDHE2Ff1HYX8m0RbDQ==\n"
+      "    size: 177152153\n"
+      "releaseNotes: |\n"
+      "  - Added dark mode\n"
+      "  - Fixed crashes\n";
+  auto parsed_yml = parse_electron_latest_yml(
+      yml, "https://data.trezor.io/suite/releases/desktop/latest/latest-linux.yml",
+      std::nullopt, AppImageArch::X86_64);
+  EXPECT(parsed_yml.has_value());
+  EXPECT(parsed_yml->version == "26.12.1");
+  EXPECT(parsed_yml->asset_name == "Trezor-Suite-26.12.1-linux-x86_64.AppImage");
+  EXPECT(parsed_yml->download_url == "https://data.trezor.io/suite/releases/desktop/latest/Trezor-Suite-26.12.1-linux-x86_64.AppImage");
+  EXPECT(parsed_yml->size == 177152153ULL);
+  EXPECT(parsed_yml->sha512_hex.has_value() && parsed_yml->sha512_hex->size() == 128);
+  EXPECT(parsed_yml->release_notes.has_value() && parsed_yml->release_notes->find("Added dark mode") != std::string::npos);
+  EXPECT(!parse_electron_latest_yml("files: []\n", "https://example.com/latest-linux.yml", std::nullopt, AppImageArch::X86_64).has_value());
+
+  auto feed = Json::parse(R"({
+    "items": [
+      {"name":"Obsidian","description":"Knowledge base","categories":["Office"],"links":[{"type":"GitHub","url":"obsidianmd/obsidian-releases"}]},
+      {"name":"MyObsidianTool","description":"Helper","links":[{"type":"GitHub","url":"acme/obs-tool"}]},
+      {"name":"Broken","description":"No repo","links":[{"type":"Homepage","url":"https://example.com"}]}
+    ]
+  })").value();
+  auto hits = filter_catalog_json(feed, "obsidian", 10);
+  EXPECT(hits.size() == 2 && hits[0].name == "Obsidian" && hits[0].repo == "obsidianmd/obsidian-releases");
+
+  TempDir tmp;
+  Paths p = Paths::in_dir(tmp.path);
+  EXPECT(p.ensure_dirs().has_value());
+  fs::create_directories(p.default_appimages_dir);
+  fs::create_directories(p.home_dir / "Downloads");
+  fs::create_directories(p.home_dir / "Games");
+
+  auto binds = parse_sandbox_extra_paths("~/Downloads:ro, ~/Games:rw, /:rw, /etc:ro", p.home_dir);
+  EXPECT(binds.size() == 2 && !binds[0].read_write && binds[1].read_write);
+
+  bool json = false;
+  EXPECT(run_cli({"settings", "--github-token", "ghp_secret_test_token"}, p, json).has_value());
+  EXPECT((fs::status(p.tokens_path()).permissions() & fs::perms::others_read) == fs::perms::none);
+  EXPECT(load_stored_tokens(p).github == "ghp_secret_test_token");
+  {
+    std::ostringstream cap;
+    auto* old_buf = std::cout.rdbuf(cap.rdbuf());
+    bool j = false;
+    auto ok = run_cli({"--json", "settings"}, p, j);
+    std::cout.rdbuf(old_buf);
+    EXPECT(ok.has_value());
+    EXPECT(cap.str().find("ghp_secret_test_token") == std::string::npos);
+    auto sj = Json::parse(cap.str()).value();
+    EXPECT(sj["data"]["has_github_token"].as_bool() == true);
+    EXPECT(sj["data"]["has_gitlab_token"].as_bool() == false);
+  }
+  EXPECT(run_cli({"settings", "--github-token", ""}, p, json).has_value());
+  EXPECT(!fs::exists(p.tokens_path()));
+
+  auto db = Database::open(p.db_path()).value();
+  auto src1 = tmp.path / "Demo.AppImage";
+  auto src2 = tmp.path / "Demo.AppImage";
+  write_synthetic_elf64(src1, {65, 73, 2}, "DWARFS01v1", std::nullopt);
+  auto app1 = integrate_appimage(p, db, src1, {.copy_instead_of_move = true}).value();
+  EXPECT(app1.id == "demo");
+  auto app2 = integrate_appimage(p, db, src2, {.copy_instead_of_move = true, .side_by_side = true}).value();
+  EXPECT(app2.id == "demo-2" && app2.name == "Demo (2)" && app2.file_path != app1.file_path);
+
+  EXPECT(run_cli({"source", "demo", "--kind", "electron-yml", "--url", "https://data.trezor.io/suite/releases/desktop/latest"}, p, json).has_value());
+  auto us = db.get_update_source("demo").value().value();
+  us.available_version = "2.0.0";
+  us.available_notes = "Changelog item";
+  us.available_page_url = "https://example.com/releases/2.0.0";
+  db.upsert_update_source(us).value();
+  EXPECT(db.library_counts().value().updates == 1);
+  EXPECT(run_cli({"source", "demo", "--pin", "true"}, p, json).has_value());
+  EXPECT(db.library_counts().value().updates == 0);
+  EXPECT(!db.build_app_view(app1, {}).value().update_available);
+  EXPECT(run_cli({"source", "demo", "--pin", "false"}, p, json).has_value());
+  EXPECT(db.library_counts().value().updates == 1);
+
+  EXPECT(!run_cli({"config", "demo", "--sandbox", "true", "--portable-home", "true"}, p, json).has_value());
+  EXPECT(run_cli({"config", "demo", "--sandbox", "true", "--sandbox-net", "false",
+                  "--sandbox-strict-dev", "true", "--sandbox-paths", "~/Downloads:ro",
+                  "--wm-class", "MyCustomWM", "--autostart", "true", "--autostart-delay", "15"},
+                 p, json).has_value());
+  auto prof = db.get_launch_profile("demo").value();
+  EXPECT(prof.sandbox && !prof.sandbox_net && prof.sandbox_strict_dev &&
+         prof.sandbox_extra_paths == "~/Downloads:ro" &&
+         prof.custom_wm_class == "MyCustomWM" && prof.autostart_delay == 15u);
+  {
+    std::ifstream din(app1.desktop_path);
+    std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+    EXPECT(dtxt.find("StartupWMClass=MyCustomWM") != std::string::npos);
+  }
+  {
+    std::ifstream ain(*p.autostart_file_for("demo"));
+    std::string atxt((std::istreambuf_iterator<char>(ain)), std::istreambuf_iterator<char>());
+    EXPECT(atxt.find("--delay 15") != std::string::npos);
+    EXPECT(atxt.find("X-GNOME-Autostart-Delay=15") != std::string::npos);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1330,6 +1438,7 @@ int main() {
   Reg_selective_cleanup_and_autostart_ownership t21;
   Reg_security_hardening_and_batch_queries t22;
   Reg_v054_autodetect_digest_and_url_inference t23;
+  Reg_v060_tokens_electron_yml_catalog_pin_sandbox_and_side_by_side t24;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

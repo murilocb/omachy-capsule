@@ -152,6 +152,128 @@ Flickable {
           font.pixelSize: Style.font.bodySmall
           color: host.fgDim
         }
+
+        RowLayout {
+          Layout.fillWidth: true
+          visible: host.previewData && !host.previewData.is_repo && !!host.previewData.file_path
+          spacing: Style.space(6)
+          Button {
+            iconText: "󰐊"
+            iconSize: Style.font.caption
+            text: catalog.t("integrate.tryOnce")
+            fontSize: Style.font.caption
+            bordered: true
+            onClicked: {
+              var svc = host.service ? host.service() : Store.service()
+              if (svc && host.previewData && host.previewData.file_path) {
+                svc.tryRunApp(host.previewData.file_path, true)
+                host.dismissIfUnpinned()
+              }
+            }
+          }
+          Item { Layout.fillWidth: true }
+        }
+      }
+    }
+
+    PanelSeparator { Layout.fillWidth: true }
+
+    PanelSectionHeader {
+      text: catalog.t("integrate.catalogSection")
+      foreground: host.fg
+    }
+
+    RowLayout {
+      Layout.fillWidth: true
+      spacing: Style.space(8)
+
+      TextField {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        placeholderText: catalog.t("integrate.catalogPlaceholder")
+        text: host.catalogQuery
+        foreground: host.fg
+        accent: host.accentCol
+        onTextChanged: host.catalogQuery = text
+        onAccepted: host.runCatalogSearch(text)
+      }
+
+      Button {
+        iconText: "󰍉"
+        iconSize: Style.font.bodySmall
+        text: host.catalogLoading ? catalog.t("integrate.searching") : catalog.t("integrate.searchBtn")
+        fontSize: Style.font.bodySmall
+        bordered: true
+        enabled: host.catalogQuery.trim().length >= 2 && !host.catalogLoading
+        onClicked: host.runCatalogSearch(host.catalogQuery)
+      }
+    }
+
+    ColumnLayout {
+      Layout.fillWidth: true
+      visible: host.catalogResults && host.catalogResults.length > 0
+      spacing: Style.space(4)
+
+      Repeater {
+        model: host.catalogResults || []
+        delegate: Rectangle {
+          required property var modelData
+          Layout.fillWidth: true
+          implicitHeight: catRow.implicitHeight + Style.space(12)
+          radius: Style.cornerRadius
+          color: host.subtleFill
+          border.width: 1
+          border.color: host.borderHairline
+
+          RowLayout {
+            id: catRow
+            anchors.fill: parent
+            anchors.margins: Style.space(6)
+            spacing: Style.space(8)
+
+            ColumnLayout {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              spacing: Style.space(1)
+              Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                elide: Text.ElideRight
+                text: (modelData.name || "") + "  ·  " + (modelData.repo || "")
+                textFormat: Text.PlainText
+                font.family: host.fontFam
+                font.pixelSize: Style.font.bodySmall
+                font.weight: Font.DemiBold
+                color: host.fg
+              }
+              Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                elide: Text.ElideRight
+                visible: !!modelData.description
+                text: modelData.description || ""
+                textFormat: Text.PlainText
+                font.family: host.fontFam
+                font.pixelSize: Style.font.caption
+                color: host.fgDim
+              }
+            }
+
+            Button {
+              text: catalog.t("integrate.selectCatalog")
+              fontSize: Style.font.caption
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(4)
+              bordered: true
+              accent: host.accentCol
+              onClicked: {
+                var spec = (modelData.kind || "github") + ":" + (modelData.repo || "")
+                host.addSourceInput = spec
+                host.runPreview(spec)
+              }
+            }
+          }
+        }
       }
     }
 
@@ -202,6 +324,17 @@ Flickable {
 
     Toggle {
       Layout.fillWidth: true
+      label: catalog.t("integrate.sideBySide")
+      description: catalog.t("integrate.sideBySideDesc")
+      checked: host.addSideBySide
+      foreground: host.fg
+      accent: host.accentCol
+      titleSize: Style.font.body
+      onClicked: host.addSideBySide = !host.addSideBySide
+    }
+
+    Toggle {
+      Layout.fillWidth: true
       label: catalog.t("integrate.allowUnverified")
       description: catalog.t("integrate.allowUnverifiedDesc")
       checked: host.addAllowUnverified
@@ -224,6 +357,7 @@ Flickable {
         onClicked: {
           host.previewData = null
           host.addAllowUnverified = false
+          host.addSideBySide = false
           host.openView("library")
         }
       }
@@ -239,10 +373,11 @@ Flickable {
         onClicked: {
           var svc = host.service ? host.service() : Store.service()
           if (svc) {
-            svc.integrateSource(host.addSourceInput.trim(), host.addInPlace, "", host.addAllowUnverified)
+            svc.integrateSource(host.addSourceInput.trim(), host.addInPlace, "", host.addAllowUnverified, host.addSideBySide)
           }
           host.addSourceInput = ""
           host.addAllowUnverified = false
+          host.addSideBySide = false
           host.previewData = null
           host.openView("library")
         }

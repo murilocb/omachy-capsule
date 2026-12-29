@@ -1,14 +1,19 @@
 #include "launch.hpp"
 #include "desktop.hpp"
+#include "elf.hpp"
 #include "hyprland.hpp"
 #include "procs.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace capsule {
@@ -76,12 +81,55 @@ std::vector<std::string> split_shell_words(std::string_view input) {
   return out;
 }
 
+std::vector<SandboxPathBind> parse_sandbox_extra_paths(std::string_view raw, const fs::path& home_dir) {
+  std::vector<SandboxPathBind> out;
+  auto is_denied = [](const fs::path& p) {
+    std::string s = p.string();
+    if (s.empty() || s == "/") return true;
+    for (std::string_view d : {"/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/usr", "/bin", "/sbin", "/lib", "/lib64"}) {
+      if (s == d) return true;
+    }
+    return false;
+  };
+
+  size_t pos = 0;
+  while (pos <= raw.size()) {
+    size_t sep = raw.find_first_of(",\n", pos);
+    std::string item = trim_ascii(sep == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, sep - pos));
+    if (!item.empty() && item.find('\0') == std::string::npos) {
+      bool rw = false;
+      if (item.size() > 3 && to_lower_ascii(std::string_view(item).substr(item.size() - 3)) == ":rw") {
+        rw = true;
+        item.resize(item.size() - 3);
+      } else if (item.size() > 3 && to_lower_ascii(std::string_view(item).substr(item.size() - 3)) == ":ro") {
+        rw = false;
+        item.resize(item.size() - 3);
+      }
+      item = trim_ascii(item);
+      if (!item.empty()) {
+        fs::path expanded = expand_tilde(item, home_dir);
+        std::error_code ec;
+        if (expanded.is_absolute() && fs::exists(expanded, ec)) {
+          fs::path canon = fs::canonical(expanded, ec);
+          if (!ec && !is_denied(canon)) {
+            out.push_back(SandboxPathBind{.host_path = std::move(canon), .read_write = rw});
+          }
+        }
+      }
+    }
+    if (sep == std::string_view::npos) break;
+    pos = sep + 1;
+  }
+  return out;
+}
+
 std::expected<bool, std::string> launch_app(const Paths& paths,
                                             const Database& db,
                                             std::string_view target,
                                             bool new_instance,
                                             const std::vector<std::string>& extra_args,
-                                            std::optional<std::string_view> action_id) {
+                                            std::optional<std::string_view> action_id,
+                                            uint32_t delay_secs) {
   auto found = db.find_app_by_target(target);
   if (!found) return std::unexpected(found.error());
   if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
@@ -95,6 +143,10 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
   fs::path app_path(app.file_path);
   if (!fs::is_regular_file(app_path, ec)) {
     return std::unexpected("AppImage file missing: " + app.file_path);
+  }
+
+  if (delay_secs > 0) {
+    std::this_thread::sleep_for(std::chrono::seconds(std::min<uint32_t>(delay_secs, 300u)));
   }
 
   std::vector<std::string> action_args;
@@ -116,7 +168,11 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
 
   if (!new_instance && extra_args.empty() && action_args.empty()) {
     auto running = find_running_pids(app_path);
-    std::optional<std::string_view> wm = app.wm_class ? std::optional<std::string_view>(*app.wm_class) : std::nullopt;
+    std::string custom_wm = trim_ascii(prof.custom_wm_class);
+    std::optional<std::string_view> wm =
+        !custom_wm.empty()
+            ? std::optional<std::string_view>(custom_wm)
+            : (app.wm_class ? std::optional<std::string_view>(*app.wm_class) : std::nullopt);
     if (!running.empty() && hyprland_focus_window(wm, running)) {
       return true;
     }
@@ -136,6 +192,8 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
 
   if (prof.sandbox && !trim_ascii(prof.custom_wrapper).empty())
     return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
+  if (prof.sandbox && prof.portable_home)
+    return std::unexpected("Bubblewrap sandbox and portable home cannot be enabled together");
   if (!trim_ascii(prof.custom_wrapper).empty()) {
     fs::path wrapper = expand_tilde(trim_ascii(prof.custom_wrapper), paths.home_dir);
     if (!fs::is_regular_file(wrapper, ec)) {
@@ -158,18 +216,33 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
         "--ro-bind", "/lib", "/lib",
         "--ro-bind", "/etc", "/etc",
         "--proc", "/proc",
-        "--dev-bind", "/dev", "/dev",
         "--tmpfs", "/tmp",
     });
+    if (!prof.sandbox_net) argv.push_back("--unshare-net");
+    if (prof.sandbox_strict_dev) {
+      argv.insert(argv.end(), {"--dev", "/dev"});
+      if (fs::exists("/dev/dri", ec)) argv.insert(argv.end(), {"--dev-bind", "/dev/dri", "/dev/dri"});
+      if (fs::exists("/sys/dev/char", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys/dev/char", "/sys/dev/char"});
+      if (fs::exists("/sys/devices", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys/devices", "/sys/devices"});
+    } else {
+      argv.insert(argv.end(), {"--dev-bind", "/dev", "/dev"});
+      if (fs::exists("/sys", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys", "/sys"});
+    }
     if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
     if (fs::exists("/sbin", ec)) argv.insert(argv.end(), {"--ro-bind", "/sbin", "/sbin"});
     if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
-    if (fs::exists("/sys", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys", "/sys"});
     if (const char* rtd = std::getenv("XDG_RUNTIME_DIR"); rtd && fs::exists(rtd, ec)) {
       argv.insert(argv.end(), {"--bind", rtd, rtd});
     }
+    argv.insert(argv.end(), {"--bind", sandbox_home.string(), paths.home_dir.string()});
+    for (const auto& extra : parse_sandbox_extra_paths(prof.sandbox_extra_paths, paths.home_dir)) {
+      argv.insert(argv.end(), {
+          extra.read_write ? "--bind" : "--ro-bind",
+          extra.host_path.string(),
+          extra.host_path.string(),
+      });
+    }
     argv.insert(argv.end(), {
-        "--bind", sandbox_home.string(), paths.home_dir.string(),
         "--ro-bind", canon_app.string(), "/app.AppImage",
         "--", "/app.AppImage",
     });
@@ -178,6 +251,17 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
   }
 
   argv.insert(argv.end(), args.begin(), args.end());
+
+  if (prof.portable_home && !prof.sandbox) {
+    fs::path portable_home = fs::path(app.file_path + ".home");
+    fs::path portable_cfg = fs::path(app.file_path + ".config");
+    fs::create_directories(portable_home, ec);
+    fs::create_directories(portable_cfg, ec);
+    (void)set_file_mode(portable_home, 0700);
+    (void)set_file_mode(portable_cfg, 0700);
+    ::setenv("HOME", portable_home.c_str(), 1);
+    ::setenv("XDG_CONFIG_HOME", portable_cfg.c_str(), 1);
+  }
 
   ::setenv("DESKTOPINTEGRATION", "1", 1);
   if (prof.extract_and_run || prof.sandbox || !has_fuse2()) {
@@ -222,6 +306,92 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
 
   ::execv(cargv[0], cargv.data());
   return std::unexpected("execv failed for " + argv[0] + ": " + std::strerror(errno));
+}
+
+std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
+                                                       const fs::path& file_path,
+                                                       bool use_sandbox,
+                                                       bool sandbox_net,
+                                                       const std::vector<std::string>& extra_args) {
+  std::error_code ec;
+  fs::path canon = fs::canonical(file_path, ec);
+  if (ec || !fs::is_regular_file(canon, ec)) {
+    return std::unexpected("AppImage file not found: " + file_path.string());
+  }
+  auto insp = inspect_appimage(canon);
+  if (!insp) return std::unexpected(insp.error());
+  if (!format_is_valid(insp->format)) {
+    return std::unexpected(file_path.string() + " is not a valid AppImage");
+  }
+
+  (void)set_file_mode(canon, 0755);
+
+  if (use_sandbox) {
+    auto bwrap = which_in_path("bwrap");
+    if (!bwrap) return std::unexpected("sandbox mode requested but 'bwrap' is not installed");
+    std::string tmpl = (fs::temp_directory_path() / "capsule-try-XXXXXX").string();
+    char* created = ::mkdtemp(tmpl.data());
+    if (!created) return std::unexpected("failed to create temporary sandbox directory");
+    fs::path tmp_home(created);
+
+    std::vector<std::string> argv = {
+        bwrap->string(),
+        "--die-with-parent",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/lib", "/lib",
+        "--ro-bind", "/etc", "/etc",
+        "--proc", "/proc",
+        "--dev-bind", "/dev", "/dev",
+        "--tmpfs", "/tmp",
+    };
+    if (!sandbox_net) argv.push_back("--unshare-net");
+    if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
+    if (fs::exists("/sbin", ec)) argv.insert(argv.end(), {"--ro-bind", "/sbin", "/sbin"});
+    if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
+    if (fs::exists("/sys", ec)) argv.insert(argv.end(), {"--ro-bind", "/sys", "/sys"});
+    if (const char* rtd = std::getenv("XDG_RUNTIME_DIR"); rtd && fs::exists(rtd, ec)) {
+      argv.insert(argv.end(), {"--bind", rtd, rtd});
+    }
+    argv.insert(argv.end(), {
+        "--bind", tmp_home.string(), paths.home_dir.string(),
+        "--ro-bind", canon.string(), "/app.AppImage",
+        "--", "/app.AppImage",
+    });
+    argv.insert(argv.end(), extra_args.begin(), extra_args.end());
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+      fs::remove_all(tmp_home, ec);
+      return std::unexpected("fork failed");
+    }
+    if (pid == 0) {
+      ::setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 1);
+      ::setenv("DESKTOPINTEGRATION", "1", 1);
+      std::vector<char*> cargv;
+      cargv.reserve(argv.size() + 1);
+      for (auto& s : argv) cargv.push_back(s.data());
+      cargv.push_back(nullptr);
+      ::execv(cargv[0], cargv.data());
+      ::_exit(127);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    fs::remove_all(tmp_home, ec);
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 1;
+  }
+
+  std::vector<std::string> argv = {canon.string()};
+  argv.insert(argv.end(), extra_args.begin(), extra_args.end());
+  if (!has_fuse2()) ::setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 1);
+  ::setenv("DESKTOPINTEGRATION", "1", 1);
+
+  std::vector<char*> cargv;
+  cargv.reserve(argv.size() + 1);
+  for (auto& s : argv) cargv.push_back(s.data());
+  cargv.push_back(nullptr);
+  ::execv(cargv[0], cargv.data());
+  return std::unexpected("execv failed for " + canon.string() + ": " + std::strerror(errno));
 }
 
 } // namespace capsule

@@ -107,12 +107,16 @@ ColumnLayout {
       var source = src ? [src.kind, src.repo, src.url, src.filename_glob, src.tag_prefix].filter(Boolean).join(" · ")
                        : catalog.t("inspector.noSource")
       if (src && src.allow_prereleases) source += " · " + catalog.t("editor.prereleases")
+      if (src && src.pinned) source += " · " + catalog.t("row.pinned")
       lines.push(catalog.t("review.source") + " — " + source)
     }
     if (entry.profile) {
       var profFields = fields(entry.profile, {
-        autostart: "editor.autostart", custom_wrapper: "review.wrapper", args: "editor.args",
-        sandbox: "editor.sandbox", manage_symlink: "review.symlink",
+        autostart: "editor.autostart", autostart_delay: "editor.autostartDelay",
+        custom_wrapper: "review.wrapper", custom_wm_class: "editor.wmClass", args: "editor.args",
+        sandbox: "editor.sandbox", sandbox_net: "editor.sandboxNet",
+        sandbox_strict_dev: "editor.sandboxStrictDev", sandbox_extra_paths: "editor.sandboxPaths",
+        portable_home: "editor.portableHome", manage_symlink: "review.symlink",
         extract_and_run: "editor.extractAndRun", gamemode: "editor.gamemode",
         mangohud: "editor.mangohud", wayland_hint: "review.wayland", hidpi_scale: "review.hidpi"
       })

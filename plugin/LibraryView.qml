@@ -440,6 +440,7 @@ Item {
                     var parts = []
                     if (modelData.running) parts.push(catalog.t("row.running"))
                     if (modelData.version) parts.push(modelData.version)
+                    if (modelData.update_source && modelData.update_source.pinned) parts.push(catalog.t("row.pinned"))
                     var sz = Store.formatBytes(modelData.size_bytes)
                     if (sz && sz !== "0 B") parts.push(sz)
                     if (modelData.file_exists === false) parts.push(catalog.t("row.missingFile"))
@@ -665,6 +666,18 @@ Item {
             Text {
               Layout.fillWidth: true
               Layout.minimumWidth: 0
+              visible: host.selectedApp && host.selectedApp.update_source && !!host.selectedApp.update_source.pinned
+              text: "󰐃 " + catalog.t("row.pinned")
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              font.family: host.fontFam
+              font.pixelSize: Style.font.caption
+              color: host.fgDim
+            }
+
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
               visible: host.selectedApp && !!host.selectedApp.update_available
               text: host.selectedApp && host.selectedApp.update_source
                 ? ("󰇚 " + (host.selectedApp.version || "?") + " → " + (host.selectedApp.update_source.available_version || "latest"))
@@ -864,6 +877,47 @@ Item {
                 width: parent.width
                 visible: host.inspectorTab === "overview"
                 spacing: Style.space(10)
+
+                PanelSectionHeader {
+                  visible: host.selectedApp && !!host.selectedApp.update_available &&
+                           host.selectedApp.update_source && !!host.selectedApp.update_source.available_notes
+                  text: catalog.t("inspector.releaseNotes")
+                  foreground: host.fg
+                }
+
+                Rectangle {
+                  Layout.fillWidth: true
+                  visible: host.selectedApp && !!host.selectedApp.update_available &&
+                           host.selectedApp.update_source && !!host.selectedApp.update_source.available_notes
+                  implicitHeight: Math.min(Style.space(180), notesText.implicitHeight + Style.space(16))
+                  radius: Style.cornerRadius
+                  color: host.subtleFill
+                  border.width: 1
+                  border.color: host.borderHairline
+                  clip: true
+
+                  Flickable {
+                    anchors.fill: parent
+                    anchors.margins: Style.space(8)
+                    contentWidth: width
+                    contentHeight: notesText.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    Text {
+                      id: notesText
+                      width: parent.width
+                      wrapMode: Text.WordWrap
+                      text: (host.selectedApp && host.selectedApp.update_source && host.selectedApp.update_source.available_notes)
+                        ? String(host.selectedApp.update_source.available_notes)
+                        : ""
+                      textFormat: Text.PlainText
+                      font.family: host.fontFam
+                      font.pixelSize: Style.font.caption
+                      color: host.fgDim
+                    }
+                  }
+                }
 
                 PanelSectionHeader {
                   text: catalog.t("inspector.actions")

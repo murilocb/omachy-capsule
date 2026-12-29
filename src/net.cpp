@@ -1,4 +1,6 @@
 #include "net.hpp"
+#include "install.hpp"
+#include "json.hpp"
 #include "paths.hpp"
 
 #include <arpa/inet.h>
@@ -184,6 +186,7 @@ struct FileWriteState {
   std::ofstream* file = nullptr;
   EVP_MD_CTX* sha256 = nullptr;
   EVP_MD_CTX* sha1 = nullptr;
+  EVP_MD_CTX* sha512 = nullptr;
   uint64_t written = 0;
   uint64_t max_bytes = 0;
   bool exceeded = false;
@@ -206,6 +209,7 @@ size_t file_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
   }
   EVP_DigestUpdate(st->sha256, ptr, n);
   EVP_DigestUpdate(st->sha1, ptr, n);
+  EVP_DigestUpdate(st->sha512, ptr, n);
   st->written += n;
   if (st->on_progress && *st->on_progress) {
     (*st->on_progress)(st->written, st->headers ? st->headers->content_length : std::nullopt);
@@ -373,10 +377,13 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
     std::optional<std::string_view> etag,
     std::optional<std::string_view> github_token,
     std::optional<std::string_view> accept,
-    size_t max_bytes, bool metadata_only) const {
+    size_t max_bytes,
+    bool metadata_only,
+    std::optional<std::string_view> gitlab_token) const {
   auto valid = validate_url(raw_url);
   if (!valid) return std::unexpected(valid.error());
   std::string current = *valid;
+  std::string initial_host = to_lower_ascii(get_url_host(current));
   bool head = metadata_only;
 
   for (int hop = 0; hop <= kMaxRedirects; ++hop) {
@@ -391,8 +398,12 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
     SlistGuard slist;
     if (accept && !accept->empty()) slist.append("Accept: " + std::string(*accept));
     if (etag && !etag->empty()) slist.append("If-None-Match: " + std::string(*etag));
-    if (github_token && !github_token->empty() && get_url_host(current) == "api.github.com") {
+    std::string cur_host = to_lower_ascii(get_url_host(current));
+    if (github_token && !github_token->empty() && cur_host == "api.github.com") {
       slist.append("Authorization: Bearer " + std::string(*github_token));
+    }
+    if (gitlab_token && !gitlab_token->empty() && !initial_host.empty() && cur_host == initial_host) {
+      slist.append("PRIVATE-TOKEN: " + std::string(*gitlab_token));
     }
 
     bool allow_local = allow_local_http_;
@@ -551,16 +562,19 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
 
     EVP_MD_CTX* sha256_ctx = EVP_MD_CTX_new();
     EVP_MD_CTX* sha1_ctx = EVP_MD_CTX_new();
-    if (!sha256_ctx || !sha1_ctx) {
+    EVP_MD_CTX* sha512_ctx = EVP_MD_CTX_new();
+    if (!sha256_ctx || !sha1_ctx || !sha512_ctx) {
       if (sha256_ctx) EVP_MD_CTX_free(sha256_ctx);
       if (sha1_ctx) EVP_MD_CTX_free(sha1_ctx);
+      if (sha512_ctx) EVP_MD_CTX_free(sha512_ctx);
       return std::unexpected("failed to initialize digest context");
     }
     EVP_DigestInit_ex(sha256_ctx, EVP_sha256(), nullptr);
     EVP_DigestInit_ex(sha1_ctx, EVP_sha1(), nullptr);
+    EVP_DigestInit_ex(sha512_ctx, EVP_sha512(), nullptr);
 
     HeaderState headers;
-    FileWriteState wst{&out, sha256_ctx, sha1_ctx, 0, max_bytes, false, false, &headers, &on_progress};
+    FileWriteState wst{&out, sha256_ctx, sha1_ctx, sha512_ctx, 0, max_bytes, false, false, &headers, &on_progress};
 
     bool allow_local = allow_local_http_;
     curl_easy_setopt(curl.h, CURLOPT_URL, current.c_str());
@@ -585,12 +599,14 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
     long status = 0;
     curl_easy_getinfo(curl.h, CURLINFO_RESPONSE_CODE, &status);
 
-    uint8_t d256[EVP_MAX_MD_SIZE], d1[EVP_MAX_MD_SIZE];
-    unsigned int l256 = 0, l1 = 0;
+    uint8_t d256[EVP_MAX_MD_SIZE], d1[EVP_MAX_MD_SIZE], d512[EVP_MAX_MD_SIZE];
+    unsigned int l256 = 0, l1 = 0, l512 = 0;
     EVP_DigestFinal_ex(sha256_ctx, d256, &l256);
     EVP_DigestFinal_ex(sha1_ctx, d1, &l1);
+    EVP_DigestFinal_ex(sha512_ctx, d512, &l512);
     EVP_MD_CTX_free(sha256_ctx);
     EVP_MD_CTX_free(sha1_ctx);
+    EVP_MD_CTX_free(sha512_ctx);
 
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
       if (!headers.location) return std::unexpected("redirect missing Location header");
@@ -615,6 +631,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
         .bytes = wst.written,
         .sha256 = hex_encode(std::span<const uint8_t>(d256, l256)),
         .sha1 = hex_encode(std::span<const uint8_t>(d1, l1)),
+        .sha512 = hex_encode(std::span<const uint8_t>(d512, l512)),
         .final_url = current,
         .etag = std::move(headers.etag),
     };
@@ -622,12 +639,86 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
   return std::unexpected("too many redirects downloading " + std::string(raw_url));
 }
 
-std::optional<std::string> discover_github_token() {
+TokenStore load_stored_tokens(const Paths& paths) {
+  TokenStore out;
+  std::error_code ec;
+  fs::path p = paths.tokens_path();
+  auto st = fs::symlink_status(p, ec);
+  if (ec || !fs::is_regular_file(st)) return out;
+  uint64_t sz = fs::file_size(p, ec);
+  if (ec || sz == 0 || sz > 64 * 1024) return out;
+  std::ifstream in(p);
+  if (!in) return out;
+  std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  auto parsed = Json::parse(raw);
+  if (!parsed || !parsed->is_object()) return out;
+  if (auto gh = parsed->get_string("github"); gh) {
+    std::string t = trim_ascii(*gh);
+    if (!t.empty() && t.find_first_of("\r\n\0") == std::string::npos) out.github = std::move(t);
+  }
+  if (auto gl = parsed->get_string("gitlab"); gl) {
+    std::string t = trim_ascii(*gl);
+    if (!t.empty() && t.find_first_of("\r\n\0") == std::string::npos) out.gitlab = std::move(t);
+  }
+  return out;
+}
+
+std::expected<void, std::string> save_stored_tokens(const Paths& paths, const TokenStore& tokens) {
+  auto clean = [](const std::optional<std::string>& raw) -> std::expected<std::optional<std::string>, std::string> {
+    if (!raw) return std::optional<std::string>{std::nullopt};
+    std::string t = trim_ascii(*raw);
+    if (t.empty()) return std::optional<std::string>{std::nullopt};
+    if (t.find_first_of("\r\n\0") != std::string::npos) {
+      return std::unexpected("token contains invalid control characters");
+    }
+    return std::optional<std::string>{std::move(t)};
+  };
+  auto gh = clean(tokens.github);
+  if (!gh) return std::unexpected(gh.error());
+  auto gl = clean(tokens.gitlab);
+  if (!gl) return std::unexpected(gl.error());
+
+  fs::path p = paths.tokens_path();
+  std::error_code ec;
+  if (!*gh && !*gl) {
+    if (fs::is_regular_file(fs::symlink_status(p, ec))) fs::remove(p, ec);
+    return {};
+  }
+  fs::create_directories(paths.config_dir, ec);
+  if (ec) return std::unexpected("failed to create config directory: " + ec.message());
+  (void)set_file_mode(paths.config_dir, 0700);
+  Json obj = Json::object();
+  if (*gh) obj["github"] = **gh;
+  if (*gl) obj["gitlab"] = **gl;
+  std::string dumped = obj.dump() + "\n";
+  return atomic_write_bytes(
+      p,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(dumped.data()), dumped.size()),
+      0600, true);
+}
+
+std::optional<std::string> discover_github_token(const Paths* paths) {
   for (const char* key : {"GITHUB_TOKEN", "GH_TOKEN"}) {
     if (const char* v = std::getenv(key); v && *v != '\0') {
       std::string t = trim_ascii(v);
       if (!t.empty()) return t;
     }
+  }
+  if (paths) {
+    if (auto stored = load_stored_tokens(*paths).github; stored) return stored;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> discover_gitlab_token(const Paths* paths) {
+  for (const char* key : {"GITLAB_TOKEN", "GL_TOKEN"}) {
+    if (const char* v = std::getenv(key); v && *v != '\0') {
+      std::string t = trim_ascii(v);
+      if (!t.empty()) return t;
+    }
+  }
+  if (paths) {
+    if (auto stored = load_stored_tokens(*paths).gitlab; stored) return stored;
   }
   return std::nullopt;
 }

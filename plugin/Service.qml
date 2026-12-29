@@ -324,14 +324,23 @@ Item {
     ])
   }
 
-  function integrateSource(source, inPlace, nameOverride, allowUnverified) {
+  function integrateSource(source, inPlace, nameOverride, allowUnverified, sideBySide) {
     var args = [capsuleBin, "--json", "integrate", source]
     if (inPlace) args.push("--in-place")
     if (allowUnverified) args.push("--allow-unverified")
+    if (sideBySide) args.push("--side-by-side")
     if (nameOverride && nameOverride.trim().length > 0) {
       args.push("--name", nameOverride.trim())
     }
     runAction("integrate", source, args)
+  }
+
+  function tryRunApp(filePath, useSandbox) {
+    if (!filePath) return
+    var args = [capsuleBin, "run", String(filePath)]
+    if (useSandbox) args.push("--sandbox")
+    Quickshell.execDetached(args)
+    Store.setNotice(strings.t("service.trying"))
   }
 
   function saveSource(appId, appName, cfg) {
@@ -346,6 +355,7 @@ Item {
       args.push("--tag-prefix", cfg.tagPrefix || "")
       args.push("--prereleases", cfg.prereleases ? "true" : "false")
       args.push("--allow-unverified", cfg.allowUnverified ? "true" : "false")
+      args.push("--pin", cfg.pinned ? "true" : "false")
     }
     runAction("save-source", appName || appId, args)
   }
@@ -363,6 +373,7 @@ Item {
     var envPairs = Store.parseEnvText(cfg.envText || "")
     if (!envPairs) return Store.setError(strings.t("editor.badEnv"))
     if (cfg.sandbox && cfg.wrapper && cfg.wrapper.trim()) return Store.setError(strings.t("editor.conflict"))
+    if (cfg.sandbox && cfg.portableHome) return Store.setError(strings.t("editor.portableConflict"))
     for (var i = 0; i < envPairs.length; i++) {
       args.push("--env", envPairs[i])
     }
@@ -372,8 +383,14 @@ Item {
     args.push("--gamemode", cfg.gamemode ? "true" : "false")
     args.push("--mangohud", cfg.mangohud ? "true" : "false")
     args.push("--sandbox", cfg.sandbox ? "true" : "false")
+    args.push("--sandbox-net", cfg.sandboxNet === false ? "false" : "true")
+    args.push("--sandbox-strict-dev", cfg.sandboxStrictDev ? "true" : "false")
+    args.push("--sandbox-paths", cfg.sandboxPaths || "")
+    args.push("--portable-home", cfg.portableHome ? "true" : "false")
     args.push("--extract-and-run", cfg.extractAndRun ? "true" : "false")
+    args.push("--wm-class", cfg.wmClass || "")
     args.push("--autostart", cfg.autostart ? "true" : "false")
+    args.push("--autostart-delay", String(Math.max(0, Math.min(300, parseInt(cfg.autostartDelay, 10) || 0))))
     runAction("save-config", appName || appId, args)
   }
 
@@ -386,6 +403,12 @@ Item {
     args.push("--keep-backup", s.keep_backup ? "true" : "false")
     args.push("--create-symlinks", s.create_symlinks ? "true" : "false")
     args.push("--watch-folder", s.watch_folder ? "true" : "false")
+    if (s.github_token !== undefined && s.github_token !== null) {
+      args.push("--github-token", String(s.github_token))
+    }
+    if (s.gitlab_token !== undefined && s.gitlab_token !== null) {
+      args.push("--gitlab-token", String(s.gitlab_token))
+    }
     runAction("save-settings", "settings", args)
   }
 
@@ -629,7 +652,7 @@ Item {
       root.checkStdout = ""
       if (env.ok && Array.isArray(env.data)) {
         Store.setStatusMeta({ last_checked_at: new Date().toISOString() }, true)
-        var checked = env.data.filter(function(r) { return r.status !== "no_source" })
+        var checked = env.data.filter(function(r) { return r.status !== "no_source" && r.status !== "pinned" })
         var errors = checked.filter(function(r) { return r.status === "error" })
         var updates = checked.filter(function(r) { return r.status === "update_available" })
         var summary = strings.t("service.checked").arg(String(checked.length))

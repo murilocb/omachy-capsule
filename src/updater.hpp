@@ -24,12 +24,46 @@ struct CheckItemResult {
   std::optional<std::string> available_version;
   std::optional<std::string> available_url;
   std::optional<uint64_t> available_size;
+  std::optional<std::string> available_notes;
+  std::optional<std::string> available_page_url;
   std::optional<std::string> verification;
   bool cached_304 = false;
   bool version_differs = false;
   std::optional<std::string> error;
 
   Json to_json() const;
+};
+
+struct ReleaseSummary {
+  std::string tag;
+  std::optional<std::string> published_at;
+  bool prerelease = false;
+  std::string asset_name;
+  std::optional<uint64_t> size;
+  std::string verification;
+  std::optional<std::string> page_url;
+
+  Json to_json() const;
+};
+
+struct CatalogEntry {
+  std::string name;
+  std::string description;
+  std::string kind;
+  std::string repo;
+  std::optional<std::string> homepage;
+  std::vector<std::string> categories;
+
+  Json to_json() const;
+};
+
+struct ElectronYmlRelease {
+  std::string version;
+  std::string asset_name;
+  std::string download_url;
+  std::optional<uint64_t> size;
+  std::optional<std::string> sha512_hex;
+  std::optional<std::string> release_notes;
 };
 
 struct UpdateProgressEvent {
@@ -73,7 +107,31 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     Database& db,
     std::string_view target,
     bool allow_unverified_override,
-    const EventEmitter& emit);
+    const EventEmitter& emit,
+    std::optional<std::string_view> version_override = std::nullopt);
+
+std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
+    const Paths& paths,
+    const Database& db,
+    std::string_view target,
+    size_t limit = 15);
+
+std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
+    const Paths& paths,
+    std::string_view query,
+    size_t limit = 20,
+    bool force_refresh = false);
+
+std::expected<ElectronYmlRelease, std::string> parse_electron_latest_yml(
+    std::string_view content,
+    std::string_view base_url,
+    std::optional<std::string_view> filename_glob,
+    AppImageArch target_arch);
+
+std::vector<CatalogEntry> filter_catalog_json(
+    const Json& feed,
+    std::string_view query,
+    size_t limit);
 
 struct RepoSpec {
   std::string kind; // "github" | "gitlab" | "codeberg"
@@ -104,7 +162,8 @@ std::expected<RepoResolvePreview, std::string> resolve_repo_for_install(
     const RepoSpec& spec,
     std::optional<std::string_view> filename_glob,
     std::optional<std::string_view> tag_prefix,
-    bool allow_prereleases);
+    bool allow_prereleases,
+    const Paths* paths = nullptr);
 
 std::expected<AppRecord, std::string> install_from_repo(
     const Paths& paths,
