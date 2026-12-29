@@ -18,7 +18,7 @@ omarchy bar put io.github.murilocb.capsule --section right
 
 - **Anchored Omarchy Bar Widget & 2-Pane Panel**:
   - Uses Omarchy's native `KeyboardPanel` anchored directly to the Capsule bar icon with live count, urgent update indicator, smooth morphing across neighbouring bar panels, drag-and-drop `.AppImage` inspection, and `en` / `pt-BR` translations.
-  - Dedicated **Library** (2-pane Master-Detail with instant search, sort modes for `Name`, `Recent`, `Most used`, `Size`, `Updated`, filter chips for `All`, `Favorites`, `Running`, `Updates`, `No source`, `Pinned`, `Sandboxed`, `Errors`, and `Hidden`, plus persistent error diagnostics with 1-click retry/edit), **Add** (live SQLite FTS5 AppImageHub catalog search across 5,500+ apps, local file browser, ephemeral **Try in sandbox**, side-by-side installs, HTTPS URL, or GitHub/GitLab/Codeberg repository), and **Settings** (masked GitHub/GitLab tokens sent over stdin, detailed SHA-256 & signature verification, recent update history, systemd background daemon toggle, maintenance & export/import).
+  - Dedicated **Library** (2-pane Master-Detail with instant search, sort modes for `Name`, `Recent`, `Most used`, `Size`, `Updated`, filter chips for `All`, `Favorites`, `Running`, `Updates`, `No source`, `Pinned`, `Sandboxed`, `Errors`, and `Hidden`, plus persistent error diagnostics with 1-click retry/edit), **Discover** (dedicated full-height AppImageHub browser across 5,500+ apps with instant SQLite FTS5 search, category filter chips, installed badges, and 1-click preview/add), **Add** (local file browser, drag-and-drop, ephemeral **Try in sandbox**, side-by-side installs, HTTPS URL, or GitHub/GitLab/Codeberg repository), and **Settings** (masked GitHub/GitLab tokens sent over stdin, detailed SHA-256 & signature verification, recent update history, systemd background daemon toggle, maintenance & export/import).
   - Visual release notes and **Versions & downgrade picker**, live download speed (MB/s), ETA, and **Cancel** button, persistent custom display names (`rename`), hide/show (`NoDisplay=true`), custom & resettable icons, Desktop Actions, and 1-click CLI setup.
 - **Zero-execution, hardened C++23 inspection**:
   - Pure-C++ ELF32/ELF64 parser (`AI\x01`, `AI\x02`, SquashFS, DwarFS, magicless images, `.upd_info`, embedded `.sha256_sig`/`.sig_key` detection).
@@ -86,7 +86,8 @@ Then either click **Build & install CLI** inside the Capsule panel, or run:
 ```bash
 capsule list [--all]                         # List integrated AppImages with live status
 capsule status                               # Library, storage, and environment summary
-capsule search <QUERY> [--limit N]           # Instant SQLite FTS5 search over AppImageHub (5,500+ apps)
+capsule search [QUERY] [--category NAME] [--limit N]
+                                             # Instant SQLite FTS5 search over AppImageHub (5,500+ apps)
 capsule run <FILE> [--sandbox] [--no-net]    # Try a local AppImage once without integrating
 capsule integrate <FILE|URL|owner/repo> [--side-by-side]
 capsule launch <APP> [--new-instance] [--action <ID>] [--delay <SECS>]
@@ -139,7 +140,7 @@ When you update Capsule through the Omarchy plugin manager, an already-installed
 ### Bar, Panel & Keyboard Shortcuts
 
 The bar displays the installed count (including hidden apps) and available updates for visible apps. Inside the panel:
-- `Ctrl+F` focuses Library search, `Ctrl+N` opens Add, `Ctrl+,` opens Settings, `Ctrl+1/2/3` switches views
+- `Ctrl+F` focuses Library search, `Ctrl+N` opens Add, `Ctrl+,` opens Settings, `Ctrl+1/2/3/4` switches views (Library, Discover, Add, Settings)
 - `Ctrl+R` checks for updates, `Ctrl+E` toggles the Config editor for the selected app
 - `Up/Down`, `PageUp/PageDown` navigate the list, `Enter` launches/focuses (`Shift+Enter` opens a new instance), and `Esc` clears search/filters or returns to the library.
 

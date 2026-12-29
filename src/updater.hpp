@@ -123,7 +123,8 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
     std::string_view query,
     size_t limit = 20,
     bool force_refresh = false,
-    Database* db = nullptr);
+    Database* db = nullptr,
+    std::optional<std::string_view> category = std::nullopt);
 
 std::expected<ElectronYmlRelease, std::string> probe_electron_yml_url(
     std::string_view base_url,
@@ -138,7 +139,8 @@ std::expected<ElectronYmlRelease, std::string> parse_electron_latest_yml(
 std::vector<CatalogEntry> filter_catalog_json(
     const Json& feed,
     std::string_view query,
-    size_t limit);
+    size_t limit,
+    std::optional<std::string_view> category = std::nullopt);
 
 struct RepoSpec {
   std::string kind; // "github" | "gitlab" | "codeberg"

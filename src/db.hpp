@@ -221,8 +221,10 @@ public:
   std::expected<void, std::string> replace_catalog_entries(const std::vector<CatalogRow>& rows,
                                                            int64_t synced_mtime);
   int64_t catalog_synced_mtime() const;
-  std::expected<std::vector<CatalogRow>, std::string> search_catalog_index(std::string_view query,
-                                                                           size_t limit) const;
+  std::expected<std::vector<CatalogRow>, std::string> search_catalog_index(
+      std::string_view query,
+      size_t limit,
+      std::optional<std::string_view> category = std::nullopt) const;
 
   std::expected<void, std::string> record_update_history(const UpdateHistoryEntry& entry);
   std::expected<std::vector<UpdateHistoryEntry>, std::string> list_update_history(

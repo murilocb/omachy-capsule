@@ -48,7 +48,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.9.0"
+  property string expectedVersion: "0.9.1"
   property string noticeText: ""
   property string errorText: ""
 
@@ -81,7 +81,11 @@ Panel {
   property string previewStdout: ""
   property bool previewLoading: false
   property string catalogQuery: ""
+  property string catalogCategory: ""
   property string pendingCatalogQuery: ""
+  property bool pendingCatalogPending: false
+  property bool pendingCatalogRefresh: false
+  property bool catalogLoaded: false
   property var catalogResults: []
   property bool catalogLoading: false
   property string catalogStdout: ""
@@ -347,7 +351,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.9.0"
+    expectedVersion = Store.data.expectedVersion || "0.9.1"
     daemonInstalled = !!Store.data.daemonInstalled
     daemonWatchInstalled = !!Store.data.daemonWatchInstalled
     verifySummary = Store.data.verifySummary || null
@@ -523,11 +527,39 @@ Panel {
       loadSettingsForm()
       loadDaemonStatus()
       loadHistory()
+    } else if (viewName === "catalog") {
+      if (!catalogLoaded && !catalogLoading) runCatalogSearch(catalogQuery, false)
+      Qt.callLater(function() { if (catalogView.searchInput) catalogView.searchInput.forceActiveFocus() })
     } else if (viewName === "add") {
       Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
     } else if (viewName === "library") {
       Qt.callLater(function() { if (libraryView.searchInput) libraryView.searchInput.forceActiveFocus() })
     }
+  }
+
+  function isCatalogRepoInstalled(kind, repo) {
+    var targetRepo = String(repo || "").trim().toLowerCase()
+    var targetKind = String(kind || "github").trim().toLowerCase()
+    if (!targetRepo) return false
+    var arr = items || []
+    for (var i = 0; i < arr.length; i++) {
+      var src = arr[i] && arr[i].update_source
+      if (!src || !src.repo) continue
+      if (String(src.kind || "").toLowerCase() === targetKind &&
+          String(src.repo).trim().toLowerCase() === targetRepo) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function selectCatalogEntry(entry) {
+    if (!entry || !entry.repo) return
+    var spec = String(entry.kind || "github") + ":" + String(entry.repo)
+    addSourceInput = spec
+    previewData = null
+    openView("add")
+    runPreview(spec)
   }
 
   function open(payloadJson) {
@@ -595,17 +627,26 @@ Panel {
     previewProc.running = true
   }
 
-  function runCatalogSearch(query) {
+  function runCatalogSearch(query, forceRefresh) {
     var trimmed = String(query || "").trim()
-    if (cliMissing || cliOutdated || trimmed.length < 2) return
+    if (cliMissing || cliOutdated) return
     if (catalogSearchProc.running) {
+      pendingCatalogPending = true
       pendingCatalogQuery = trimmed
+      pendingCatalogRefresh = !!forceRefresh
       return
     }
+    pendingCatalogPending = false
     pendingCatalogQuery = ""
+    pendingCatalogRefresh = false
     catalogStdout = ""
     catalogLoading = true
-    catalogSearchProc.command = [capsuleBin, "--json", "search", trimmed, "--limit", "10"]
+    var args = [capsuleBin, "--json", "search"]
+    if (trimmed.length > 0) args.push(trimmed)
+    if (catalogCategory !== "") args.push("--category", catalogCategory)
+    if (forceRefresh) args.push("--refresh")
+    args.push("--limit", "30")
+    catalogSearchProc.command = args
     catalogSearchProc.running = true
   }
 
@@ -642,6 +683,9 @@ Panel {
       confirmRemoveId = ""
       if (activeView === "library") {
         Qt.callLater(function() { if (libraryView.searchInput) libraryView.searchInput.forceActiveFocus() })
+      } else if (activeView === "catalog") {
+        if (!catalogLoaded && !catalogLoading) runCatalogSearch(catalogQuery, false)
+        Qt.callLater(function() { if (catalogView.searchInput) catalogView.searchInput.forceActiveFocus() })
       } else if (activeView === "add") {
         Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
       }
@@ -709,6 +753,7 @@ Panel {
     }
     onExited: function(code) {
       root.catalogLoading = false
+      root.catalogLoaded = true
       var env = Store.parseEnvelope(root.catalogStdout)
       root.catalogStdout = ""
       if (code === 0 && env.ok && Array.isArray(env.data)) {
@@ -717,10 +762,13 @@ Panel {
         root.catalogResults = []
         Store.setError(env.error || strings.t("integrate.searchFailed"))
       }
-      if (root.pendingCatalogQuery && root.pendingCatalogQuery !== "") {
+      if (root.pendingCatalogPending) {
         var nextQ = root.pendingCatalogQuery
+        var nextRef = root.pendingCatalogRefresh
+        root.pendingCatalogPending = false
         root.pendingCatalogQuery = ""
-        root.runCatalogSearch(nextQ)
+        root.pendingCatalogRefresh = false
+        root.runCatalogSearch(nextQ, nextRef)
       }
     }
   }
@@ -859,7 +907,9 @@ Panel {
     yielding: root.pinned
     centerOnBar: false
     padding: Style.spacing.panelPadding
-    focusTarget: root.activeView === "add" ? addView.sourceInput : (root.activeView === "library" ? libraryView.searchInput : contentRoot)
+    focusTarget: root.activeView === "catalog"
+      ? catalogView.searchInput
+      : (root.activeView === "add" ? addView.sourceInput : (root.activeView === "library" ? libraryView.searchInput : contentRoot))
     contentWidth: panel.fittedContentWidth(Style.space(780))
     contentHeight: panel.fittedContentHeight(Style.space(550))
 
@@ -911,13 +961,18 @@ Panel {
             return
           }
           if (ev.key === Qt.Key_1) { root.openView("library"); ev.accepted = true; return }
-          if (ev.key === Qt.Key_2) { root.openView("add"); ev.accepted = true; return }
-          if (ev.key === Qt.Key_3) { root.openView("settings"); ev.accepted = true; return }
+          if (ev.key === Qt.Key_2) { root.openView("catalog"); ev.accepted = true; return }
+          if (ev.key === Qt.Key_3) { root.openView("add"); ev.accepted = true; return }
+          if (ev.key === Qt.Key_4) { root.openView("settings"); ev.accepted = true; return }
         }
       }
 
       Keys.onEscapePressed: {
-        if (root.activeView !== "library") {
+        if (root.activeView === "catalog" && (root.catalogQuery !== "" || root.catalogCategory !== "")) {
+          root.catalogQuery = ""
+          root.catalogCategory = ""
+          root.runCatalogSearch("", false)
+        } else if (root.activeView !== "library") {
           root.openView("library")
         } else if (root.inspectorTab === "config") {
           root.inspectorTab = "overview"
@@ -989,7 +1044,7 @@ Panel {
               iconSize: Style.font.bodySmall
               text: strings.t("nav.library")
               fontSize: Style.font.bodySmall
-              horizontalPadding: Style.space(10)
+              horizontalPadding: Style.space(9)
               verticalPadding: Style.space(5)
               bordered: true
               selected: root.activeView === "library"
@@ -999,11 +1054,25 @@ Panel {
             }
 
             Button {
+              iconText: "󰖟"
+              iconSize: Style.font.bodySmall
+              text: strings.t("nav.catalog")
+              fontSize: Style.font.bodySmall
+              horizontalPadding: Style.space(9)
+              verticalPadding: Style.space(5)
+              bordered: true
+              selected: root.activeView === "catalog"
+              foreground: root.activeView === "catalog" ? root.accentCol : root.fg
+              accent: root.accentCol
+              onClicked: root.openView("catalog")
+            }
+
+            Button {
               iconText: "󰐕"
               iconSize: Style.font.bodySmall
               text: strings.t("nav.add")
               fontSize: Style.font.bodySmall
-              horizontalPadding: Style.space(10)
+              horizontalPadding: Style.space(9)
               verticalPadding: Style.space(5)
               bordered: true
               selected: root.activeView === "add"
@@ -1017,7 +1086,7 @@ Panel {
               iconSize: Style.font.bodySmall
               text: strings.t("nav.settings")
               fontSize: Style.font.bodySmall
-              horizontalPadding: Style.space(10)
+              horizontalPadding: Style.space(9)
               verticalPadding: Style.space(5)
               bordered: true
               selected: root.activeView === "settings"
@@ -1226,6 +1295,7 @@ Panel {
         }
 
         LibraryView { id: libraryView; host: root; catalog: strings }
+        CatalogView { id: catalogView; host: root; catalog: strings }
         AddView { id: addView; host: root; catalog: strings }
         SettingsView { host: root; catalog: strings }
         ReviewView { id: review; host: root; catalog: strings }

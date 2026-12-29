@@ -2138,8 +2138,10 @@ std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
 std::vector<CatalogEntry> filter_catalog_json(
     const Json& feed,
     std::string_view query,
-    size_t limit) {
+    size_t limit,
+    std::optional<std::string_view> category) {
   std::string q = to_lower_ascii(trim_ascii(query));
+  std::string cat_filter = category ? to_lower_ascii(trim_ascii(*category)) : "";
   limit = std::clamp<size_t>(limit, 1, 100000);
   const Json* items = feed.is_object() ? feed.find("items") : nullptr;
   if (!items || !items->is_array()) return {};
@@ -2184,15 +2186,18 @@ std::vector<CatalogEntry> filter_catalog_json(
 
     std::vector<std::string> cats;
     std::string cats_joined;
+    bool matches_cat = cat_filter.empty();
     if (const Json* cj = it.find("categories"); cj && cj->is_array()) {
       for (const auto& c : cj->as_array()) {
         if (c.is_string() && !c.as_string().empty()) {
+          if (!matches_cat && to_lower_ascii(c.as_string()) == cat_filter) matches_cat = true;
           cats.push_back(c.as_string());
           cats_joined += ' ';
           cats_joined += c.as_string();
         }
       }
     }
+    if (!matches_cat) continue;
 
     int score = 0;
     if (q.empty()) {
@@ -2272,7 +2277,8 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
     std::string_view query,
     size_t limit,
     bool force_refresh,
-    Database* db) {
+    Database* db,
+    std::optional<std::string_view> category) {
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
   fs::path cache_file = paths.catalog_cache_path();
   fs::path etag_file = paths.catalog_etag_path();
@@ -2352,7 +2358,7 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
       }
       (void)db->replace_catalog_entries(rows, cache_mtime > 0 ? cache_mtime : static_cast<int64_t>(std::time(nullptr)));
     }
-    auto rows = db->search_catalog_index(query, limit);
+    auto rows = db->search_catalog_index(query, limit, category);
     if (rows) {
       std::vector<CatalogEntry> out;
       out.reserve(rows->size());
@@ -2394,7 +2400,7 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
 
   auto parsed = Json::parse(raw_json);
   if (!parsed) return std::unexpected("failed parsing AppImageHub catalog JSON: " + parsed.error());
-  return filter_catalog_json(*parsed, query, limit);
+  return filter_catalog_json(*parsed, query, limit, category);
 }
 
 } // namespace capsule

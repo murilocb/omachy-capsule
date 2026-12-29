@@ -1581,6 +1581,10 @@ TEST_CASE(v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon) {
   EXPECT(db.catalog_synced_mtime() == 123456);
   auto fts_hits = db.search_catalog_index("obsid", 10).value();
   EXPECT(fts_hits.size() == 2 && fts_hits[0].name == "Obsidian");
+  auto cat_hits = db.search_catalog_index("obsid", 10, "Office").value();
+  EXPECT(cat_hits.size() == 1 && cat_hits[0].name == "Obsidian");
+  auto browse_cat = db.search_catalog_index("", 10, "Graphics").value();
+  EXPECT(browse_cat.size() == 1 && browse_cat[0].name == "Blender");
 
   fs::path a1 = p.default_appimages_dir / "Alpha.AppImage";
   fs::path a2 = p.default_appimages_dir / "Beta.AppImage";

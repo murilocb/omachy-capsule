@@ -815,9 +815,13 @@ int64_t Database::catalog_synced_mtime() const {
 }
 
 std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_index(
-    std::string_view query, size_t limit) const {
+    std::string_view query,
+    size_t limit,
+    std::optional<std::string_view> category) const {
   size_t lim = std::clamp<size_t>(limit, 1, 100);
   std::string q = to_lower_ascii(trim_ascii(query));
+  std::string cat = category ? to_lower_ascii(trim_ascii(*category)) : "";
+  std::string cat_pat = cat.empty() ? "" : ("%," + cat + ",%");
   std::vector<CatalogRow> out;
 
   auto read_row = [](sqlite3_stmt* st) {
@@ -834,15 +838,19 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
 
   if (q.empty()) {
     StmtGuard g;
-    if (sqlite3_prepare_v2(
-            conn_,
-            "SELECT name, description, categories, github, download_url, homepage, install_target"
-            " FROM catalog_entries"
-            " ORDER BY CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END, LOWER(name) ASC LIMIT ?1",
-            -1, &g.stmt, nullptr) != SQLITE_OK) {
+    const char* sql = cat.empty()
+                          ? "SELECT name, description, categories, github, download_url, homepage, install_target"
+                            " FROM catalog_entries"
+                            " ORDER BY CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END, LOWER(name) ASC LIMIT ?1"
+                          : "SELECT name, description, categories, github, download_url, homepage, install_target"
+                            " FROM catalog_entries"
+                            " WHERE (',' || LOWER(categories) || ',') LIKE ?2"
+                            " ORDER BY CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END, LOWER(name) ASC LIMIT ?1";
+    if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
       return std::unexpected(sqlite3_errmsg(conn_));
     }
     sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(lim));
+    if (!cat.empty()) bind_text(g.stmt, 2, cat_pat);
     while (sqlite3_step(g.stmt) == SQLITE_ROW) out.push_back(read_row(g.stmt));
     return out;
   }
@@ -865,19 +873,31 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
 
   if (all_trigram_ready && !fts_expr.empty()) {
     StmtGuard g;
-    static constexpr const char* kFtsSql =
-        "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.install_target"
-        " FROM catalog_fts f JOIN catalog_entries c ON c.id = f.rowid"
-        " WHERE catalog_fts MATCH ?1"
-        " ORDER BY"
-        "   CASE WHEN LOWER(c.name) = ?2 THEN 0"
-        "        WHEN LOWER(c.name) LIKE ?3 THEN 1"
-        "        WHEN LOWER(c.name) LIKE ?4 THEN 2"
-        "        ELSE 3 END,"
-        "   CASE WHEN c.github IS NOT NULL THEN 0 ELSE 1 END,"
-        "   bm25(catalog_fts), LOWER(c.name) ASC"
-        " LIMIT ?5";
-    if (sqlite3_prepare_v2(conn_, kFtsSql, -1, &g.stmt, nullptr) == SQLITE_OK) {
+    const char* fts_sql =
+        cat.empty()
+            ? "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.install_target"
+              " FROM catalog_fts f JOIN catalog_entries c ON c.id = f.rowid"
+              " WHERE catalog_fts MATCH ?1"
+              " ORDER BY"
+              "   CASE WHEN LOWER(c.name) = ?2 THEN 0"
+              "        WHEN LOWER(c.name) LIKE ?3 THEN 1"
+              "        WHEN LOWER(c.name) LIKE ?4 THEN 2"
+              "        ELSE 3 END,"
+              "   CASE WHEN c.github IS NOT NULL THEN 0 ELSE 1 END,"
+              "   bm25(catalog_fts), LOWER(c.name) ASC"
+              " LIMIT ?5"
+            : "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.install_target"
+              " FROM catalog_fts f JOIN catalog_entries c ON c.id = f.rowid"
+              " WHERE catalog_fts MATCH ?1 AND (',' || LOWER(c.categories) || ',') LIKE ?6"
+              " ORDER BY"
+              "   CASE WHEN LOWER(c.name) = ?2 THEN 0"
+              "        WHEN LOWER(c.name) LIKE ?3 THEN 1"
+              "        WHEN LOWER(c.name) LIKE ?4 THEN 2"
+              "        ELSE 3 END,"
+              "   CASE WHEN c.github IS NOT NULL THEN 0 ELSE 1 END,"
+              "   bm25(catalog_fts), LOWER(c.name) ASC"
+              " LIMIT ?5";
+    if (sqlite3_prepare_v2(conn_, fts_sql, -1, &g.stmt, nullptr) == SQLITE_OK) {
       std::string pfx = q + "%";
       std::string sub = "%" + q + "%";
       bind_text(g.stmt, 1, fts_expr);
@@ -885,25 +905,39 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
       bind_text(g.stmt, 3, pfx);
       bind_text(g.stmt, 4, sub);
       sqlite3_bind_int64(g.stmt, 5, static_cast<sqlite3_int64>(lim));
+      if (!cat.empty()) bind_text(g.stmt, 6, cat_pat);
       while (sqlite3_step(g.stmt) == SQLITE_ROW) out.push_back(read_row(g.stmt));
       if (!out.empty()) return out;
     }
   }
 
   StmtGuard fb;
-  static constexpr const char* kLikeSql =
-      "SELECT name, description, categories, github, download_url, homepage, install_target"
-      " FROM catalog_entries"
-      " WHERE LOWER(name) LIKE ?1 OR LOWER(description) LIKE ?1 OR LOWER(categories) LIKE ?1 OR LOWER(COALESCE(github,'')) LIKE ?1"
-      " ORDER BY"
-      "   CASE WHEN LOWER(name) = ?2 THEN 0"
-      "        WHEN LOWER(name) LIKE ?3 THEN 1"
-      "        WHEN LOWER(name) LIKE ?1 THEN 2"
-      "        ELSE 3 END,"
-      "   CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END,"
-      "   LOWER(name) ASC"
-      " LIMIT ?4";
-  if (sqlite3_prepare_v2(conn_, kLikeSql, -1, &fb.stmt, nullptr) != SQLITE_OK) {
+  const char* like_sql =
+      cat.empty()
+          ? "SELECT name, description, categories, github, download_url, homepage, install_target"
+            " FROM catalog_entries"
+            " WHERE LOWER(name) LIKE ?1 OR LOWER(description) LIKE ?1 OR LOWER(categories) LIKE ?1 OR LOWER(COALESCE(github,'')) LIKE ?1"
+            " ORDER BY"
+            "   CASE WHEN LOWER(name) = ?2 THEN 0"
+            "        WHEN LOWER(name) LIKE ?3 THEN 1"
+            "        WHEN LOWER(name) LIKE ?1 THEN 2"
+            "        ELSE 3 END,"
+            "   CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END,"
+            "   LOWER(name) ASC"
+            " LIMIT ?4"
+          : "SELECT name, description, categories, github, download_url, homepage, install_target"
+            " FROM catalog_entries"
+            " WHERE (LOWER(name) LIKE ?1 OR LOWER(description) LIKE ?1 OR LOWER(categories) LIKE ?1 OR LOWER(COALESCE(github,'')) LIKE ?1)"
+            "   AND (',' || LOWER(categories) || ',') LIKE ?5"
+            " ORDER BY"
+            "   CASE WHEN LOWER(name) = ?2 THEN 0"
+            "        WHEN LOWER(name) LIKE ?3 THEN 1"
+            "        WHEN LOWER(name) LIKE ?1 THEN 2"
+            "        ELSE 3 END,"
+            "   CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END,"
+            "   LOWER(name) ASC"
+            " LIMIT ?4";
+  if (sqlite3_prepare_v2(conn_, like_sql, -1, &fb.stmt, nullptr) != SQLITE_OK) {
     return std::unexpected(sqlite3_errmsg(conn_));
   }
   std::string sub = "%" + q + "%";
@@ -912,6 +946,7 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
   bind_text(fb.stmt, 2, q);
   bind_text(fb.stmt, 3, pfx);
   sqlite3_bind_int64(fb.stmt, 4, static_cast<sqlite3_int64>(lim));
+  if (!cat.empty()) bind_text(fb.stmt, 5, cat_pat);
   while (sqlite3_step(fb.stmt) == SQLITE_ROW) out.push_back(read_row(fb.stmt));
   return out;
 }

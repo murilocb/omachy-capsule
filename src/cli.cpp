@@ -60,7 +60,7 @@ Commands:
   list [--all] [--summary]          List integrated AppImages with live running/update status
   status [--brief]                  Show system and library status counts
   preview <FILE|REPO>               Inspect a local AppImage or GitHub/GitLab/Codeberg repo
-  search <QUERY> [--limit N] [--refresh]
+  search [QUERY] [--category NAME] [--limit N] [--refresh]
                                     Search the AppImageHub catalog (cached locally)
   run <FILE> [--sandbox] [--no-net] [-- args...]
                                     Try a local AppImage once without integrating it
@@ -412,11 +412,16 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
 
   if (cmd == "search") {
     std::string query;
+    std::optional<std::string> category;
     size_t limit = 20;
     bool refresh = false;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--refresh") refresh = true;
-      else if (args[i] == "--limit") {
+      else if (args[i] == "--category") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        if (!trim_ascii(*v).empty()) category = trim_ascii(*v);
+      } else if (args[i] == "--limit") {
         auto v = need_val(args, i, args[i]);
         if (!v) return std::unexpected(v.error());
         uint64_t n = 0;
@@ -430,7 +435,9 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         query += args[i];
       }
     }
-    auto entries = search_catalog(paths, query, limit, refresh, &db);
+    auto entries = search_catalog(
+        paths, query, limit, refresh, &db,
+        category ? std::optional<std::string_view>(*category) : std::nullopt);
     if (!entries) return std::unexpected(entries.error());
     if (json) {
       Json arr = Json::array();
