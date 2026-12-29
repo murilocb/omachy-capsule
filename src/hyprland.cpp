@@ -3,9 +3,15 @@
 #include "paths.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -13,15 +19,78 @@ namespace capsule {
 
 namespace {
 
-bool hyprland_active() {
+std::optional<std::string> hyprland_signature() {
   const char* sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
-  return sig && *sig != '\0';
+  if (!sig || *sig == '\0') return std::nullopt;
+  std::string s(sig);
+  if (s.find('/') != std::string::npos || s.find("..") != std::string::npos || s.size() > 128) {
+    return std::nullopt;
+  }
+  return s;
 }
 
-std::optional<std::string> capture_cmd(const std::vector<std::string>& argv) {
+std::optional<fs::path> hyprland_socket_path() {
+  auto sig = hyprland_signature();
+  if (!sig) return std::nullopt;
+  std::error_code ec;
+  if (const char* rtd = std::getenv("XDG_RUNTIME_DIR"); rtd && *rtd) {
+    fs::path p = fs::path(rtd) / "hypr" / *sig / ".socket.sock";
+    if (fs::exists(p, ec)) return p;
+  }
+  fs::path legacy = fs::path("/tmp/hypr") / *sig / ".socket.sock";
+  if (fs::exists(legacy, ec)) return legacy;
+  return std::nullopt;
+}
+
+std::optional<std::string> hyprland_ipc(std::string_view cmd) {
+  auto sock_path = hyprland_socket_path();
+  if (!sock_path) return std::nullopt;
+  std::string path_str = sock_path->string();
+  sockaddr_un addr{};
+  if (path_str.size() >= sizeof(addr.sun_path)) return std::nullopt;
+
+  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return std::nullopt;
+  timeval tv{};
+  tv.tv_sec = 0;
+  tv.tv_usec = 500000;
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, path_str.c_str(), path_str.size() + 1);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return std::nullopt;
+  }
+
+  size_t off = 0;
+  while (off < cmd.size()) {
+    ssize_t n = ::send(fd, cmd.data() + off, cmd.size() - off, MSG_NOSIGNAL);
+    if (n <= 0) {
+      ::close(fd);
+      return std::nullopt;
+    }
+    off += static_cast<size_t>(n);
+  }
+  ::shutdown(fd, SHUT_WR);
+
+  std::string out;
+  char buf[4096];
+  ssize_t n = 0;
+  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+    if (out.size() + static_cast<size_t>(n) > 2 * 1024 * 1024) break;
+    out.append(buf, static_cast<size_t>(n));
+  }
+  ::close(fd);
+  if (n < 0 && out.empty()) return std::nullopt;
+  return out;
+}
+
+std::optional<std::string> capture_cmd_bounded(const std::vector<std::string>& argv) {
   if (argv.empty()) return std::nullopt;
   int pipefd[2];
-  if (::pipe(pipefd) != 0) return std::nullopt;
+  if (::pipe2(pipefd, O_CLOEXEC) != 0) return std::nullopt;
 
   pid_t pid = ::fork();
   if (pid < 0) {
@@ -49,25 +118,46 @@ std::optional<std::string> capture_cmd(const std::vector<std::string>& argv) {
   ::close(pipefd[1]);
   std::string out;
   char buf[4096];
-  ssize_t n = 0;
-  while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0) {
+  for (int i = 0; i < 40; ++i) {
+    pollfd pfd{pipefd[0], POLLIN, 0};
+    int pr = ::poll(&pfd, 1, 50);
+    if (pr < 0) break;
+    if (pr == 0) continue;
+    ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+    if (n <= 0) break;
     if (out.size() + static_cast<size_t>(n) > 2 * 1024 * 1024) break;
     out.append(buf, static_cast<size_t>(n));
   }
   ::close(pipefd[0]);
   int status = 0;
-  ::waitpid(pid, &status, 0);
+  if (::waitpid(pid, &status, WNOHANG) == 0) {
+    ::kill(pid, SIGKILL);
+    ::waitpid(pid, &status, 0);
+    return std::nullopt;
+  }
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return std::nullopt;
   return out;
 }
 
-} // namespace
+bool is_safe_hypr_address(std::string_view addr) {
+  if (addr.empty() || addr.size() > 64) return false;
+  for (char raw : addr) {
+    unsigned char c = static_cast<unsigned char>(raw);
+    if (!(std::isxdigit(c) || c == 'x' || c == 'X')) return false;
+  }
+  return true;
+}
+
+}
 
 std::optional<double> hyprland_focused_monitor_scale() {
-  if (!hyprland_active()) return std::nullopt;
-  auto bin = which_in_path("hyprctl");
-  if (!bin) return std::nullopt;
-  auto out = capture_cmd({bin->string(), "monitors", "-j"});
+  if (!hyprland_signature()) return std::nullopt;
+  auto out = hyprland_ipc("j/monitors");
+  if (!out) {
+    auto bin = which_in_path("hyprctl");
+    if (!bin) return std::nullopt;
+    out = capture_cmd_bounded({bin->string(), "monitors", "-j"});
+  }
   if (!out) return std::nullopt;
   auto parsed = Json::parse(*out);
   if (!parsed || !parsed->is_array()) return std::nullopt;
@@ -84,10 +174,13 @@ std::optional<double> hyprland_focused_monitor_scale() {
 
 bool hyprland_focus_window(std::optional<std::string_view> wm_class,
                            const std::vector<uint32_t>& pids) {
-  if (!hyprland_active()) return false;
-  auto bin = which_in_path("hyprctl");
-  if (!bin) return false;
-  auto out = capture_cmd({bin->string(), "clients", "-j"});
+  if (!hyprland_signature()) return false;
+  auto out = hyprland_ipc("j/clients");
+  if (!out) {
+    auto bin = which_in_path("hyprctl");
+    if (!bin) return false;
+    out = capture_cmd_bounded({bin->string(), "clients", "-j"});
+  }
   if (!out) return false;
   auto parsed = Json::parse(*out);
   if (!parsed || !parsed->is_array()) return false;
@@ -115,8 +208,13 @@ bool hyprland_focus_window(std::optional<std::string_view> wm_class,
     }
   }
 
-  if (!target_addr || target_addr->empty()) return false;
-  return capture_cmd({bin->string(), "dispatch", "focuswindow", "address:" + *target_addr}).has_value();
+  if (!target_addr || !is_safe_hypr_address(*target_addr)) return false;
+  if (auto resp = hyprland_ipc("dispatch focuswindow address:" + *target_addr); resp) {
+    return trim_ascii(*resp) == "ok";
+  }
+  auto bin = which_in_path("hyprctl");
+  if (!bin) return false;
+  return capture_cmd_bounded({bin->string(), "dispatch", "focuswindow", "address:" + *target_addr}).has_value();
 }
 
-} // namespace capsule
+}

@@ -18,33 +18,34 @@ omarchy bar put io.github.murilocb.capsule --section right
 
 - **Anchored Omarchy Bar Widget & 2-Pane Panel**:
   - Uses Omarchy's native `KeyboardPanel` anchored directly to the Capsule bar icon with live count, urgent update indicator, smooth morphing across neighbouring bar panels, drag-and-drop `.AppImage` inspection, and `en` / `pt-BR` translations.
-  - Dedicated **Library** (2-pane Master-Detail with instant search, filter chips for `All`, `Favorites`, `Running`, `Updates`, `No source`, and `Hidden`), **Add** (local file browser, HTTPS URL, or GitHub/GitLab/Codeberg repository), and **Settings** views.
-  - Persistent custom display names (`rename`), hide/show from desktop launcher (`NoDisplay=true`), custom & resettable icons, Desktop Actions support, and 1-click CLI installation directly from the panel.
-- **Zero-execution, in-process C++23 inspection**:
-  - Pure-C++ ELF32/ELF64 parser (`AI\x01`, `AI\x02`, SquashFS, DwarFS, magicless images, `.upd_info`).
-  - Native on-demand SquashFS v4.0 reader (`zlib`, `libzstd`, `liblzma`, `liblz4`) — handles 27k+ inode images in milliseconds with automatic `unsquashfs` fallback.
-  - DwarFS AppImages supported seamlessly (optional sandboxed `bwrap` + `dwarfsextract`, or clean synthetic `.desktop` fallback).
-  - Highest-resolution PNG/SVG icon selection + strict sanitizer (validates IHDR bounds & CRCs, strips ancillary PNG chunks; blocks SVG `<script>`, `<foreignObject>`, `on*=` handlers, XXE `<!ENTITY>`, and external `href`/`url(...)`).
-  - Smart update-source auto-detection from `.upd_info`, `X-AppImage-UpdateInformation`, `.desktop` `Homepage`/`URL`, and reverse-DNS IDs (`io.github.*`, `org.codeberg.*`, `com.gitlab.*`).
-- **Fast updates, delta downloads & atomic rollback**:
-  - Parallel update checks with `libcurl` HTTP/2 + `ETag` / `If-None-Match` (`304 Not Modified`) and persistent notification deduplication (Pango-escaped desktop alerts).
-  - Supports GitHub (including monorepo `tag_prefix`, prereleases, native `sha256` digests & `SHA256SUMS`), GitLab, Codeberg/Forgejo, `.zsync`, and static HTTPS.
-  - Pure-C++ `.zsync` block-reuse delta downloader over HTTP `Range:` requests (MD4 + OpenSSL `SHA-1` verification).
-  - Defense-in-depth SSRF protection (HTTPS-only, blocks loopback/private/link-local/CGNAT IPs on every redirect hop and inside `CURLOPT_OPENSOCKETFUNCTION`) + fail-closed digest policy.
-  - Atomic replace with per-app `flock`, PID-verified graceful quit, and 1-click rollback.
-- **Native Hyprland & Desktop Lifecycle**:
-  - Click focuses the running Hyprland window (`hyprctl`); Shift+Click or *New instance* opens a second window.
-  - Automatic FUSE2 fallback (`APPIMAGE_EXTRACT_AND_RUN=1`), HiDPI scaling, Wayland/Ozone hints, GameMode, MangoHud, custom wrappers, autostart at login, and optional Bubblewrap (`bwrap`) sandboxing.
-  - Native Linux `inotify` watcher + `mtime`/size change detection on `sync`, `capsule doctor --fix --refresh-icons`, safe `capsule extract`, FreeDesktop Trash removal with optional `--clean-data`, and portable JSON `export`/`import`.
+  - Dedicated **Library** (2-pane Master-Detail with instant search, sort modes for `Name`, `Recent`, `Most used`, `Size`, `Updated`, and filter chips for `All`, `Favorites`, `Running`, `Updates`, `No source`, `Pinned`, `Sandboxed`, `Errors`, and `Hidden`), **Add** (live SQLite FTS5 AppImageHub catalog search across 5,500+ apps, local file browser, ephemeral **Try in sandbox**, side-by-side installs, HTTPS URL, or GitHub/GitLab/Codeberg repository), and **Settings** (masked GitHub/GitLab tokens, SHA-256 verification, systemd background daemon toggle, maintenance & export/import).
+  - Visual release notes and **Versions & downgrade picker**, live download speed (MB/s), ETA, and **Cancel** button, persistent custom display names (`rename`), hide/show (`NoDisplay=true`), custom & resettable icons, Desktop Actions, and 1-click CLI setup.
+- **Zero-execution, hardened C++23 inspection**:
+  - Pure-C++ ELF32/ELF64 parser (`AI\x01`, `AI\x02`, SquashFS, DwarFS, magicless images, `.upd_info`, embedded `.sha256_sig`/`.sig_key` detection).
+  - Hardened in-process SquashFS v4.0 reader (`zlib`, `libzstd`, `liblzma`, `liblz4`) with overflow/cap guards and automatic `unsquashfs` fallback, plus optional sandboxed `bwrap` + `dwarfsextract` for DwarFS.
+  - Highest-resolution PNG/SVG icon selection + strict sanitizer (validates IHDR bounds & CRCs, strips ancillary PNG chunks; blocks SVG `<script>`, `<foreignObject>`, `<animate>`, `<feImage>`, `on*=` handlers, XML entities, CSS escapes, XXE `<!ENTITY>`, and external `href`/`url(...)`).
+  - Smart update-source auto-detection (`capsule source --detect`) from `.upd_info`, Electron `resources/app-update.yml` (with active `latest-linux.yml` probing), FreeDesktop AppStream metainfo XML, `.desktop` metadata, reverse-DNS IDs, and direct HTTPS download URLs.
+  - Release binaries compiled with PIE, Full RELRO (`-Wl,-z,relro,-z,now`), `-Wl,-z,noexecstack`, `-fstack-protector-strong`, `-fstack-clash-protection`, `-D_FORTIFY_SOURCE=3`, and `-D_GLIBCXX_ASSERTIONS`.
+- **Fast updates, rolling delta downloads & verification**:
+  - Parallel update checks with persistent `libcurl` HTTP/2 handles, TLS 1.2+ minimum, single-lookup DNS pinning (`CURLOPT_RESOLVE`) + `CURLOPT_OPENSOCKETFUNCTION` anti-SSRF, `ETag` / `If-None-Match` (`304 Not Modified`), exponential-backoff retries, `Range`/`If-Range` download resume, free disk-space preflight, and clean `SIGINT`/`SIGTERM` cancellation.
+  - Supports GitHub (monorepo pagination, `tag_prefix`, prereleases, native `sha256` digests & `SHA256SUMS`), GitLab (including self-hosted `--url`), Codeberg/Forgejo, `electron-yml` (`latest-linux.yml` + SHA-512), `.zsync`, and static HTTPS — plus version pinning (`--pin`), release listing (`versions`), targeted version switch (`update --version`), and `update_history` audit logging.
+  - Pure-C++ `.zsync` byte-by-byte rolling checksum delta downloader (64 KiB bloom filter + zero-copy MD4 + dual `zsync+sha256` cross-check when upstream provides SHA-256).
+  - Local API token store (`~/.config/capsule/tokens.json`, mode `0600`, never exported or echoed) to raise GitHub API limits to 5,000 req/h.
+  - Atomic replace with per-app `flock`, PID-verified graceful quit, 1-click rollback, and on-disk `capsule verify` (SHA-256 + embedded/GPG signature check).
+- **Native Hyprland & Hardened Bubblewrap Lifecycle**:
+  - Direct Hyprland UNIX socket IPC (<1 ms focus/monitor scale without spawning `hyprctl`), custom `StartupWMClass` overrides, and launch usage tracking (`last_launched_at`, `launch_count`).
+  - Hardened Bubblewrap (`bwrap`) sandbox: `--unshare-pid/ipc/uts/cgroup`, `--new-session`, `--cap-drop ALL`, `--clearenv` allowlist, isolated `--tmpfs $XDG_RUNTIME_DIR` (binding only Wayland, PipeWire, PulseAudio, and filtered `xdg-dbus-proxy` portal bus — never exposing Hyprland, raw D-Bus, SSH, or GPG sockets), read-only user fonts/icons/themes, plus per-app `--sandbox-net`, `--sandbox-strict-dev`, and `--sandbox-paths`.
+  - Portable home mode (`--portable-home` using `.home`/`.config`), autostart with delay (`--autostart-delay`), automatic FUSE2 fallback, HiDPI scaling, Wayland/Ozone hints, GameMode, MangoHud, custom wrappers, parallel `inotify` sync, `capsule doctor --fix --refresh-icons`, `capsule daemon` (`systemd --user` timer/watcher), `capsule extract`, FreeDesktop Trash cleanup, shell completions, and portable JSON `export`/`import`.
 
 ## Dependencies
 
 ### Runtime (standard on Omarchy / Arch Linux)
 - `sqlite`, `curl`, `openssl`, `zlib`, `zstd`, `xz`, `lz4`
 - Optional helpers (auto-detected when installed):
+  - `bubblewrap` (`bwrap`) & `xdg-dbus-proxy` — hardened per-app sandboxing with portal D-Bus filtering
   - `zenity` (or `kdialog` / `qarma`) — native file picker dialogs
-  - `squashfs-tools` (`unsquashfs`) — `capsule extract` and SquashFS fallback
-  - `bubblewrap` (`bwrap`) — per-app sandboxing
+  - `squashfs-tools` (`unsquashfs`) & `dwarfs` (`dwarfsextract`) — `capsule extract` and payload fallbacks
+  - `gnupg` (`gpg`) — optional companion `.asc`/`.sig` verification in `capsule verify`
   - `wl-clipboard` (`wl-copy`) — copy CLI / SHA-256 buttons
   - `libnotify` (`notify-send`) — desktop update notifications
 
@@ -83,38 +84,62 @@ Then either click **Build & install CLI** inside the Capsule panel, or run:
 ```bash
 capsule list [--all]                         # List integrated AppImages with live status
 capsule status                               # Library, storage, and environment summary
-capsule integrate <FILE|URL|owner/repo>      # Integrate local file, URL, or GitHub/GitLab/Codeberg repo
-capsule launch <APP> [--new-instance] [--action <ID>]
-capsule check [APP] [--notify]               # Parallel ETag update check
-capsule update <APP | --all>                 # Download, verify, and atomically update
+capsule search <QUERY> [--limit N]           # Instant SQLite FTS5 search over AppImageHub (5,500+ apps)
+capsule run <FILE> [--sandbox] [--no-net]    # Try a local AppImage once without integrating
+capsule integrate <FILE|URL|owner/repo> [--side-by-side]
+capsule launch <APP> [--new-instance] [--action <ID>] [--delay <SECS>]
+capsule check [APP] [--notify]               # Parallel HTTP/2 + ETag update check
+capsule versions <APP> [--limit N]           # List recent upstream releases
+capsule update <APP | --all> [--version TAG] # Download, verify, and atomically update or downgrade
 capsule rollback <APP>                       # Restore previous backup atomically
+capsule verify [APP | --all]                 # Verify on-disk SHA-256 and embedded/GPG signatures
+capsule history [APP] [--limit N]            # Show update history and zsync delta savings
+capsule source <APP> [--detect | --pin true|false | --kind ... ]
+capsule config <APP> [--sandbox true --sandbox-net false --sandbox-strict-dev true --sandbox-paths ~/Downloads:ro]
+capsule config <APP> [--portable-home true | --wm-class <CLASS> | --autostart-delay <SECS>]
+capsule settings [--github-token <TOK>] [--gitlab-token <TOK>]
+capsule daemon [status|install|uninstall] [--watch]
+capsule completions <bash|zsh|fish>          # Print shell completion script
 capsule rename <APP> [NEW_NAME | --reset]    # Set persistent custom display name
 capsule hide <APP> / capsule unhide <APP>    # Toggle NoDisplay=true in desktop launcher
 capsule set-icon <APP> <IMAGE>               # Install sanitized custom PNG/SVG icon
 capsule reset-icon <APP>                     # Restore embedded icon from AppImage
 capsule doctor [--fix] [--refresh-icons]     # Verify and repair entries, symlinks, icons, orphans
 capsule extract <APP> [--output <DIR>]       # Extract AppImage payload without executing it
-capsule inspect-data <APP>                   # List candidate data folders
+capsule inspect-data <APP>                   # List candidate data/sandbox/portable folders
 capsule remove <APP> [--trash|--delete-file] [--data-dir <PATH> ... | --clean-data]
 capsule export [--output <FILE>] [--omit-env]
 capsule import <FILE> [--dry-run] [--merge] [--include-launch] [--install] [--allow-unverified]
 ```
 
-### Upgrading to 0.5.x
+### Shell Completions
 
-When you update Capsule through the Omarchy plugin manager, an already-installed CLI is rebuilt automatically in `~/.cache/capsule/build` from the updated plugin checkout while keeping your library accessible. If build tools are missing, the panel keeps your library usable and shows a **Rebuild CLI** button. Run `capsule check` to refresh cached release information. Use `capsule doctor` to inspect legacy shortcuts and duplicate paths. After reviewing the report, `capsule doctor --fix` can migrate managed launchers to `capsule-<id>.desktop`. To unregister a duplicate without deleting the executable, use `capsule remove <ID>` without file or data flags.
+```bash
+# Bash
+eval "$(capsule completions bash)"
 
-- **Updates.** Bulk updates skip hidden apps and versions that cannot be ordered numerically. Review those versions individually. Direct HTTPS downloads have no trusted checksum and require `--allow-unverified`. Use this only for a source you trust.
-- **Removal.** Repeat `--data-dir` for each path selected from `inspect-data`. The broader `--clean-data` moves all matching folders to the trash. Name matches can include another application's files.
-- **Exports.** File exports use mode `0600`. The panel omits environment variables by default. Use `--omit-env` for the same behavior in the CLI. Arguments and URLs may still contain sensitive values.
-- **Imports.** Preview with `capsule import library.json --dry-run`. To apply only the reviewed file, pass `--expect-sha256 <sha256>` using the preview digest. Explicit null names and sources reset local values unless you use `--merge`. Missing apps are skipped unless you pass `--install`. Launch profiles, including login commands and environment variables, require `--include-launch`. An imported file alone cannot authorize unverified downloads. The same opt-in flags apply to legacy imports with `capsule sync --import-legacy`.
-- **Launch profiles.** Choose either a custom wrapper or Bubblewrap. For environment values with spaces, commas or quotes, use a JSON object such as `{"TITLE":"Demo App","LIST":"en,pt"}` in the editor.
+# Zsh
+eval "$(capsule completions zsh)"
 
-### Bar and library
+# Fish
+capsule completions fish | source
+```
 
-The bar displays the installed count, including hidden apps. A second number shows available updates for visible apps. The counter uses `capsule --json status --brief` at startup and keeps its last valid value during retries. The panel gets app details and storage information together from `capsule --json list --all --summary`.
+### Upgrading & Security Notes
 
-Use **Ctrl+F** to focus search, **Page Up** or **Page Down** to move through the list, and **Esc** to clear search or return to the library. The download button beside the star updates that app. Hover over a shortened title to see the full name.
+When you update Capsule through the Omarchy plugin manager, an already-installed CLI is rebuilt automatically in `~/.cache/capsule/build` from the updated plugin checkout while keeping your library accessible. Run `capsule check` to refresh cached release information and `capsule doctor` to inspect legacy shortcuts, orphaned temp/sandbox files, or missing runtime tools.
+
+- **Updates & Tokens.** Bulk updates skip hidden, pinned, and non-numeric version diffs. Direct HTTPS downloads have no trusted checksum and require `--allow-unverified`. API tokens saved via `capsule settings --github-token` (or the Settings panel) are stored only in `~/.config/capsule/tokens.json` (`0600`) and are never included in exports or JSON responses.
+- **Removal.** Repeat `--data-dir` for each path selected from `inspect-data`. The broader `--clean-data` moves all matching folders (including sandbox and `.home`/`.config` portable folders) to the trash.
+- **Exports & Imports.** Exports use mode `0600` and omit environment variables by default in the panel (`--omit-env` in CLI). Preview imports with `capsule import library.json --dry-run` and pass `--expect-sha256 <sha256>` to apply the reviewed file. Launch profiles require explicit `--include-launch`.
+- **Sandboxing & Portable Mode.** Bubblewrap (`--sandbox`), custom wrappers (`--wrapper`), and portable home (`--portable-home`) are mutually exclusive. For environment values with spaces, commas or quotes, use a JSON object such as `{"TITLE":"Demo App","LIST":"en,pt"}` in the editor.
+
+### Bar, Panel & Keyboard Shortcuts
+
+The bar displays the installed count (including hidden apps) and available updates for visible apps. Inside the panel:
+- `Ctrl+F` focuses Library search, `Ctrl+N` opens Add, `Ctrl+,` opens Settings, `Ctrl+1/2/3` switches views
+- `Ctrl+R` checks for updates, `Ctrl+E` toggles the Config editor for the selected app
+- `Up/Down`, `PageUp/PageDown` navigate the list, `Enter` launches/focuses (`Shift+Enter` opens a new instance), and `Esc` clears search/filters or returns to the library.
 
 ## Build & Test
 

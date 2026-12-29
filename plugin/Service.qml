@@ -315,6 +315,18 @@ Item {
     runAction("doctor", "library", args)
   }
 
+  function verifyLibrary() {
+    if (!cliCompatible) return Store.setError(strings.t("service.requireCli"))
+    runAction("verify", "library", [capsuleBin, "--json", "verify", "--all"])
+  }
+
+  function manageDaemon(install, includeWatch) {
+    if (!cliCompatible) return Store.setError(strings.t("service.requireCli"))
+    var args = [capsuleBin, "--json", "daemon", install ? "install" : "uninstall"]
+    if (install && includeWatch) args.push("--watch")
+    runAction(install ? "daemon-install" : "daemon-uninstall", "systemd", args)
+  }
+
   function toggleFavorite(appId, appName, fav) {
     runAction("favorite", appName || appId, [
       capsuleBin, "--json", "config", appId, "--favorite", fav ? "true" : "false"
@@ -789,6 +801,15 @@ Item {
           var remCount = env.data ? (env.data.unfixable_count || 0) : 0
           if (issCount === 0) notice = strings.t("service.healthy")
           else notice = strings.t("service.repaired").arg(String(fixCount)).arg(String(issCount)).arg(String(remCount))
+        } else if (root.actionKind === "verify") {
+          var fails = env.data ? (env.data.failures || 0) : 0
+          var total = env.data && Array.isArray(env.data.items) ? env.data.items.length : 0
+          if (fails === 0) notice = strings.t("service.verifiedOk").arg(String(total))
+          else Store.setError(strings.t("service.verifiedFail").arg(String(fails)).arg(String(total)))
+        } else if (root.actionKind === "daemon-install") {
+          notice = strings.t("service.daemonInstalled")
+        } else if (root.actionKind === "daemon-uninstall") {
+          notice = strings.t("service.daemonRemoved")
         } else if (root.actionKind === "integrate") notice = strings.t("service.integrated").arg(env.data && env.data.name ? env.data.name : root.actionLabel)
         else if (root.actionKind === "save-source" || root.actionKind === "save-config") notice = strings.t("service.saved").arg(root.actionLabel)
         else if (root.actionKind === "detect-source") notice = strings.t("service.detected").arg(root.actionLabel)

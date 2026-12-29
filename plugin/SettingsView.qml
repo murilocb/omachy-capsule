@@ -282,6 +282,18 @@ ColumnLayout {
             }
 
             Button {
+              iconText: "󰕥"
+              iconSize: Style.font.bodySmall
+              text: catalog.t("settings.verify")
+              fontSize: Style.font.bodySmall
+              bordered: true
+              onClicked: {
+                var svc = settingsPage.resolveService("verify")
+                if (svc) svc.verifyLibrary()
+              }
+            }
+
+            Button {
               visible: host.backupsCount > 0
               iconText: "󰆴"
               iconSize: Style.font.bodySmall
@@ -294,6 +306,50 @@ ColumnLayout {
                 if (host.cleanupBackups) { host.cleanupBackups(); return }
                 var svc = settingsPage.resolveService("cleanup-backups")
                 if (svc) svc.cleanupBackups()
+              }
+            }
+          }
+        }
+
+        Rectangle {
+          Layout.fillWidth: true
+          implicitHeight: daemonRow.implicitHeight + Style.space(16)
+          radius: Style.cornerRadius
+          color: host.subtleFill
+          border.width: 1
+          border.color: host.borderHairline
+
+          RowLayout {
+            id: daemonRow
+            anchors.fill: parent
+            anchors.margins: Style.space(8)
+            spacing: Style.space(8)
+
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              elide: Text.ElideRight
+              text: catalog.t(!!host.daemonInstalled ? "settings.daemonActive" : "settings.daemonInactive")
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.bodySmall
+              color: !!host.daemonInstalled ? host.accentCol : host.fgDim
+            }
+
+            Button {
+              iconText: !!host.daemonInstalled ? "󰓛" : "󰐊"
+              iconSize: Style.font.bodySmall
+              text: catalog.t(!!host.daemonInstalled ? "settings.daemonDisable" : "settings.daemonEnable")
+              fontSize: Style.font.bodySmall
+              bordered: true
+              accent: !!host.daemonInstalled ? host.urgentCol : host.accentCol
+              foreground: !!host.daemonInstalled ? host.urgentCol : host.fg
+              onClicked: {
+                var svc = settingsPage.resolveService("daemon")
+                if (svc) {
+                  svc.manageDaemon(!host.daemonInstalled, host.setWatchFolder)
+                  if (host.daemonInstalled !== undefined) host.daemonInstalled = !host.daemonInstalled
+                }
               }
             }
           }

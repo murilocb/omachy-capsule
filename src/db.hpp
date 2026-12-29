@@ -58,6 +58,20 @@ struct CatalogRow {
   std::string install_target;
 };
 
+struct UpdateHistoryEntry {
+  int64_t id = 0;
+  std::string app_id;
+  std::optional<std::string> from_version;
+  std::optional<std::string> to_version;
+  std::string verification;
+  bool used_delta = false;
+  uint64_t bytes_downloaded = 0;
+  uint64_t bytes_saved = 0;
+  std::string created_at;
+
+  Json to_json() const;
+};
+
 struct UpdateSource {
   std::string app_id;
   std::string kind = "github";
@@ -209,6 +223,11 @@ public:
   int64_t catalog_synced_mtime() const;
   std::expected<std::vector<CatalogRow>, std::string> search_catalog_index(std::string_view query,
                                                                            size_t limit) const;
+
+  std::expected<void, std::string> record_update_history(const UpdateHistoryEntry& entry);
+  std::expected<std::vector<UpdateHistoryEntry>, std::string> list_update_history(
+      std::optional<std::string_view> app_id = std::nullopt,
+      size_t limit = 30) const;
 
   std::expected<void, std::string> upsert_update_source(const UpdateSource& src);
   std::expected<std::optional<UpdateSource>, std::string> get_update_source(std::string_view app_id) const;

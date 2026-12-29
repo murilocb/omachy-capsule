@@ -162,8 +162,12 @@ std::optional<std::string> parse_x11_display_num(std::string_view disp) {
   return std::string(disp.substr(1, i - 1));
 }
 
-std::optional<fs::path> start_dbus_proxy(const Paths& paths, std::string_view label, int& keepalive_wr_fd) {
+std::optional<fs::path> start_dbus_proxy(const Paths& paths,
+                                         std::string_view label,
+                                         int& keepalive_wr_fd,
+                                         pid_t& proxy_pid) {
   keepalive_wr_fd = -1;
+  proxy_pid = -1;
   auto proxy_bin = which_in_path("xdg-dbus-proxy");
   if (!proxy_bin) return std::nullopt;
   const char* dbus_addr = std::getenv("DBUS_SESSION_BUS_ADDRESS");
@@ -215,11 +219,14 @@ std::optional<fs::path> start_dbus_proxy(const Paths& paths, std::string_view la
   for (int i = 0; i < 20; ++i) {
     if (fs::exists(sock, ec)) {
       keepalive_wr_fd = pfd[1];
+      proxy_pid = pid;
       return sock;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   ::close(pfd[1]);
+  ::kill(pid, SIGTERM);
+  ::waitpid(pid, nullptr, 0);
   fs::remove(sock, ec);
   return std::nullopt;
 }
@@ -310,6 +317,24 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
   }
 
   argv.insert(argv.end(), {"--bind", opts.sandbox_home.string(), opts.host_home.string()});
+  static constexpr std::string_view kThemeDirs[] = {
+      ".local/share/fonts",
+      ".fonts",
+      ".config/fontconfig",
+      ".local/share/icons",
+      ".icons",
+      ".themes",
+      ".config/gtk-3.0",
+      ".config/gtk-4.0",
+  };
+  for (std::string_view rel : kThemeDirs) {
+    fs::path host_sub = opts.host_home / rel;
+    if (fs::is_directory(host_sub, ec)) {
+      if (auto contained = ensure_contained(host_sub, opts.host_home); contained) {
+        argv.insert(argv.end(), {"--ro-bind", contained->string(), host_sub.string()});
+      }
+    }
+  }
   for (const auto& extra : opts.extra_paths) {
     argv.insert(argv.end(), {
         extra.read_write ? "--bind" : "--ro-bind",
@@ -449,6 +474,9 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
     return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
   if (prof.sandbox && prof.portable_home)
     return std::unexpected("Bubblewrap sandbox and portable home cannot be enabled together");
+  int dbus_keepalive_fd = -1;
+  pid_t dbus_proxy_pid = -1;
+  std::optional<fs::path> dbus_sock;
   if (!trim_ascii(prof.custom_wrapper).empty()) {
     fs::path wrapper = expand_tilde(trim_ascii(prof.custom_wrapper), paths.home_dir);
     if (!fs::is_regular_file(wrapper, ec)) {
@@ -476,8 +504,7 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
       resolved_hidpi = trim_ascii(prof.hidpi_scale);
     }
 
-    int dbus_keepalive_fd = -1;
-    auto dbus_sock = start_dbus_proxy(paths, app.id, dbus_keepalive_fd);
+    dbus_sock = start_dbus_proxy(paths, app.id, dbus_keepalive_fd, dbus_proxy_pid);
 
     BwrapLaunchOptions bopts{
         .bwrap_bin = *bwrap,
@@ -556,7 +583,11 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
   cargv.push_back(nullptr);
 
   ::execv(cargv[0], cargv.data());
-  return std::unexpected("execv failed for " + argv[0] + ": " + std::strerror(errno));
+  int saved_errno = errno;
+  if (dbus_keepalive_fd >= 0) ::close(dbus_keepalive_fd);
+  if (dbus_proxy_pid > 0) ::waitpid(dbus_proxy_pid, nullptr, 0);
+  if (dbus_sock) fs::remove(*dbus_sock, ec);
+  return std::unexpected("execv failed for " + argv[0] + ": " + std::strerror(saved_errno));
 }
 
 std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
@@ -587,7 +618,8 @@ std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
     (void)set_file_mode(tmp_home, 0700);
 
     int dbus_keepalive_fd = -1;
-    auto dbus_sock = start_dbus_proxy(paths, "try", dbus_keepalive_fd);
+    pid_t dbus_proxy_pid = -1;
+    auto dbus_sock = start_dbus_proxy(paths, "try", dbus_keepalive_fd, dbus_proxy_pid);
 
     BwrapLaunchOptions bopts{
         .bwrap_bin = *bwrap,
@@ -604,6 +636,7 @@ std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
     pid_t pid = ::fork();
     if (pid < 0) {
       if (dbus_keepalive_fd >= 0) ::close(dbus_keepalive_fd);
+      if (dbus_proxy_pid > 0) ::waitpid(dbus_proxy_pid, nullptr, 0);
       if (dbus_sock) fs::remove(*dbus_sock, ec);
       fs::remove_all(tmp_home, ec);
       return std::unexpected("fork failed");
@@ -620,6 +653,7 @@ std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
     int status = 0;
     ::waitpid(pid, &status, 0);
     if (dbus_keepalive_fd >= 0) ::close(dbus_keepalive_fd);
+    if (dbus_proxy_pid > 0) ::waitpid(dbus_proxy_pid, nullptr, 0);
     if (dbus_sock) fs::remove(*dbus_sock, ec);
     fs::remove_all(tmp_home, ec);
     if (WIFEXITED(status)) return WEXITSTATUS(status);

@@ -48,7 +48,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.7.0"
+  property string expectedVersion: "0.8.0"
   property string noticeText: ""
   property string errorText: ""
 
@@ -81,9 +81,13 @@ Panel {
   property string previewStdout: ""
   property bool previewLoading: false
   property string catalogQuery: ""
+  property string pendingCatalogQuery: ""
   property var catalogResults: []
   property bool catalogLoading: false
   property string catalogStdout: ""
+  property bool daemonInstalled: false
+  property bool daemonWatchInstalled: false
+  property string daemonStdout: ""
 
   // File picker process state
   property string pickStdout: ""
@@ -339,7 +343,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.7.0"
+    expectedVersion = Store.data.expectedVersion || "0.8.0"
     if (noticeText !== Store.data.notice) {
       noticeText = Store.data.notice || ""
       if (noticeText) noticeClearTimer.restart()
@@ -510,6 +514,7 @@ Panel {
     activeView = viewName
     if (viewName === "settings") {
       loadSettingsForm()
+      loadDaemonStatus()
     } else if (viewName === "add") {
       Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
     } else if (viewName === "library") {
@@ -584,11 +589,23 @@ Panel {
 
   function runCatalogSearch(query) {
     var trimmed = String(query || "").trim()
-    if (cliMissing || cliOutdated || trimmed.length < 2 || catalogSearchProc.running) return
+    if (cliMissing || cliOutdated || trimmed.length < 2) return
+    if (catalogSearchProc.running) {
+      pendingCatalogQuery = trimmed
+      return
+    }
+    pendingCatalogQuery = ""
     catalogStdout = ""
     catalogLoading = true
     catalogSearchProc.command = [capsuleBin, "--json", "search", trimmed, "--limit", "10"]
     catalogSearchProc.running = true
+  }
+
+  function loadDaemonStatus() {
+    if (cliMissing || cliOutdated || daemonStatusProc.running) return
+    daemonStdout = ""
+    daemonStatusProc.command = [capsuleBin, "--json", "daemon", "status"]
+    daemonStatusProc.running = true
   }
 
   function loadVersions(appId) {
@@ -683,6 +700,26 @@ Panel {
       } else {
         root.catalogResults = []
         Store.setError(env.error || strings.t("integrate.searchFailed"))
+      }
+      if (root.pendingCatalogQuery && root.pendingCatalogQuery !== "") {
+        var nextQ = root.pendingCatalogQuery
+        root.pendingCatalogQuery = ""
+        root.runCatalogSearch(nextQ)
+      }
+    }
+  }
+
+  Process {
+    id: daemonStatusProc
+    stdout: SplitParser {
+      onRead: function(line) { root.daemonStdout += line + "\n" }
+    }
+    onExited: function(code) {
+      var env = Store.parseEnvelope(root.daemonStdout)
+      root.daemonStdout = ""
+      if (code === 0 && env.ok && env.data) {
+        root.daemonInstalled = !!env.data.check_timer_installed
+        root.daemonWatchInstalled = !!env.data.watch_service_installed
       }
     }
   }
@@ -817,6 +854,24 @@ Panel {
           if (ev.key === Qt.Key_F) {
             root.openView("library")
             libraryView.searchInput.selectAll()
+            ev.accepted = true
+            return
+          }
+          if (ev.key === Qt.Key_N) { root.openView("add"); ev.accepted = true; return }
+          if (ev.key === Qt.Key_Comma) { root.openView("settings"); ev.accepted = true; return }
+          if (ev.key === Qt.Key_R) {
+            var svc = Store.service()
+            if (svc) svc.checkUpdates("", false)
+            ev.accepted = true
+            return
+          }
+          if (ev.key === Qt.Key_E && root.activeView === "library" && root.selectedApp) {
+            if (root.inspectorTab === "config") {
+              root.inspectorTab = "overview"
+            } else {
+              root.loadConfigFormFor(root.selectedApp)
+              root.inspectorTab = "config"
+            }
             ev.accepted = true
             return
           }

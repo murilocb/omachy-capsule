@@ -179,7 +179,7 @@ std::expected<std::vector<uint8_t>, std::string> SquashfsReader::decompress(
       lzma_ret ret = lzma_code(&strm, LZMA_FINISH);
       size_t produced = out.size() - strm.avail_out;
       lzma_end(&strm);
-      if (ret != LZMA_STREAM_END && ret != LZMA_OK) {
+      if (ret != LZMA_STREAM_END) {
         return std::unexpected("xz decompress failed");
       }
       out.resize(produced);
@@ -246,6 +246,7 @@ SquashfsReader::load_meta_block(uint64_t table_base, uint64_t block_rel) {
     if (!dec) return std::unexpected(dec.error());
     mb.data = std::move(*dec);
   }
+  if (mb.data.empty()) return std::unexpected("empty SquashFS metadata block");
 
   auto [inserted, _] = meta_cache_.emplace(abs_block, std::move(mb));
   return &inserted->second;
@@ -312,6 +313,7 @@ SquashfsReader::list_dir_inode(uint64_t inode_ref) {
   if (remaining > 32 * 1024 * 1024) return std::unexpected("SquashFS directory too large");
 
   MetaCursor dcur{sb_.directory_table_start, dir_block_start, dir_block_offset};
+  constexpr size_t kMaxDirEntries = 65536;
   size_t read_bytes = 0;
   while (read_bytes < remaining) {
     if (remaining - read_bytes < 12) break;
@@ -319,19 +321,30 @@ SquashfsReader::list_dir_inode(uint64_t inode_ref) {
     if (auto ok = read_meta(dcur, dh.data(), 12); !ok) return std::unexpected(ok.error());
     read_bytes += 12;
 
-    uint32_t count = le32(dh.data()) + 1;
+    uint32_t raw_count = le32(dh.data());
     uint32_t start_block = le32(dh.data() + 4);
-    if (count > 256) return std::unexpected("SquashFS directory batch count > 256");
+    if (raw_count >= 256) return std::unexpected("SquashFS directory batch count > 256");
+    uint32_t count = raw_count + 1;
 
     for (uint32_t i = 0; i < count && read_bytes < remaining; ++i) {
+      if (entries.size() >= kMaxDirEntries) {
+        return std::unexpected("SquashFS directory entry limit exceeded");
+      }
+      if (remaining - read_bytes < 8) {
+        return std::unexpected("SquashFS truncated directory entry");
+      }
       std::array<uint8_t, 8> de{};
       if (auto ok = read_meta(dcur, de.data(), 8); !ok) return std::unexpected(ok.error());
       read_bytes += 8;
 
       uint16_t off = le16(de.data());
       uint16_t type = le16(de.data() + 4);
-      uint16_t name_len = static_cast<uint16_t>(le16(de.data() + 6) + 1);
-      if (name_len > 256 || remaining - read_bytes < name_len) {
+      uint16_t raw_name_len = le16(de.data() + 6);
+      if (raw_name_len >= 256) {
+        return std::unexpected("SquashFS invalid directory entry name_len");
+      }
+      uint16_t name_len = static_cast<uint16_t>(raw_name_len + 1);
+      if (remaining - read_bytes < name_len) {
         return std::unexpected("SquashFS invalid directory entry name_len");
       }
       std::string name(name_len, '\0');

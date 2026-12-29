@@ -196,4 +196,21 @@ std::expected<DaemonStatus, std::string> install_systemd_daemon(const Paths& pat
 std::expected<DaemonStatus, std::string> uninstall_systemd_daemon(const Paths& paths,
                                                                   const Database& db);
 
+struct VerifyItemResult {
+  std::string app_id;
+  std::string name;
+  std::string status;
+  std::optional<std::string> recorded_sha256;
+  std::optional<std::string> actual_sha256;
+  bool has_embedded_signature = false;
+  bool has_embedded_sig_key = false;
+  std::string gpg_status = "none";
+
+  Json to_json() const;
+};
+
+std::expected<std::vector<VerifyItemResult>, std::string> verify_installed_apps(
+    const Database& db,
+    std::optional<std::string_view> target);
+
 } // namespace capsule

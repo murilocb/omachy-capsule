@@ -9,6 +9,7 @@ namespace capsule {
 namespace {
 
 constexpr int kMaxJsonDepth = 64;
+constexpr size_t kMaxJsonNodes = 1000000;
 
 void append_escaped(std::string& out, std::string_view s) {
   out.push_back('"');
@@ -85,6 +86,9 @@ private:
     if (depth > kMaxJsonDepth) {
       return std::unexpected("JSON nesting depth exceeded");
     }
+    if (++nodes_ > kMaxJsonNodes) {
+      return std::unexpected("JSON node limit exceeded");
+    }
     skip_ws();
     if (pos_ >= s_.size()) return std::unexpected("unexpected end of JSON input");
     char c = s_[pos_];
@@ -153,13 +157,21 @@ private:
           uint32_t cp = *h1;
           if (cp >= 0xD800 && cp <= 0xDBFF) {
             if (pos_ + 2 <= s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+              size_t saved_pos = pos_;
               pos_ += 2;
               auto h2 = parse_hex4();
               if (!h2) return std::unexpected(h2.error());
               if (*h2 >= 0xDC00 && *h2 <= 0xDFFF) {
                 cp = 0x10000 + (((cp - 0xD800) << 10) | (*h2 - 0xDC00));
+              } else {
+                pos_ = saved_pos;
+                cp = 0xFFFD;
               }
+            } else {
+              cp = 0xFFFD;
             }
+          } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
           }
           append_utf8(out, cp);
           break;
@@ -272,6 +284,7 @@ private:
 
   std::string_view s_;
   size_t pos_ = 0;
+  size_t nodes_ = 0;
 };
 
 } // namespace

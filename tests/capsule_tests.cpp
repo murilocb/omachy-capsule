@@ -1606,6 +1606,124 @@ TEST_CASE(v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon) {
   EXPECT(!d2.check_service_installed && !d2.check_timer_installed && !d2.watch_service_installed);
 }
 
+TEST_CASE(v080_parser_hardening_verify_history_themes_and_completions) {
+  {
+    auto s1 = sanitize_svg("<svg/onload=alert(1)><rect x=\"0\"onload=evil()/></svg>");
+    EXPECT(s1.has_value());
+    std::string out1(reinterpret_cast<const char*>(s1->data()), s1->size());
+    EXPECT(to_lower_ascii(out1).find("onload") == std::string::npos);
+
+    EXPECT(!sanitize_svg("<svg><rect fill=\"&#106;avascript:alert(1)\"/></svg>").has_value());
+    EXPECT(!sanitize_svg("<svg><style>a{background:u\\72 l(https://evil)}</style></svg>").has_value());
+
+    auto s2 = sanitize_svg("<svg><scr<script></script>ipt>alert(1)</script><image href=https://evil/x.png/><feImage href=\"https://evil/y.png\"/><animate onbegin=\"x\"/><rect/></svg>");
+    if (s2.has_value()) {
+      std::string out2(reinterpret_cast<const char*>(s2->data()), s2->size());
+      std::string low2 = to_lower_ascii(out2);
+      EXPECT(low2.find("evil") == std::string::npos);
+      EXPECT(low2.find("<feimage") == std::string::npos);
+      EXPECT(low2.find("<animate") == std::string::npos);
+      EXPECT(low2.find("<script") == std::string::npos);
+    }
+
+    auto s3 = sanitize_svg("<svg><image href=\"data:image/svg+xml;base64,PHN2Zz4=\"/></svg>");
+    if (s3.has_value()) {
+      std::string out3(reinterpret_cast<const char*>(s3->data()), s3->size());
+      EXPECT(to_lower_ascii(out3).find("data:image/svg") == std::string::npos);
+    }
+  }
+
+  {
+    auto df = DesktopFile::parse(
+        "[Desktop Entry]\nType=Application\nName=Evil\nExec=evil %U\nDBusActivatable=true\nHidden=true\n"
+        "X-Capsule-Managed=true\nX-Capsule-AppId=other\n\n"
+        "[Desktop Action new]\nName=New\nExec=evil --new\nPath=/tmp\nDBusActivatable=true\n").value();
+    df.rewrite_for_capsule("/usr/bin/capsule", "demo", "/tmp/demo.AppImage", std::nullopt, std::nullopt);
+    EXPECT(!df.get("DBusActivatable").has_value());
+    EXPECT(!df.get("Hidden").has_value());
+    EXPECT(df.get("X-Capsule-AppId") == "demo");
+    std::string rendered = df.render();
+    EXPECT(rendered.find("DBusActivatable") == std::string::npos);
+    EXPECT(rendered.find("Path=") == std::string::npos);
+  }
+
+  {
+    auto lone = Json::parse("\"\\uD800\"").value();
+    EXPECT(lone.as_string() == "\xEF\xBF\xBD");
+    auto lone_then_a = Json::parse("\"\\uD800\\u0041\"").value();
+    EXPECT(lone_then_a.as_string() == "\xEF\xBF\xBD" "A");
+    auto pair = Json::parse("\"\\uD83D\\uDE00\"").value();
+    EXPECT(pair.as_string() == "\xF0\x9F\x98\x80");
+    auto low_lone = Json::parse("\"\\uDC00\"").value();
+    EXPECT(low_lone.as_string() == "\xEF\xBF\xBD");
+  }
+
+  TempDir tmp;
+  Paths p = Paths::in_dir(tmp.path);
+  EXPECT(p.ensure_dirs().has_value());
+  fs::create_directories(p.default_appimages_dir);
+  fs::create_directories(p.home_dir / ".local/share/fonts");
+  fs::create_directories(p.home_dir / ".config/gtk-4.0");
+
+  std::map<std::string, std::string> empty_env;
+  BwrapLaunchOptions bopts{
+      .bwrap_bin = "/usr/bin/bwrap",
+      .app_path = tmp.path / "demo.AppImage",
+      .sandbox_home = tmp.path / "sbhome",
+      .host_home = p.home_dir,
+      .host_env_override = &empty_env,
+  };
+  auto argv = build_bwrap_argv(bopts);
+  auto has_ro = [&](const fs::path& d) {
+    std::string s = fs::canonical(d).string();
+    for (size_t i = 0; i + 2 < argv.size(); ++i) {
+      if (argv[i] == "--ro-bind" && argv[i + 1] == s) return true;
+    }
+    return false;
+  };
+  EXPECT(has_ro(p.home_dir / ".local/share/fonts"));
+  EXPECT(has_ro(p.home_dir / ".config/gtk-4.0"));
+
+  auto db = Database::open(p.db_path()).value();
+  fs::path src = tmp.path / "VerifyMe.AppImage";
+  write_synthetic_elf64(src, {65, 73, 2}, "DWARFS01verify", std::nullopt);
+  auto app = integrate_appimage(p, db, src, {.copy_instead_of_move = true}).value();
+
+  auto v1 = verify_installed_apps(db, app.id).value();
+  EXPECT(v1.size() == 1 && v1[0].status == "ok");
+  {
+    std::ofstream append(app.file_path, std::ios::binary | std::ios::app);
+    append << "X";
+  }
+  auto v2 = verify_installed_apps(db, app.id).value();
+  EXPECT(v2.size() == 1 && v2[0].status == "mismatch");
+
+  EXPECT(db.record_update_history(UpdateHistoryEntry{
+      .app_id = app.id,
+      .from_version = "1.0.0",
+      .to_version = "1.1.0",
+      .verification = "zsync+sha256",
+      .used_delta = true,
+      .bytes_downloaded = 12000,
+      .bytes_saved = 50000,
+  }).has_value());
+  auto hist = db.list_update_history(app.id, 10).value();
+  EXPECT(hist.size() == 1 && hist[0].to_version == "1.1.0" && hist[0].used_delta && hist[0].bytes_saved == 50000);
+
+  for (const char* sh : {"bash", "zsh", "fish"}) {
+    std::ostringstream cap;
+    auto* old_buf = std::cout.rdbuf(cap.rdbuf());
+    bool j = false;
+    auto ok = run_cli({"completions", sh}, p, j);
+    std::cout.rdbuf(old_buf);
+    EXPECT(ok.has_value() && cap.str().find("capsule") != std::string::npos);
+  }
+  {
+    bool j = false;
+    EXPECT(!run_cli({"completions", "invalidsh"}, p, j).has_value());
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1636,6 +1754,7 @@ int main() {
   Reg_v054_autodetect_digest_and_url_inference t23;
   Reg_v060_tokens_electron_yml_catalog_pin_sandbox_and_side_by_side t24;
   Reg_v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon t25;
+  Reg_v080_parser_hardening_verify_history_themes_and_completions t26;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

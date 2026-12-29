@@ -1390,6 +1390,16 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   app.updated_at = now_iso();
 
   if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+  (void)db.record_update_history(UpdateHistoryEntry{
+      .app_id = app.id,
+      .from_version = prev_ver,
+      .to_version = app.version,
+      .verification = verification,
+      .used_delta = used_delta,
+      .bytes_downloaded = downloaded_bytes,
+      .bytes_saved = reused_bytes,
+      .created_at = app.updated_at,
+  });
   if (previous_backup && previous_backup != app.backup_path &&
       fs::path(*previous_backup).parent_path() == paths.backups_dir()) fs::remove(*previous_backup, ec);
   if (auto ok = db.clear_available_update(app.id); !ok) return std::unexpected(ok.error());

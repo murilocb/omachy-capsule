@@ -78,6 +78,8 @@ Commands:
   inspect-data <TARGET>             Show sandbox and XDG config/cache directories for an app
   extract <TARGET> [--output <DIR>] Extract AppImage contents to a directory without executing it
   doctor [--fix] [--refresh-icons]  Verify and repair .desktop files, icons, symlinks, and orphans
+  verify [TARGET | --all]           Verify on-disk SHA-256 integrity and embedded/GPG signatures
+  history [TARGET] [--limit N]      Show recent update history and zsync delta savings
   source <TARGET> [--detect | opts] Inspect, auto-detect, or edit update source
   config <TARGET> [opts]            Inspect or edit launch profile, wrapper, autostart, favorite
   set-icon <TARGET> <IMAGE>         Install a sanitized custom PNG/SVG icon for an app
@@ -93,6 +95,7 @@ Commands:
   settings [opts]                   Inspect or edit global settings
   daemon [status|install|uninstall] [--watch]
                                     Manage systemd --user check timer and folder watcher
+  completions <bash|zsh|fish>       Print shell completion script
   register-mime                     Register .AppImage desktop MIME handler
 )";
 }
@@ -185,6 +188,120 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
 
   const std::string& cmd = args[0];
   const bool json = out_json_mode;
+
+  if (cmd == "completions") {
+    if (args.size() < 2) return std::unexpected("usage: capsule completions <bash|zsh|fish>");
+    std::string sh = to_lower_ascii(args[1]);
+    if (sh == "bash") {
+      std::cout << R"BASH(_capsule_completions() {
+  local cur prev words cword
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local cmds="list status preview search run integrate launch quit check versions update rollback remove inspect-data extract doctor verify history source config set-icon reset-icon rename hide unhide cleanup-backups export import sync settings daemon completions register-mime"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=($(compgen -W "--json --version --help ${cmds}" -- "${cur}"))
+    return
+  fi
+  local sub="${COMP_WORDS[1]}"
+  [[ "${sub}" == "--json" && ${COMP_CWORD} -ge 2 ]] && sub="${COMP_WORDS[2]}"
+  case "${sub}" in
+    launch|quit|check|versions|update|rollback|remove|inspect-data|extract|verify|history|source|config|set-icon|reset-icon|rename|hide|unhide)
+      if [[ "${cur}" != -* ]]; then
+        local ids
+        ids="$(capsule list --all 2>/dev/null | awk '{print $1}')"
+        COMPREPLY=($(compgen -W "${ids}" -- "${cur}"))
+        return
+      fi
+      ;;
+    daemon)
+      COMPREPLY=($(compgen -W "status install uninstall --watch" -- "${cur}"))
+      return
+      ;;
+    completions)
+      COMPREPLY=($(compgen -W "bash zsh fish" -- "${cur}"))
+      return
+      ;;
+  esac
+}
+complete -F _capsule_completions capsule
+)BASH";
+      return {};
+    }
+    if (sh == "zsh") {
+      std::cout << R"ZSH(#compdef capsule
+_capsule() {
+  local -a commands
+  commands=(
+    'list:List integrated AppImages'
+    'status:Show library and system status'
+    'preview:Inspect a local AppImage or repository'
+    'search:Search AppImageHub catalog'
+    'run:Run a local AppImage ephemerally'
+    'integrate:Integrate an AppImage or repository'
+    'launch:Launch or focus an integrated AppImage'
+    'quit:Gracefully stop a running AppImage'
+    'check:Check for upstream updates'
+    'versions:List recent upstream releases'
+    'update:Download, verify, and update an AppImage'
+    'rollback:Restore previous backup atomically'
+    'remove:Unintegrate an AppImage'
+    'inspect-data:List candidate app data folders'
+    'extract:Extract AppImage contents safely'
+    'doctor:Verify and repair library integrity'
+    'verify:Verify on-disk SHA-256 and signatures'
+    'history:Show update history and zsync savings'
+    'source:Inspect, detect, or edit update source'
+    'config:Inspect or edit launch profile'
+    'set-icon:Install custom PNG/SVG icon'
+    'reset-icon:Restore embedded icon'
+    'rename:Set custom display name'
+    'hide:Hide app from desktop launcher'
+    'unhide:Show app in desktop launcher'
+    'cleanup-backups:Delete saved rollback backups'
+    'export:Export library JSON'
+    'import:Review or restore library JSON'
+    'sync:Synchronize AppImages folder'
+    'settings:Inspect or edit global settings'
+    'daemon:Manage systemd user timer and watcher'
+    'completions:Print shell completion script'
+    'register-mime:Register .AppImage MIME handler'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' commands
+    return
+  fi
+  case "$words[2]" in
+    launch|quit|check|versions|update|rollback|remove|inspect-data|extract|verify|history|source|config|set-icon|reset-icon|rename|hide|unhide)
+      local -a ids
+      ids=(${(f)"$(capsule list --all 2>/dev/null | awk '{print $1}')"})
+      _describe 'app' ids
+      ;;
+    daemon)
+      _values 'action' status install uninstall
+      ;;
+    completions)
+      _values 'shell' bash zsh fish
+      ;;
+  esac
+}
+compdef _capsule capsule
+)ZSH";
+      return {};
+    }
+    if (sh == "fish") {
+      std::cout << R"FISH(function __capsule_apps
+  capsule list --all 2>/dev/null | awk '{print $1}'
+end
+set -l __capsule_cmds list status preview search run integrate launch quit check versions update rollback remove inspect-data extract doctor verify history source config set-icon reset-icon rename hide unhide cleanup-backups export import sync settings daemon completions register-mime
+complete -c capsule -f -n "not __fish_seen_subcommand_from $__capsule_cmds" -a "$__capsule_cmds"
+complete -c capsule -f -n "__fish_seen_subcommand_from launch quit check versions update rollback remove inspect-data extract verify history source config set-icon reset-icon rename hide unhide" -a "(__capsule_apps)"
+complete -c capsule -f -n "__fish_seen_subcommand_from daemon" -a "status install uninstall"
+complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
+)FISH";
+      return {};
+    }
+    return std::unexpected("unsupported shell '" + sh + "' (expected bash, zsh, or fish)");
+  }
 
   // `pick-file` and `preview` do not require opening the DB
   if (cmd == "pick-file") {
@@ -917,6 +1034,94 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       }
       std::cout << "Summary: " << rep->issues.size() << " issue(s), " << rep->fixed_count
                 << " fixed, " << rep->unfixable_count << " remaining.\n";
+    }
+    return {};
+  }
+
+  if (cmd == "verify") {
+    std::optional<std::string> target;
+    bool all = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--all") all = true;
+      else if (!target) target = args[i];
+      else return std::unexpected("unexpected argument for verify: " + args[i]);
+    }
+    if (all && target) return std::unexpected("--all cannot be combined with a target");
+    auto res = verify_installed_apps(db, target ? std::optional<std::string_view>(*target) : std::nullopt);
+    if (!res) return std::unexpected(res.error());
+    size_t failures = 0;
+    Json arr = Json::array();
+    for (const auto& r : *res) {
+      if (r.status == "mismatch" || r.status == "missing" || r.status == "error") ++failures;
+      arr.push_back(r.to_json());
+    }
+    if (json) {
+      Json out = Json::object();
+      out["items"] = std::move(arr);
+      out["failures"] = static_cast<uint64_t>(failures);
+      print_json_ok(out);
+    } else if (res->empty()) {
+      std::cout << "No integrated AppImages to verify.\n";
+    } else {
+      for (const auto& r : *res) {
+        std::string extra;
+        if (r.has_embedded_signature) extra += " [embedded-sig]";
+        if (r.gpg_status != "none") extra += " [gpg:" + r.gpg_status + "]";
+        std::printf("%-24s %-12s%s\n", r.app_id.c_str(), r.status.c_str(), extra.c_str());
+      }
+      if (failures > 0) {
+        return std::unexpected(std::to_string(failures) + " AppImage(s) failed integrity verification");
+      }
+    }
+    return {};
+  }
+
+  if (cmd == "history") {
+    std::optional<std::string> target;
+    size_t limit = 30;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--limit") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        uint64_t n = 0;
+        auto parsed = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (parsed.ec != std::errc{} || parsed.ptr != v->data() + v->size() || n == 0) {
+          return std::unexpected("invalid --limit value: " + *v);
+        }
+        limit = static_cast<size_t>(std::min<uint64_t>(n, 200));
+      } else if (!target) {
+        target = args[i];
+      } else {
+        return std::unexpected("unexpected argument for history: " + args[i]);
+      }
+    }
+    std::optional<std::string> app_id;
+    if (target) {
+      auto found = db.find_app_by_target(*target);
+      if (!found) return std::unexpected(found.error());
+      app_id = *found ? (*found)->id : *target;
+    }
+    auto entries = db.list_update_history(app_id ? std::optional<std::string_view>(*app_id) : std::nullopt, limit);
+    if (!entries) return std::unexpected(entries.error());
+    if (json) {
+      Json arr = Json::array();
+      for (const auto& e : *entries) arr.push_back(e.to_json());
+      print_json_ok(arr);
+    } else if (entries->empty()) {
+      std::cout << "No update history recorded yet.\n";
+    } else {
+      for (const auto& e : *entries) {
+        std::string delta_info = e.used_delta
+                                     ? (" delta saved " + std::to_string(e.bytes_saved / 1024) + " KiB")
+                                     : "";
+        std::printf("%-20s %-20s %s -> %s [%s]%s\n",
+                    e.created_at.c_str(),
+                    e.app_id.c_str(),
+                    e.from_version.value_or("?").c_str(),
+                    e.to_version.value_or("?").c_str(),
+                    e.verification.c_str(),
+                    delta_info.c_str());
+      }
     }
     return {};
   }

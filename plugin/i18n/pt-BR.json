@@ -252,5 +252,14 @@
   "editor.loadingVersions": "Carregando...",
   "editor.versionsFailed": "Falha ao buscar lista de versões",
   "editor.installVersion": "Instalar",
-  "editor.currentVersion": "Atual"
+  "editor.currentVersion": "Atual",
+  "settings.verify": "Verificar SHA-256",
+  "settings.daemonActive": "Timer systemd em segundo plano: ativo",
+  "settings.daemonInactive": "Timer systemd em segundo plano: desativado",
+  "settings.daemonEnable": "Ativar daemon",
+  "settings.daemonDisable": "Desativar daemon",
+  "service.verifiedOk": "%1 AppImage(s) verificado(s): todos íntegros",
+  "service.verifiedFail": "%1 de %2 AppImage(s) falharam na verificação",
+  "service.daemonInstalled": "Unidades systemd em segundo plano instaladas",
+  "service.daemonRemoved": "Unidades systemd em segundo plano removidas"
 }

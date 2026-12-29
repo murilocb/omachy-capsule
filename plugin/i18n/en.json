@@ -252,5 +252,14 @@
   "editor.loadingVersions": "Loading...",
   "editor.versionsFailed": "Failed to fetch release versions",
   "editor.installVersion": "Install",
-  "editor.currentVersion": "Current"
+  "editor.currentVersion": "Current",
+  "settings.verify": "Verify SHA-256",
+  "settings.daemonActive": "Background systemd timer: active",
+  "settings.daemonInactive": "Background systemd timer: off",
+  "settings.daemonEnable": "Enable daemon",
+  "settings.daemonDisable": "Disable daemon",
+  "service.verifiedOk": "Verified %1 AppImage(s): all intact",
+  "service.verifiedFail": "%1 of %2 AppImage(s) failed verification",
+  "service.daemonInstalled": "Background systemd units installed",
+  "service.daemonRemoved": "Background systemd units removed"
 }

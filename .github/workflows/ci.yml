@@ -21,9 +21,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate manifest and i18n JSON catalogs
+      - name: Validate manifest, version parity, and i18n JSON catalogs
         run: |
           jq -e '.schemaVersion == 1 and (.id | length > 0) and (.version | length > 0)' manifest.json >/dev/null
+          ver=$(jq -r '.version' manifest.json)
+          grep -q "project(capsule VERSION ${ver} " CMakeLists.txt
+          grep -q "expectedVersion: \"${ver}\"" plugin/lib/Store.js
+          grep -q "expectedVersion: \"${ver}\"" plugin/Panel.qml
           for f in plugin/i18n/*.json; do
             jq empty "$f"
           done
@@ -34,9 +38,13 @@ jobs:
           cmake --build build-asan
           ctest --test-dir build-asan --output-on-failure --verbose
 
-      - name: Build and test Release binary
+      - name: Build, verify hardening, and test Release binary
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
           ctest --test-dir build --output-on-failure
           ./build/capsule --version
+          readelf -hW build/capsule | grep -q 'Type:.*DYN'
+          readelf -lW build/capsule | grep -q 'GNU_RELRO'
+          readelf -dW build/capsule | grep -q 'BIND_NOW'
+          ! readelf -lW build/capsule | grep 'GNU_STACK' | grep -q 'RWE'

@@ -189,7 +189,12 @@ std::expected<DesktopFile, std::string> DesktopFile::parse(std::string_view cont
       if (current) current->entries.push_back({DesktopLine::Kind::Comment, {}, sanitize_desktop_value(raw)});
     } else if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() > 2) {
       if (current) df.groups.push_back(std::move(*current));
-      current = DesktopGroup{trimmed.substr(1, trimmed.size() - 2), {}};
+      std::string gname;
+      for (char c : std::string_view(trimmed).substr(1, trimmed.size() - 2)) {
+        if (c != '[' && c != ']' && c != '\r' && c != '\n' && c != '\0') gname.push_back(c);
+      }
+      if (!trim_ascii(gname).empty()) current = DesktopGroup{std::move(gname), {}};
+      else current.reset();
     } else if (size_t eq = raw.find('='); eq != std::string_view::npos && current) {
       std::string k = sanitize_desktop_key(trim_ascii(raw.substr(0, eq)));
       std::string v = sanitize_desktop_value(trim_ascii(raw.substr(eq + 1)));
@@ -317,12 +322,22 @@ void DesktopFile::rewrite_for_capsule(const fs::path& capsule_bin,
   else if (!get("Icon")) set("Icon", "application-x-executable");
 
   remove_key("Path");
+  remove_key("DBusActivatable");
+  remove_key("Hidden");
+  remove_key("X-Capsule-Managed");
+  remove_key("X-Capsule-AppId");
+  remove_key("X-Capsule-File");
+  remove_key("X-Capsule-Autostart");
   set("X-Capsule-Managed", "true");
   set("X-Capsule-AppId", app_id);
   set("X-Capsule-File", appimage_path.string());
 
   for (auto& g : groups) {
     if (!g.name.starts_with("Desktop Action ")) continue;
+    std::erase_if(g.entries, [](const DesktopLine& l) {
+      return l.kind == DesktopLine::Kind::KeyValue &&
+             (l.key == "Path" || l.key == "TryExec" || l.key == "DBusActivatable");
+    });
     for (auto& line : g.entries) {
       if (line.kind == DesktopLine::Kind::KeyValue && line.key == "Exec") {
         auto act_fc = extract_field_code(line.value);

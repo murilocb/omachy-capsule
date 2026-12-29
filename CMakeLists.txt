@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(capsule VERSION 0.7.0 LANGUAGES CXX)
+project(capsule VERSION 0.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -63,7 +63,20 @@ function(capsule_apply_flags target_name)
     -Wsign-conversion
     -Wshadow
     -Wno-missing-field-initializers
+    -fstack-protector-strong
+    -fstack-clash-protection
+    -fPIE
   )
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    target_compile_options(${target_name} PRIVATE -fcf-protection=full)
+  endif()
+  if(CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT CAPSULE_ENABLE_SANITIZERS)
+    target_compile_options(${target_name} PRIVATE
+      -U_FORTIFY_SOURCE
+      -D_FORTIFY_SOURCE=3
+      -D_GLIBCXX_ASSERTIONS
+    )
+  endif()
   if(CAPSULE_ENABLE_SANITIZERS)
     target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
@@ -75,6 +88,7 @@ capsule_apply_flags(capsule_core)
 add_executable(capsule src/main.cpp)
 target_link_libraries(capsule PRIVATE capsule_core)
 capsule_apply_flags(capsule)
+target_link_options(capsule PRIVATE -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack)
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT CAPSULE_ENABLE_SANITIZERS)
   include(CheckIPOSupported)

@@ -183,6 +183,15 @@ Flickable {
       foreground: host.fg
     }
 
+    Timer {
+      id: catalogDebounce
+      interval: 250
+      repeat: false
+      onTriggered: {
+        if (host.catalogQuery.trim().length >= 3) host.runCatalogSearch(host.catalogQuery)
+      }
+    }
+
     RowLayout {
       Layout.fillWidth: true
       spacing: Style.space(8)
@@ -194,8 +203,18 @@ Flickable {
         text: host.catalogQuery
         foreground: host.fg
         accent: host.accentCol
-        onTextChanged: host.catalogQuery = text
-        onAccepted: host.runCatalogSearch(text)
+        onTextChanged: {
+          host.catalogQuery = text
+          if (text.trim().length >= 3) catalogDebounce.restart()
+          else {
+            catalogDebounce.stop()
+            if (text.trim().length === 0) host.catalogResults = []
+          }
+        }
+        onAccepted: {
+          catalogDebounce.stop()
+          host.runCatalogSearch(text)
+        }
       }
 
       Button {

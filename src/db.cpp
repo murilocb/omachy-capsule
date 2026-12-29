@@ -161,6 +161,20 @@ Json AppRecord::to_json() const {
   return j;
 }
 
+Json UpdateHistoryEntry::to_json() const {
+  Json j = Json::object();
+  j["id"] = id;
+  j["app_id"] = app_id;
+  j["from_version"] = Json::from_optional(from_version);
+  j["to_version"] = Json::from_optional(to_version);
+  j["verification"] = verification;
+  j["used_delta"] = used_delta;
+  j["bytes_downloaded"] = bytes_downloaded;
+  j["bytes_saved"] = bytes_saved;
+  j["created_at"] = created_at;
+  return j;
+}
+
 Json UpdateSource::to_json() const {
   Json j = Json::object();
   j["app_id"] = app_id;
@@ -319,7 +333,7 @@ std::expected<void, std::string> Database::migrate() {
     if (sqlite3_prepare_v2(conn_, "PRAGMA user_version", -1, &g.stmt, nullptr) != SQLITE_OK ||
         sqlite3_step(g.stmt) != SQLITE_ROW) return std::unexpected(sqlite3_errmsg(conn_));
     user_ver = sqlite3_column_int(g.stmt, 0);
-    if (user_ver >= 3) return {};
+    if (user_ver >= 4) return {};
   }
   if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
   auto fail_rollback = [this](std::string err) -> std::expected<void, std::string> {
@@ -474,7 +488,25 @@ std::expected<void, std::string> Database::migrate() {
         "CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5("
         "name, description, categories, github, content='catalog_entries', content_rowid='id', tokenize='trigram');");
   }
-  if (auto ok = exec_sql("PRAGMA user_version=3; COMMIT;"); !ok) {
+  if (user_ver < 4) {
+    if (auto ok = exec_sql(R"SQL(
+      CREATE TABLE IF NOT EXISTS update_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        app_id TEXT NOT NULL,
+        from_version TEXT,
+        to_version TEXT,
+        verification TEXT NOT NULL DEFAULT 'none',
+        used_delta INTEGER NOT NULL DEFAULT 0,
+        bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+        bytes_saved INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_update_history_app ON update_history(app_id, id DESC);
+    )SQL"); !ok) {
+      return fail_rollback(ok.error());
+    }
+  }
+  if (auto ok = exec_sql("PRAGMA user_version=4; COMMIT;"); !ok) {
     return fail_rollback(ok.error());
   }
   return {};
@@ -880,6 +912,68 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
   bind_text(fb.stmt, 3, pfx);
   sqlite3_bind_int64(fb.stmt, 4, static_cast<sqlite3_int64>(lim));
   while (sqlite3_step(fb.stmt) == SQLITE_ROW) out.push_back(read_row(fb.stmt));
+  return out;
+}
+
+std::expected<void, std::string> Database::record_update_history(const UpdateHistoryEntry& entry) {
+  static constexpr const char* kSql =
+      "INSERT INTO update_history (app_id, from_version, to_version, verification, used_delta,"
+      " bytes_downloaded, bytes_saved, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+  StmtGuard g;
+  if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  std::string ts = entry.created_at.empty() ? now_iso() : entry.created_at;
+  bind_text(g.stmt, 1, entry.app_id);
+  bind_opt_text(g.stmt, 2, entry.from_version);
+  bind_opt_text(g.stmt, 3, entry.to_version);
+  bind_text(g.stmt, 4, entry.verification);
+  sqlite3_bind_int64(g.stmt, 5, entry.used_delta ? 1 : 0);
+  sqlite3_bind_int64(g.stmt, 6, static_cast<sqlite3_int64>(entry.bytes_downloaded));
+  sqlite3_bind_int64(g.stmt, 7, static_cast<sqlite3_int64>(entry.bytes_saved));
+  bind_text(g.stmt, 8, ts);
+  if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
+  return {};
+}
+
+std::expected<std::vector<UpdateHistoryEntry>, std::string> Database::list_update_history(
+    std::optional<std::string_view> app_id, size_t limit) const {
+  size_t lim = std::clamp<size_t>(limit, 1, 200);
+  const char* sql = app_id && !app_id->empty()
+                        ? "SELECT id, app_id, from_version, to_version, verification, used_delta,"
+                          " bytes_downloaded, bytes_saved, created_at FROM update_history"
+                          " WHERE app_id = ?1 ORDER BY id DESC LIMIT ?2"
+                        : "SELECT id, app_id, from_version, to_version, verification, used_delta,"
+                          " bytes_downloaded, bytes_saved, created_at FROM update_history"
+                          " ORDER BY id DESC LIMIT ?1";
+  StmtGuard g;
+  if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
+    return std::unexpected(sqlite3_errmsg(conn_));
+  }
+  if (app_id && !app_id->empty()) {
+    bind_text(g.stmt, 1, *app_id);
+    sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(lim));
+  } else {
+    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(lim));
+  }
+  std::vector<UpdateHistoryEntry> out;
+  int rc = SQLITE_OK;
+  while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) {
+    UpdateHistoryEntry e;
+    e.id = sqlite3_column_int64(g.stmt, 0);
+    e.app_id = col_text(g.stmt, 1);
+    e.from_version = col_opt_text(g.stmt, 2);
+    e.to_version = col_opt_text(g.stmt, 3);
+    e.verification = col_text(g.stmt, 4);
+    e.used_delta = sqlite3_column_int64(g.stmt, 5) != 0;
+    sqlite3_int64 dl = sqlite3_column_int64(g.stmt, 6);
+    sqlite3_int64 sv = sqlite3_column_int64(g.stmt, 7);
+    e.bytes_downloaded = dl > 0 ? static_cast<uint64_t>(dl) : 0ULL;
+    e.bytes_saved = sv > 0 ? static_cast<uint64_t>(sv) : 0ULL;
+    e.created_at = col_text(g.stmt, 8);
+    out.push_back(std::move(e));
+  }
+  if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return out;
 }
 

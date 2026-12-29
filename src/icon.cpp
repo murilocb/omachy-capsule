@@ -34,6 +34,24 @@ uint32_t png_crc32(const uint8_t* chunk_type_and_data, size_t len) {
   return static_cast<uint32_t>(crc);
 }
 
+std::string strip_xml_comments(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  size_t cursor = 0;
+  while (cursor < input.size()) {
+    size_t st = input.find("<!--", cursor);
+    if (st == std::string_view::npos) {
+      out.append(input.substr(cursor));
+      break;
+    }
+    out.append(input.substr(cursor, st - cursor));
+    size_t en = input.find("-->", st + 4);
+    if (en == std::string_view::npos) break;
+    cursor = en + 3;
+  }
+  return out;
+}
+
 std::string strip_element_block(std::string_view input, std::string_view tag) {
   std::string open_pat = "<" + std::string(tag);
   std::string close_pat = "</" + std::string(tag);
@@ -94,7 +112,38 @@ std::string strip_event_handlers(std::string_view input) {
       continue;
     }
     if (in_quote != 0) {
-      if (input[i] == in_quote) in_quote = 0;
+      if (input[i] == in_quote) {
+        in_quote = 0;
+        out.push_back(static_cast<char>(b));
+        ++i;
+        if (i + 3 < input.size() && (input[i] == 'o' || input[i] == 'O') &&
+            (input[i + 1] == 'n' || input[i + 1] == 'N') &&
+            std::isalpha(static_cast<unsigned char>(input[i + 2]))) {
+          size_t probe = i;
+          while (probe < input.size() && (std::isalnum(static_cast<unsigned char>(input[probe])) ||
+                                          input[probe] == '-' || input[probe] == '_')) {
+            ++probe;
+          }
+          size_t eq_pos = probe;
+          while (eq_pos < input.size() && std::isspace(static_cast<unsigned char>(input[eq_pos]))) ++eq_pos;
+          if (eq_pos < input.size() && input[eq_pos] == '=') {
+            size_t v = eq_pos + 1;
+            while (v < input.size() && std::isspace(static_cast<unsigned char>(input[v]))) ++v;
+            if (v < input.size() && (input[v] == '"' || input[v] == '\'')) {
+              char q = input[v++];
+              while (v < input.size() && input[v] != q) ++v;
+              if (v < input.size()) ++v;
+            } else {
+              while (v < input.size() && !std::isspace(static_cast<unsigned char>(input[v])) &&
+                     input[v] != '>' && input[v] != '/') {
+                ++v;
+              }
+            }
+            i = v;
+          }
+        }
+        continue;
+      }
       out.push_back(static_cast<char>(b));
       ++i;
       continue;
@@ -111,14 +160,25 @@ std::string strip_event_handlers(std::string_view input) {
       ++i;
       continue;
     }
-    if (std::isspace(b)) {
-      size_t ws_start = i;
+    if (std::isspace(b) || b == '/') {
+      size_t sep_start = i;
+      if (b == '/') {
+        if (i + 1 < input.size() && input[i + 1] == '>') {
+          out.push_back('/');
+          ++i;
+          continue;
+        }
+        ++i;
+      }
       while (i < input.size() && std::isspace(static_cast<unsigned char>(input[i]))) ++i;
       if (i + 3 < input.size() && (input[i] == 'o' || input[i] == 'O') &&
           (input[i + 1] == 'n' || input[i + 1] == 'N') &&
           std::isalpha(static_cast<unsigned char>(input[i + 2]))) {
         size_t attr_start = i;
-        while (i < input.size() && std::isalpha(static_cast<unsigned char>(input[i]))) ++i;
+        while (i < input.size() && (std::isalnum(static_cast<unsigned char>(input[i])) ||
+                                    input[i] == '-' || input[i] == '_')) {
+          ++i;
+        }
         size_t eq_pos = i;
         while (eq_pos < input.size() && std::isspace(static_cast<unsigned char>(input[eq_pos]))) {
           ++eq_pos;
@@ -136,14 +196,15 @@ std::string strip_event_handlers(std::string_view input) {
               ++v;
             }
           }
+          out.push_back(' ');
           i = v;
           continue;
         }
-        out.append(input.substr(ws_start, attr_start - ws_start));
+        out.append(input.substr(sep_start, attr_start - sep_start));
         i = attr_start;
         continue;
       }
-      out.append(input.substr(ws_start, i - ws_start));
+      out.append(input.substr(sep_start, i - sep_start));
       continue;
     }
     out.push_back(static_cast<char>(b));
@@ -206,6 +267,22 @@ std::string strip_external_refs(std::string_view input) {
           cursor = inner_start + end_rel + 1;
           continue;
         }
+      } else if (val_start < input.size()) {
+        size_t end_v = val_start;
+        while (end_v < input.size() && !std::isspace(static_cast<unsigned char>(input[end_v])) &&
+               input[end_v] != '>' &&
+               !(input[end_v] == '/' && end_v + 1 < input.size() && input[end_v + 1] == '>')) {
+          ++end_v;
+        }
+        std::string inner = trim_ascii(input.substr(val_start, end_v - val_start));
+        if (inner.starts_with("#")) {
+          out.append(input.substr(cursor, end_v - cursor));
+        } else {
+          out.append(input.substr(cursor, val_start - cursor));
+          out += "\"\"";
+        }
+        cursor = end_v;
+        continue;
       }
       out.append(input.substr(cursor, val_start - cursor));
       cursor = val_start;
@@ -336,18 +413,38 @@ std::expected<std::vector<uint8_t>, std::string> sanitize_svg(std::string_view r
     return std::unexpected("SVG missing root <svg>...</svg>");
   }
 
-  std::string clean(raw);
-  for (std::string_view tag : {"script", "foreignobject", "iframe", "object", "embed", "audio", "video"}) {
-    clean = strip_element_block(clean, tag);
+  std::string clean = strip_xml_comments(raw);
+  for (int pass = 0; pass < 8; ++pass) {
+    std::string prev = clean;
+    for (std::string_view tag : {"script", "foreignobject", "iframe", "object", "embed",
+                                 "audio", "video", "animate", "animatemotion", "animatetransform",
+                                 "set", "handler", "listener", "feimage", "a", "metadata"}) {
+      clean = strip_element_block(clean, tag);
+    }
+    clean = strip_event_handlers(clean);
+    clean = strip_external_refs(clean);
+    if (clean == prev) break;
   }
-  clean = strip_event_handlers(clean);
-  clean = strip_external_refs(clean);
 
   std::string clean_low = to_lower_ascii(clean);
   if (clean_low.find("javascript:") != std::string::npos ||
+      clean_low.find("vbscript:") != std::string::npos ||
+      clean_low.find("data:text/html") != std::string::npos ||
+      clean_low.find("data:image/svg") != std::string::npos ||
       clean_low.find("<script") != std::string::npos ||
-      clean_low.find("@import") != std::string::npos) {
+      clean_low.find("<foreignobject") != std::string::npos ||
+      clean_low.find("<iframe") != std::string::npos ||
+      clean_low.find("<object") != std::string::npos ||
+      clean_low.find("<embed") != std::string::npos ||
+      clean_low.find("<handler") != std::string::npos ||
+      clean_low.find("<feimage") != std::string::npos ||
+      clean_low.find("@import") != std::string::npos ||
+      clean_low.find("expression(") != std::string::npos ||
+      clean_low.find("&#") != std::string::npos) {
     return std::unexpected("SVG still contains active script or external import content");
+  }
+  if (clean_low.find("<style") != std::string::npos && clean_low.find('\\') != std::string::npos) {
+    return std::unexpected("SVG style block contains forbidden CSS escapes");
   }
   return std::vector<uint8_t>(clean.begin(), clean.end());
 }

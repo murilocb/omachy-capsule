@@ -110,3 +110,10 @@ for (const file of fs.readdirSync(plugin).filter(f => f.endsWith(".qml"))) {
   const qml = fs.readFileSync(path.join(plugin, file), "utf8")
   for (const [, key] of qml.matchAll(/\.tn?\("([^"]+)"/g)) assert.ok(en[key], file + " missing " + key)
 }
+const rootDir = path.resolve(__dirname, "..")
+const manifestVer = JSON.parse(fs.readFileSync(path.join(rootDir, "manifest.json"), "utf8")).version
+const cmakeText = fs.readFileSync(path.join(rootDir, "CMakeLists.txt"), "utf8")
+const panelText = fs.readFileSync(path.join(plugin, "Panel.qml"), "utf8")
+assert.ok(cmakeText.includes("project(capsule VERSION " + manifestVer + " "), "CMakeLists.txt version mismatch")
+assert.equal(store.data.expectedVersion, manifestVer, "Store.js expectedVersion mismatch")
+assert.ok(panelText.includes('expectedVersion: "' + manifestVer + '"'), "Panel.qml expectedVersion mismatch")

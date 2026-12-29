@@ -2028,4 +2028,131 @@ std::expected<DaemonStatus, std::string> uninstall_systemd_daemon(const Paths& p
   return systemd_daemon_status(paths, db);
 }
 
+Json VerifyItemResult::to_json() const {
+  Json j = Json::object();
+  j["app_id"] = app_id;
+  j["name"] = name;
+  j["status"] = status;
+  j["recorded_sha256"] = Json::from_optional(recorded_sha256);
+  j["actual_sha256"] = Json::from_optional(actual_sha256);
+  j["has_embedded_signature"] = has_embedded_signature;
+  j["has_embedded_sig_key"] = has_embedded_sig_key;
+  j["gpg_status"] = gpg_status;
+  return j;
+}
+
+std::expected<std::vector<VerifyItemResult>, std::string> verify_installed_apps(
+    const Database& db,
+    std::optional<std::string_view> target) {
+  std::vector<AppRecord> apps;
+  if (target && !target->empty()) {
+    auto found = db.find_app_by_target(*target);
+    if (!found) return std::unexpected(found.error());
+    if (!*found) return std::unexpected("AppImage '" + std::string(*target) + "' not found");
+    apps.push_back(**found);
+  } else {
+    auto all = db.list_apps(true);
+    if (!all) return std::unexpected(all.error());
+    apps = std::move(*all);
+  }
+
+  auto gpg_bin = which_in_path("gpg");
+  std::vector<VerifyItemResult> out(apps.size());
+
+  auto verify_one = [&](size_t idx) {
+    const auto& app = apps[idx];
+    VerifyItemResult r;
+    r.app_id = app.id;
+    r.name = app.name;
+    r.recorded_sha256 = app.sha256;
+
+    std::error_code ec;
+    fs::path p(app.file_path);
+    if (!fs::is_regular_file(p, ec)) {
+      r.status = "missing";
+      out[idx] = std::move(r);
+      return;
+    }
+
+    auto sha = sha256_file(p);
+    if (!sha) {
+      r.status = "error";
+      out[idx] = std::move(r);
+      return;
+    }
+    r.actual_sha256 = *sha;
+
+    if (!app.sha256 || app.sha256->empty()) {
+      r.status = "unrecorded";
+    } else if (to_lower_ascii(*app.sha256) == to_lower_ascii(*sha)) {
+      r.status = "ok";
+    } else {
+      r.status = "mismatch";
+    }
+
+    if (auto insp = inspect_appimage(p); insp) {
+      r.has_embedded_signature = insp->has_embedded_signature;
+      r.has_embedded_sig_key = insp->has_embedded_sig_key;
+    }
+
+    if (gpg_bin) {
+      std::optional<fs::path> sig_file;
+      for (std::string_view ext : {".asc", ".sig"}) {
+        fs::path cand(app.file_path + std::string(ext));
+        if (fs::is_regular_file(cand, ec)) {
+          sig_file = cand;
+          break;
+        }
+      }
+      if (sig_file) {
+        pid_t pid = ::fork();
+        if (pid == 0) {
+          int devnull = ::open("/dev/null", O_RDWR);
+          if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            ::dup2(devnull, STDOUT_FILENO);
+            ::dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) ::close(devnull);
+          }
+          std::vector<std::string> argv = {
+              gpg_bin->string(), "--batch", "--no-tty", "--verify",
+              sig_file->string(), p.string(),
+          };
+          std::vector<char*> cargv;
+          for (auto& s : argv) cargv.push_back(s.data());
+          cargv.push_back(nullptr);
+          ::execv(cargv[0], cargv.data());
+          ::_exit(127);
+        } else if (pid > 0) {
+          int status = 0;
+          ::waitpid(pid, &status, 0);
+          r.gpg_status = (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? "valid" : "untrusted_or_failed";
+        }
+      }
+    }
+
+    out[idx] = std::move(r);
+  };
+
+  if (apps.size() >= 2) {
+    size_t nthreads = std::min<size_t>({apps.size(), 4u, std::max<size_t>(2u, std::thread::hardware_concurrency())});
+    std::atomic<size_t> next_idx{0};
+    std::vector<std::jthread> pool;
+    pool.reserve(nthreads);
+    for (size_t t = 0; t < nthreads; ++t) {
+      pool.emplace_back([&]() {
+        while (true) {
+          size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= apps.size()) break;
+          verify_one(idx);
+        }
+      });
+    }
+  } else {
+    for (size_t i = 0; i < apps.size(); ++i) verify_one(i);
+  }
+
+  return out;
+}
+
 } // namespace capsule
