@@ -48,7 +48,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.9.1"
+  property string expectedVersion: "0.9.2"
   property string noticeText: ""
   property string errorText: ""
 
@@ -76,7 +76,6 @@ Panel {
   property string addSourceInput: ""
   property bool addInPlace: false
   property bool addAllowUnverified: false
-  property bool addSideBySide: false
   property var previewData: null
   property string previewStdout: ""
   property bool previewLoading: false
@@ -89,13 +88,7 @@ Panel {
   property var catalogResults: []
   property bool catalogLoading: false
   property string catalogStdout: ""
-  property bool daemonInstalled: false
-  property bool daemonWatchInstalled: false
-  property string daemonStdout: ""
   property var verifySummary: null
-  property var historyList: []
-  property bool historyLoading: false
-  property string historyStdout: ""
 
   // File picker process state
   property string pickStdout: ""
@@ -112,11 +105,8 @@ Panel {
   property bool setSymlinks: true
   property bool setWatchFolder: true
   property bool setHasGithubToken: false
-  property bool setHasGitlabToken: false
   property string setGithubToken: ""
-  property string setGitlabToken: ""
   property bool setClearGithubToken: false
-  property bool setClearGitlabToken: false
 
   // Per-app config editor form state
   property string editAppId: ""
@@ -176,24 +166,6 @@ Panel {
     return n
   }
 
-  readonly property int noSourceCount: {
-    var n = 0
-    for (var i = 0; i < items.length; i++) if (!items[i].update_source && !items[i].hidden) n += 1
-    return n
-  }
-
-  readonly property int pinnedCount: {
-    var n = 0
-    for (var i = 0; i < items.length; i++) if (!items[i].hidden && items[i].update_source && items[i].update_source.pinned) n += 1
-    return n
-  }
-
-  readonly property int sandboxedCount: {
-    var n = 0
-    for (var i = 0; i < items.length; i++) if (!items[i].hidden && items[i].launch_profile && items[i].launch_profile.sandbox) n += 1
-    return n
-  }
-
   readonly property int errorCount: {
     var n = 0
     for (var i = 0; i < items.length; i++) if (!items[i].hidden && items[i].update_source && items[i].update_source.last_error) n += 1
@@ -220,9 +192,6 @@ Panel {
         if (f === "favorites" && !it.favorite) continue
         if (f === "running" && !it.running) continue
         if (f === "updates" && !it.update_available) continue
-        if (f === "no_source" && it.update_source) continue
-        if (f === "pinned" && !(it.update_source && it.update_source.pinned)) continue
-        if (f === "sandboxed" && !(it.launch_profile && it.launch_profile.sandbox)) continue
         if (f === "errors" && !(it.update_source && it.update_source.last_error)) continue
       }
       if (q) {
@@ -351,9 +320,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.9.1"
-    daemonInstalled = !!Store.data.daemonInstalled
-    daemonWatchInstalled = !!Store.data.daemonWatchInstalled
+    expectedVersion = Store.data.expectedVersion || "0.9.2"
     verifySummary = Store.data.verifySummary || null
     if (noticeText !== Store.data.notice) {
       noticeText = Store.data.notice || ""
@@ -373,11 +340,8 @@ Panel {
     setSymlinks = s.create_symlinks !== false
     setWatchFolder = s.watch_folder !== false
     setHasGithubToken = !!s.has_github_token
-    setHasGitlabToken = !!s.has_gitlab_token
     setGithubToken = ""
-    setGitlabToken = ""
     setClearGithubToken = false
-    setClearGitlabToken = false
   }
 
   function loadConfigFormFor(item) {
@@ -525,10 +489,7 @@ Panel {
     activeView = viewName
     if (viewName === "settings") {
       loadSettingsForm()
-      loadDaemonStatus()
-      loadHistory()
     } else if (viewName === "catalog") {
-      if (!catalogLoaded && !catalogLoading) runCatalogSearch(catalogQuery, false)
       Qt.callLater(function() { if (catalogView.searchInput) catalogView.searchInput.forceActiveFocus() })
     } else if (viewName === "add") {
       Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
@@ -630,6 +591,11 @@ Panel {
   function runCatalogSearch(query, forceRefresh) {
     var trimmed = String(query || "").trim()
     if (cliMissing || cliOutdated) return
+    if (trimmed.length === 0 && catalogCategory === "" && !forceRefresh) {
+      catalogResults = []
+      catalogLoaded = false
+      return
+    }
     if (catalogSearchProc.running) {
       pendingCatalogPending = true
       pendingCatalogQuery = trimmed
@@ -648,21 +614,6 @@ Panel {
     args.push("--limit", "30")
     catalogSearchProc.command = args
     catalogSearchProc.running = true
-  }
-
-  function loadDaemonStatus() {
-    if (cliMissing || cliOutdated || daemonStatusProc.running) return
-    daemonStdout = ""
-    daemonStatusProc.command = [capsuleBin, "--json", "daemon", "status"]
-    daemonStatusProc.running = true
-  }
-
-  function loadHistory() {
-    if (cliMissing || cliOutdated || historyProc.running) return
-    historyStdout = ""
-    historyLoading = true
-    historyProc.command = [capsuleBin, "--json", "history", "--limit", "10"]
-    historyProc.running = true
   }
 
   function loadVersions(appId) {
@@ -684,7 +635,6 @@ Panel {
       if (activeView === "library") {
         Qt.callLater(function() { if (libraryView.searchInput) libraryView.searchInput.forceActiveFocus() })
       } else if (activeView === "catalog") {
-        if (!catalogLoaded && !catalogLoading) runCatalogSearch(catalogQuery, false)
         Qt.callLater(function() { if (catalogView.searchInput) catalogView.searchInput.forceActiveFocus() })
       } else if (activeView === "add") {
         Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
@@ -769,40 +719,6 @@ Panel {
         root.pendingCatalogQuery = ""
         root.pendingCatalogRefresh = false
         root.runCatalogSearch(nextQ, nextRef)
-      }
-    }
-  }
-
-  Process {
-    id: daemonStatusProc
-    stdout: SplitParser {
-      onRead: function(line) { root.daemonStdout += line + "\n" }
-    }
-    onExited: function(code) {
-      var env = Store.parseEnvelope(root.daemonStdout)
-      root.daemonStdout = ""
-      if (code === 0 && env.ok && env.data) {
-        if (typeof Store.setDaemonStatus === "function") {
-          Store.setDaemonStatus(!!env.data.check_timer_installed, !!env.data.watch_service_installed)
-        } else {
-          root.daemonInstalled = !!env.data.check_timer_installed
-          root.daemonWatchInstalled = !!env.data.watch_service_installed
-        }
-      }
-    }
-  }
-
-  Process {
-    id: historyProc
-    stdout: SplitParser {
-      onRead: function(line) { root.historyStdout += line + "\n" }
-    }
-    onExited: function(code) {
-      root.historyLoading = false
-      var env = Store.parseEnvelope(root.historyStdout)
-      root.historyStdout = ""
-      if (code === 0 && env.ok && Array.isArray(env.data)) {
-        root.historyList = env.data
       }
     }
   }

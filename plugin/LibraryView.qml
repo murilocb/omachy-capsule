@@ -228,58 +228,6 @@ Item {
         }
 
         Button {
-          visible: host.noSourceCount > 0 || host.activeFilter === "no_source"
-          text: catalog.t("filter.noSource") + " (" + String(host.noSourceCount) + ")"
-          fontSize: Style.font.caption
-          horizontalPadding: Style.space(7)
-          verticalPadding: Style.space(3)
-          bordered: true
-          selected: host.activeFilter === "no_source"
-          foreground: host.activeFilter === "no_source" ? host.accentCol : host.fgDim
-          accent: host.accentCol
-          onClicked: {
-            host.activeFilter = host.activeFilter === "no_source" ? "all" : "no_source"
-            host.selectedIndex = 0
-          }
-        }
-
-        Button {
-          visible: host.pinnedCount > 0 || host.activeFilter === "pinned"
-          iconText: "󰐃"
-          iconSize: Style.font.caption
-          text: catalog.t("filter.pinned") + " (" + String(host.pinnedCount) + ")"
-          fontSize: Style.font.caption
-          horizontalPadding: Style.space(7)
-          verticalPadding: Style.space(3)
-          bordered: true
-          selected: host.activeFilter === "pinned"
-          foreground: host.activeFilter === "pinned" ? host.accentCol : host.fgDim
-          accent: host.accentCol
-          onClicked: {
-            host.activeFilter = host.activeFilter === "pinned" ? "all" : "pinned"
-            host.selectedIndex = 0
-          }
-        }
-
-        Button {
-          visible: host.sandboxedCount > 0 || host.activeFilter === "sandboxed"
-          iconText: "󰒃"
-          iconSize: Style.font.caption
-          text: catalog.t("filter.sandboxed") + " (" + String(host.sandboxedCount) + ")"
-          fontSize: Style.font.caption
-          horizontalPadding: Style.space(7)
-          verticalPadding: Style.space(3)
-          bordered: true
-          selected: host.activeFilter === "sandboxed"
-          foreground: host.activeFilter === "sandboxed" ? host.accentCol : host.fgDim
-          accent: host.accentCol
-          onClicked: {
-            host.activeFilter = host.activeFilter === "sandboxed" ? "all" : "sandboxed"
-            host.selectedIndex = 0
-          }
-        }
-
-        Button {
           visible: host.errorCount > 0 || host.activeFilter === "errors"
           iconText: "󰀪"
           iconSize: Style.font.caption
@@ -1195,60 +1143,6 @@ Item {
                       var svc = host.service ? host.service() : Store.service()
                       if (svc && host.selectedApp) svc.openFolder(host.selectedApp.file_path)
                       host.dismissIfUnpinned()
-                    }
-                  }
-
-                  Button {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 1
-                    leftAlign: true
-                    iconText: "󰝰"
-                    iconSize: Style.font.caption
-                    enabled: libraryPage.canLaunch
-                    text: catalog.t("menu.extract")
-                    fontSize: Style.font.caption
-                    horizontalPadding: Style.space(9)
-                    verticalPadding: Style.space(5)
-                    bordered: true
-                    onClicked: {
-                      var svc = host.service ? host.service() : Store.service()
-                      if (svc && host.selectedApp) svc.extractApp(host.selectedApp.id, host.selectedApp.name)
-                      host.dismissIfUnpinned()
-                    }
-                  }
-
-                  Button {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 1
-                    leftAlign: true
-                    iconText: "󰆏"
-                    iconSize: Style.font.caption
-                    text: catalog.t("menu.copyCli")
-                    fontSize: Style.font.caption
-                    horizontalPadding: Style.space(9)
-                    verticalPadding: Style.space(5)
-                    bordered: true
-                    onClicked: {
-                      var svc = host.service ? host.service() : Store.service()
-                      if (svc && host.selectedApp) svc.copyToClipboard("capsule launch " + host.selectedApp.id, "CLI command")
-                    }
-                  }
-
-                  Button {
-                    visible: host.selectedApp && !!host.selectedApp.sha256
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 1
-                    leftAlign: true
-                    iconText: "󰆏"
-                    iconSize: Style.font.caption
-                    text: catalog.t("menu.copySha")
-                    fontSize: Style.font.caption
-                    horizontalPadding: Style.space(9)
-                    verticalPadding: Style.space(5)
-                    bordered: true
-                    onClicked: {
-                      var svc = host.service ? host.service() : Store.service()
-                      if (svc && host.selectedApp) svc.copyToClipboard(host.selectedApp.sha256, "SHA-256")
                     }
                   }
 

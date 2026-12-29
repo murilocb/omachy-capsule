@@ -107,8 +107,15 @@ ColumnLayout {
       onTextChanged: {
         host.catalogQuery = text
         var trimmed = text.trim()
-        if (trimmed.length === 0 || trimmed.length >= 2) catalogDebounce.restart()
-        else catalogDebounce.stop()
+        if (trimmed.length >= 2 || (trimmed.length === 0 && host.catalogCategory !== "")) {
+          catalogDebounce.restart()
+        } else {
+          catalogDebounce.stop()
+          if (trimmed.length === 0 && host.catalogCategory === "") {
+            host.catalogResults = []
+            host.catalogLoaded = false
+          }
+        }
       }
       onAccepted: {
         catalogDebounce.stop()
@@ -169,6 +176,66 @@ ColumnLayout {
     Layout.fillHeight: true
 
     readonly property bool hasOverflow: catalogList.contentHeight > catalogList.height + 2
+
+    ColumnLayout {
+      anchors.centerIn: parent
+      width: Math.min(parent.width - Style.space(32), Style.space(480))
+      visible: !host.catalogLoading && !host.catalogLoaded && host.catalogQuery.trim() === "" && host.catalogCategory === ""
+      spacing: Style.space(10)
+
+      Text {
+        Layout.alignment: Qt.AlignHCenter
+        text: "󰖟"
+        textFormat: Text.PlainText
+        font.family: host.fontFam
+        font.pixelSize: Style.font.icon * 1.9
+        color: host.accentCol
+      }
+
+      Text {
+        Layout.fillWidth: true
+        horizontalAlignment: Text.AlignHCenter
+        text: catalog.t("catalog.promptTitle")
+        textFormat: Text.PlainText
+        font.family: host.fontFam
+        font.pixelSize: Style.font.title
+        font.weight: Font.Medium
+        color: host.fg
+      }
+
+      Text {
+        Layout.fillWidth: true
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.WordWrap
+        text: catalog.t("catalog.promptHint")
+        textFormat: Text.PlainText
+        font.family: host.fontFam
+        font.pixelSize: Style.font.bodySmall
+        color: host.fgDim
+      }
+
+      Flow {
+        Layout.alignment: Qt.AlignHCenter
+        Layout.maximumWidth: parent.width
+        spacing: Style.space(6)
+        Repeater {
+          model: ["Obsidian", "Blender", "Krita", "FreeCAD", "Godot", "Audacity"]
+          delegate: Button {
+            required property string modelData
+            text: modelData
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(9)
+            verticalPadding: Style.space(4)
+            bordered: true
+            accent: host.accentCol
+            onClicked: {
+              host.catalogQuery = modelData
+              host.runCatalogSearch(modelData, false)
+            }
+          }
+        }
+      }
+    }
 
     ColumnLayout {
       anchors.centerIn: parent

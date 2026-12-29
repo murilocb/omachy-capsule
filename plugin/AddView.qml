@@ -223,17 +223,6 @@ Flickable {
 
     Toggle {
       Layout.fillWidth: true
-      label: catalog.t("integrate.sideBySide")
-      description: catalog.t("integrate.sideBySideDesc")
-      checked: host.addSideBySide
-      foreground: host.fg
-      accent: host.accentCol
-      titleSize: Style.font.body
-      onClicked: host.addSideBySide = !host.addSideBySide
-    }
-
-    Toggle {
-      Layout.fillWidth: true
       label: catalog.t("integrate.allowUnverified")
       description: catalog.t("integrate.allowUnverifiedDesc")
       checked: host.addAllowUnverified
@@ -256,7 +245,6 @@ Flickable {
         onClicked: {
           host.previewData = null
           host.addAllowUnverified = false
-          host.addSideBySide = false
           host.openView("library")
         }
       }
@@ -272,11 +260,10 @@ Flickable {
         onClicked: {
           var svc = host.service ? host.service() : Store.service()
           if (svc) {
-            svc.integrateSource(host.addSourceInput.trim(), host.addInPlace, "", host.addAllowUnverified, host.addSideBySide)
+            svc.integrateSource(host.addSourceInput.trim(), host.addInPlace, "", host.addAllowUnverified, false)
           }
           host.addSourceInput = ""
           host.addAllowUnverified = false
-          host.addSideBySide = false
           host.previewData = null
           host.openView("library")
         }

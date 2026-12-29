@@ -176,7 +176,7 @@ ColumnLayout {
         PanelSeparator { Layout.fillWidth: true }
 
         PanelSectionHeader {
-          text: catalog.t("settings.tokensSection")
+          text: catalog.t("settings.githubTokenSection")
           foreground: host.fg
         }
 
@@ -203,32 +203,6 @@ ColumnLayout {
             foreground: host.urgentCol
             bordered: true
             onClicked: { if (host.setClearGithubToken !== undefined) host.setClearGithubToken = true }
-          }
-        }
-
-        RowLayout {
-          Layout.fillWidth: true
-          spacing: Style.space(6)
-          TextField {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            password: true
-            placeholderText: catalog.t(!!host.setHasGitlabToken && !host.setClearGitlabToken ? "settings.gitlabTokenSet" : "settings.gitlabToken")
-            text: host.setGitlabToken || ""
-            foreground: host.fg
-            accent: host.accentCol
-            onTextChanged: {
-              if (host.setGitlabToken !== undefined) host.setGitlabToken = text
-              if (text.length > 0 && host.setClearGitlabToken !== undefined) host.setClearGitlabToken = false
-            }
-          }
-          Button {
-            visible: !!host.setHasGitlabToken && !host.setClearGitlabToken && (host.setGitlabToken || "").length === 0
-            text: catalog.t("settings.clearToken")
-            fontSize: Style.font.caption
-            foreground: host.urgentCol
-            bordered: true
-            onClicked: { if (host.setClearGitlabToken !== undefined) host.setClearGitlabToken = true }
           }
         }
 
@@ -313,49 +287,6 @@ ColumnLayout {
 
         Rectangle {
           Layout.fillWidth: true
-          implicitHeight: daemonRow.implicitHeight + Style.space(16)
-          radius: Style.cornerRadius
-          color: host.subtleFill
-          border.width: 1
-          border.color: host.borderHairline
-
-          RowLayout {
-            id: daemonRow
-            anchors.fill: parent
-            anchors.margins: Style.space(8)
-            spacing: Style.space(8)
-
-            Text {
-              Layout.fillWidth: true
-              Layout.minimumWidth: 0
-              elide: Text.ElideRight
-              text: catalog.t(!!host.daemonInstalled ? "settings.daemonActive" : "settings.daemonInactive")
-              textFormat: Text.PlainText
-              font.family: host.fontFam
-              font.pixelSize: Style.font.bodySmall
-              color: !!host.daemonInstalled ? host.accentCol : host.fgDim
-            }
-
-            Button {
-              iconText: !!host.daemonInstalled ? "󰓛" : "󰐊"
-              iconSize: Style.font.bodySmall
-              text: catalog.t(!!host.daemonInstalled ? "settings.daemonDisable" : "settings.daemonEnable")
-              fontSize: Style.font.bodySmall
-              bordered: true
-              accent: !!host.daemonInstalled ? host.urgentCol : host.accentCol
-              foreground: !!host.daemonInstalled ? host.urgentCol : host.fg
-              onClicked: {
-                var svc = settingsPage.resolveService("daemon")
-                if (svc) {
-                  svc.manageDaemon(!host.daemonInstalled, host.setWatchFolder)
-                }
-              }
-            }
-          }
-        }
-
-        Rectangle {
-          Layout.fillWidth: true
           visible: !!host.verifySummary
           implicitHeight: verSummaryLbl.implicitHeight + Style.space(14)
           radius: Style.cornerRadius
@@ -389,69 +320,6 @@ ColumnLayout {
             font.family: host.fontFam
             font.pixelSize: Style.font.caption
             color: (host.verifySummary && host.verifySummary.failures > 0) ? host.urgentCol : host.fg
-          }
-        }
-
-        PanelSectionHeader {
-          text: catalog.t("settings.historySection")
-          foreground: host.fg
-        }
-
-        Rectangle {
-          Layout.fillWidth: true
-          implicitHeight: histCol.implicitHeight + Style.space(14)
-          radius: Style.cornerRadius
-          color: host.subtleFill
-          border.width: 1
-          border.color: host.borderHairline
-
-          ColumnLayout {
-            id: histCol
-            anchors.fill: parent
-            anchors.margins: Style.space(7)
-            spacing: Style.space(4)
-
-            Text {
-              visible: !host.historyList || host.historyList.length === 0
-              Layout.fillWidth: true
-              text: catalog.t("settings.historyEmpty")
-              textFormat: Text.PlainText
-              font.family: host.fontFam
-              font.pixelSize: Style.font.caption
-              color: host.fgDim
-            }
-
-            Repeater {
-              model: host.historyList || []
-              delegate: RowLayout {
-                required property var modelData
-                Layout.fillWidth: true
-                spacing: Style.space(6)
-
-                Text {
-                  Layout.fillWidth: true
-                  Layout.minimumWidth: 0
-                  elide: Text.ElideRight
-                  text: String(modelData.app_id || "") + "  " +
-                    String(modelData.from_version || "?") + " → " + String(modelData.to_version || "?") +
-                    (modelData.used_delta && (modelData.bytes_saved || 0) > 0
-                      ? (" · " + catalog.t("settings.historySaved").arg(Store.formatBytes(modelData.bytes_saved)))
-                      : "")
-                  textFormat: Text.PlainText
-                  font.family: host.fontFam
-                  font.pixelSize: Style.font.caption
-                  color: host.fg
-                }
-
-                Text {
-                  text: (modelData.verification || "none") + (modelData.created_at ? (" · " + String(modelData.created_at).slice(0, 10)) : "")
-                  textFormat: Text.PlainText
-                  font.family: host.fontFam
-                  font.pixelSize: Style.font.caption
-                  color: host.fgDim
-                }
-              }
-            }
           }
         }
 
@@ -551,14 +419,10 @@ ColumnLayout {
           }
           if (host.setClearGithubToken) payload.github_token = ""
           else if (host.setGithubToken.trim().length > 0) payload.github_token = host.setGithubToken.trim()
-          if (host.setClearGitlabToken) payload.gitlab_token = ""
-          else if (host.setGitlabToken.trim().length > 0) payload.gitlab_token = host.setGitlabToken.trim()
           svc.saveGlobalSettings(payload)
         }
         host.setGithubToken = ""
-        host.setGitlabToken = ""
         host.setClearGithubToken = false
-        host.setClearGitlabToken = false
         host.openView("library")
       }
     }

@@ -288,5 +288,9 @@
   "catalog.inspect": "Preview & add",
   "catalog.empty": "No matching AppImages found in AppImageHub.",
   "catalog.loading": "Loading AppImageHub catalog…",
-  "catalog.count": "%1 result(s)"
+  "catalog.count": "%1 result(s)",
+  "catalog.promptTitle": "Search 5,500+ AppImages",
+  "catalog.promptHint": "Type an app name above, pick a category, or try a quick search:",
+  "editor.advancedShow": "Advanced options",
+  "settings.githubTokenSection": "GitHub API Token (optional, stored mode 0600)"
 }

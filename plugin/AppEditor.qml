@@ -8,11 +8,18 @@ import qs.Ui
 import "lib/Store.js" as Store
 
 ColumnLayout {
+  id: editorRoot
   required property var host
   required property var catalog
+  property bool showAdvanced: false
   width: parent.width
   visible: host.inspectorTab === "config"
   spacing: Style.space(8)
+
+  Connections {
+    target: editorRoot.host
+    function onSelectedAppIdChanged() { editorRoot.showAdvanced = false }
+  }
 
   PanelSectionHeader {
     text: catalog.t("editor.nameSection")
@@ -38,7 +45,7 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: Style.space(4)
     Repeater {
-      model: ["github", "gitlab", "codeberg", "forgejo", "zsync", "electron-yml", "static"]
+      model: ["github", "gitlab", "codeberg", "zsync", "electron-yml", "static"]
       delegate: Button {
         required property string modelData
         text: modelData
@@ -75,34 +82,29 @@ ColumnLayout {
     onTextChanged: host.editUrl = text
   }
 
-  RowLayout {
-    Layout.fillWidth: true
-    spacing: Style.space(6)
-    TextField {
-      Layout.fillWidth: true
-      Layout.minimumWidth: 0
-      placeholderText: catalog.t("editor.glob")
-      text: host.editGlob
-      foreground: host.fg
-      accent: host.accentCol
-      onTextChanged: host.editGlob = text
-    }
-    TextField {
-      Layout.fillWidth: true
-      Layout.minimumWidth: 0
-      placeholderText: catalog.t("editor.tagPrefix")
-      text: host.editTagPrefix
-      foreground: host.fg
-      accent: host.accentCol
-      onTextChanged: host.editTagPrefix = text
-    }
-  }
-
   GridLayout {
     Layout.fillWidth: true
     columns: 2
     columnSpacing: Style.space(10)
     rowSpacing: Style.space(4)
+
+    RowLayout {
+      Layout.fillWidth: true
+      Text {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        elide: Text.ElideRight
+        text: catalog.t("editor.pinned")
+        textFormat: Text.PlainText
+        font.family: host.fontFam
+        font.pixelSize: Style.font.caption
+        color: host.fgDim
+      }
+      ToggleSwitch {
+        checked: host.editPinned
+        onToggled: host.editPinned = !host.editPinned
+      }
+    }
 
     RowLayout {
       Layout.fillWidth: true
@@ -139,24 +141,6 @@ ColumnLayout {
         onToggled: host.editAllowUnverified = !host.editAllowUnverified
       }
     }
-
-    RowLayout {
-      Layout.fillWidth: true
-      Text {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        elide: Text.ElideRight
-        text: catalog.t("editor.pinned")
-        textFormat: Text.PlainText
-        font.family: host.fontFam
-        font.pixelSize: Style.font.caption
-        color: host.fgDim
-      }
-      ToggleSwitch {
-        checked: host.editPinned
-        onToggled: host.editPinned = !host.editPinned
-      }
-    }
   }
 
   PanelSectionHeader {
@@ -164,123 +148,11 @@ ColumnLayout {
     foreground: host.fg
   }
 
-  TextField {
-    Layout.fillWidth: true
-    Layout.minimumWidth: 0
-    placeholderText: catalog.t("editor.args")
-    text: host.editArgs
-    foreground: host.fg
-    accent: host.accentCol
-    onTextChanged: host.editArgs = text
-  }
-
-  TextField {
-    Layout.fillWidth: true
-    Layout.minimumWidth: 0
-    placeholderText: catalog.t("editor.env")
-    text: host.editEnvText
-    foreground: host.fg
-    accent: host.accentCol
-    onTextChanged: host.editEnvText = text
-  }
-
-  TextField {
-    Layout.fillWidth: true
-    Layout.minimumWidth: 0
-    placeholderText: catalog.t("editor.wrapper")
-    text: host.editWrapper
-    foreground: host.fg
-    accent: host.accentCol
-    onTextChanged: host.editWrapper = text
-  }
-
-  RowLayout {
-    Layout.fillWidth: true
-    spacing: Style.space(6)
-    TextField {
-      Layout.fillWidth: true
-      Layout.minimumWidth: 0
-      placeholderText: catalog.t("editor.wmClass")
-      text: host.editWmClass
-      foreground: host.fg
-      accent: host.accentCol
-      onTextChanged: host.editWmClass = text
-    }
-    TextField {
-      Layout.preferredWidth: Style.space(110)
-      Layout.minimumWidth: Style.space(84)
-      placeholderText: catalog.t("editor.autostartDelay")
-      text: host.editAutostartDelay
-      foreground: host.fg
-      accent: host.accentCol
-      onTextChanged: host.editAutostartDelay = text
-    }
-  }
-
-  RowLayout {
-    Layout.fillWidth: true
-    spacing: Style.space(6)
-    TextField {
-      Layout.fillWidth: true
-      Layout.minimumWidth: 0
-      placeholderText: catalog.t("editor.hidpi")
-      text: host.editHidpi
-      foreground: host.fg
-      accent: host.accentCol
-      onTextChanged: host.editHidpi = text
-    }
-    TextField {
-      Layout.fillWidth: true
-      Layout.minimumWidth: 0
-      placeholderText: catalog.t("editor.wayland")
-      text: host.editWayland
-      foreground: host.fg
-      accent: host.accentCol
-      onTextChanged: host.editWayland = text
-    }
-  }
-
   GridLayout {
     Layout.fillWidth: true
     columns: 2
     columnSpacing: Style.space(10)
     rowSpacing: Style.space(4)
-
-    RowLayout {
-      Layout.fillWidth: true
-      Text {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        elide: Text.ElideRight
-        text: catalog.t("editor.gamemode")
-        textFormat: Text.PlainText
-        font.family: host.fontFam
-        font.pixelSize: Style.font.caption
-        color: host.fgDim
-      }
-      ToggleSwitch {
-        checked: host.editGamemode
-        onToggled: host.editGamemode = !host.editGamemode
-      }
-    }
-
-    RowLayout {
-      Layout.fillWidth: true
-      Text {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        elide: Text.ElideRight
-        text: catalog.t("editor.mangohud")
-        textFormat: Text.PlainText
-        font.family: host.fontFam
-        font.pixelSize: Style.font.caption
-        color: host.fgDim
-      }
-      ToggleSwitch {
-        checked: host.editMangohud
-        onToggled: host.editMangohud = !host.editMangohud
-      }
-    }
 
     RowLayout {
       Layout.fillWidth: true
@@ -306,42 +178,6 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         elide: Text.ElideRight
-        text: catalog.t("editor.extractAndRun")
-        textFormat: Text.PlainText
-        font.family: host.fontFam
-        font.pixelSize: Style.font.caption
-        color: host.fgDim
-      }
-      ToggleSwitch {
-        checked: host.editExtractAndRun
-        onToggled: host.editExtractAndRun = !host.editExtractAndRun
-      }
-    }
-
-    RowLayout {
-      Layout.fillWidth: true
-      Text {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        elide: Text.ElideRight
-        text: catalog.t("editor.portableHome")
-        textFormat: Text.PlainText
-        font.family: host.fontFam
-        font.pixelSize: Style.font.caption
-        color: host.fgDim
-      }
-      ToggleSwitch {
-        checked: host.editPortableHome
-        onToggled: host.editPortableHome = !host.editPortableHome
-      }
-    }
-
-    RowLayout {
-      Layout.fillWidth: true
-      Text {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        elide: Text.ElideRight
         text: catalog.t("editor.autostart")
         textFormat: Text.PlainText
         font.family: host.fontFam
@@ -355,10 +191,124 @@ ColumnLayout {
     }
   }
 
+  Button {
+    Layout.fillWidth: true
+    leftAlign: true
+    iconText: editorRoot.showAdvanced ? "󰅀" : "󰅂"
+    iconSize: Style.font.caption
+    text: catalog.t("editor.advancedShow")
+    fontSize: Style.font.caption
+    horizontalPadding: Style.space(8)
+    verticalPadding: Style.space(4)
+    bordered: true
+    foreground: editorRoot.showAdvanced ? host.accentCol : host.fgDim
+    accent: host.accentCol
+    onClicked: editorRoot.showAdvanced = !editorRoot.showAdvanced
+  }
+
   ColumnLayout {
     Layout.fillWidth: true
-    visible: host.editSandbox
-    spacing: Style.space(6)
+    visible: editorRoot.showAdvanced
+    spacing: Style.space(8)
+
+    RowLayout {
+      Layout.fillWidth: true
+      spacing: Style.space(6)
+      TextField {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        placeholderText: catalog.t("editor.glob")
+        text: host.editGlob
+        foreground: host.fg
+        accent: host.accentCol
+        onTextChanged: host.editGlob = text
+      }
+      TextField {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        placeholderText: catalog.t("editor.tagPrefix")
+        text: host.editTagPrefix
+        foreground: host.fg
+        accent: host.accentCol
+        onTextChanged: host.editTagPrefix = text
+      }
+    }
+
+    TextField {
+      Layout.fillWidth: true
+      Layout.minimumWidth: 0
+      placeholderText: catalog.t("editor.args")
+      text: host.editArgs
+      foreground: host.fg
+      accent: host.accentCol
+      onTextChanged: host.editArgs = text
+    }
+
+    TextField {
+      Layout.fillWidth: true
+      Layout.minimumWidth: 0
+      placeholderText: catalog.t("editor.env")
+      text: host.editEnvText
+      foreground: host.fg
+      accent: host.accentCol
+      onTextChanged: host.editEnvText = text
+    }
+
+    TextField {
+      Layout.fillWidth: true
+      Layout.minimumWidth: 0
+      placeholderText: catalog.t("editor.wrapper")
+      text: host.editWrapper
+      foreground: host.fg
+      accent: host.accentCol
+      onTextChanged: host.editWrapper = text
+    }
+
+    RowLayout {
+      Layout.fillWidth: true
+      spacing: Style.space(6)
+      TextField {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        placeholderText: catalog.t("editor.wmClass")
+        text: host.editWmClass
+        foreground: host.fg
+        accent: host.accentCol
+        onTextChanged: host.editWmClass = text
+      }
+      TextField {
+        Layout.preferredWidth: Style.space(110)
+        Layout.minimumWidth: Style.space(84)
+        placeholderText: catalog.t("editor.autostartDelay")
+        text: host.editAutostartDelay
+        foreground: host.fg
+        accent: host.accentCol
+        onTextChanged: host.editAutostartDelay = text
+      }
+    }
+
+    RowLayout {
+      Layout.fillWidth: true
+      spacing: Style.space(6)
+      TextField {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        placeholderText: catalog.t("editor.hidpi")
+        text: host.editHidpi
+        foreground: host.fg
+        accent: host.accentCol
+        onTextChanged: host.editHidpi = text
+      }
+      TextField {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        placeholderText: catalog.t("editor.wayland")
+        text: host.editWayland
+        foreground: host.fg
+        accent: host.accentCol
+        onTextChanged: host.editWayland = text
+      }
+    }
 
     GridLayout {
       Layout.fillWidth: true
@@ -372,15 +322,15 @@ ColumnLayout {
           Layout.fillWidth: true
           Layout.minimumWidth: 0
           elide: Text.ElideRight
-          text: catalog.t("editor.sandboxNet")
+          text: catalog.t("editor.gamemode")
           textFormat: Text.PlainText
           font.family: host.fontFam
           font.pixelSize: Style.font.caption
           color: host.fgDim
         }
         ToggleSwitch {
-          checked: host.editSandboxNet
-          onToggled: host.editSandboxNet = !host.editSandboxNet
+          checked: host.editGamemode
+          onToggled: host.editGamemode = !host.editGamemode
         }
       }
 
@@ -390,131 +340,216 @@ ColumnLayout {
           Layout.fillWidth: true
           Layout.minimumWidth: 0
           elide: Text.ElideRight
-          text: catalog.t("editor.sandboxStrictDev")
+          text: catalog.t("editor.mangohud")
           textFormat: Text.PlainText
           font.family: host.fontFam
           font.pixelSize: Style.font.caption
           color: host.fgDim
         }
         ToggleSwitch {
-          checked: host.editSandboxStrictDev
-          onToggled: host.editSandboxStrictDev = !host.editSandboxStrictDev
+          checked: host.editMangohud
+          onToggled: host.editMangohud = !host.editMangohud
         }
       }
-    }
 
-    TextField {
-      Layout.fillWidth: true
-      Layout.minimumWidth: 0
-      placeholderText: catalog.t("editor.sandboxPaths")
-      text: host.editSandboxPaths
-      foreground: host.fg
-      accent: host.accentCol
-      onTextChanged: host.editSandboxPaths = text
-    }
-  }
-
-  ColumnLayout {
-    Layout.fillWidth: true
-    visible: host.selectedApp && host.selectedApp.update_source &&
-             (host.selectedApp.update_source.kind === "github" ||
-              host.selectedApp.update_source.kind === "gitlab" ||
-              host.selectedApp.update_source.kind === "codeberg" ||
-              host.selectedApp.update_source.kind === "forgejo")
-    spacing: Style.space(6)
-
-    RowLayout {
-      Layout.fillWidth: true
-      PanelSectionHeader {
+      RowLayout {
         Layout.fillWidth: true
-        text: catalog.t("editor.versionsSection")
-        foreground: host.fg
+        Text {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          elide: Text.ElideRight
+          text: catalog.t("editor.extractAndRun")
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        ToggleSwitch {
+          checked: host.editExtractAndRun
+          onToggled: host.editExtractAndRun = !host.editExtractAndRun
+        }
       }
-      Button {
-        iconText: "󰋚"
-        iconSize: Style.font.caption
-        text: host.versionsLoading ? catalog.t("editor.loadingVersions") : catalog.t("editor.loadVersions")
-        fontSize: Style.font.caption
-        enabled: !host.versionsLoading
-        bordered: true
-        onClicked: {
-          if (host.selectedApp) host.loadVersions(host.selectedApp.id)
+
+      RowLayout {
+        Layout.fillWidth: true
+        Text {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          elide: Text.ElideRight
+          text: catalog.t("editor.portableHome")
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        ToggleSwitch {
+          checked: host.editPortableHome
+          onToggled: host.editPortableHome = !host.editPortableHome
         }
       }
     }
 
     ColumnLayout {
       Layout.fillWidth: true
-      visible: host.selectedApp && host.versionsAppId === host.selectedApp.id && host.versionsList.length > 0
-      spacing: Style.space(4)
+      visible: host.editSandbox
+      spacing: Style.space(6)
 
-      Repeater {
-        model: (host.selectedApp && host.versionsAppId === host.selectedApp.id) ? host.versionsList : []
-        delegate: Rectangle {
-          required property var modelData
+      GridLayout {
+        Layout.fillWidth: true
+        columns: 2
+        columnSpacing: Style.space(10)
+        rowSpacing: Style.space(4)
+
+        RowLayout {
           Layout.fillWidth: true
-          implicitHeight: verRow.implicitHeight + Style.space(10)
-          radius: Style.cornerRadius
-          color: host.subtleFill
-          border.width: 1
-          border.color: host.borderHairline
+          Text {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            elide: Text.ElideRight
+            text: catalog.t("editor.sandboxNet")
+            textFormat: Text.PlainText
+            font.family: host.fontFam
+            font.pixelSize: Style.font.caption
+            color: host.fgDim
+          }
+          ToggleSwitch {
+            checked: host.editSandboxNet
+            onToggled: host.editSandboxNet = !host.editSandboxNet
+          }
+        }
 
-          RowLayout {
-            id: verRow
-            anchors.fill: parent
-            anchors.margins: Style.space(5)
-            spacing: Style.space(6)
+        RowLayout {
+          Layout.fillWidth: true
+          Text {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            elide: Text.ElideRight
+            text: catalog.t("editor.sandboxStrictDev")
+            textFormat: Text.PlainText
+            font.family: host.fontFam
+            font.pixelSize: Style.font.caption
+            color: host.fgDim
+          }
+          ToggleSwitch {
+            checked: host.editSandboxStrictDev
+            onToggled: host.editSandboxStrictDev = !host.editSandboxStrictDev
+          }
+        }
+      }
 
-            ColumnLayout {
-              Layout.fillWidth: true
-              Layout.minimumWidth: 0
-              spacing: Style.space(1)
+      TextField {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        placeholderText: catalog.t("editor.sandboxPaths")
+        text: host.editSandboxPaths
+        foreground: host.fg
+        accent: host.accentCol
+        onTextChanged: host.editSandboxPaths = text
+      }
+    }
 
-              Text {
+    ColumnLayout {
+      Layout.fillWidth: true
+      visible: host.selectedApp && host.selectedApp.update_source &&
+               (host.selectedApp.update_source.kind === "github" ||
+                host.selectedApp.update_source.kind === "gitlab" ||
+                host.selectedApp.update_source.kind === "codeberg" ||
+                host.selectedApp.update_source.kind === "forgejo")
+      spacing: Style.space(6)
+
+      RowLayout {
+        Layout.fillWidth: true
+        PanelSectionHeader {
+          Layout.fillWidth: true
+          text: catalog.t("editor.versionsSection")
+          foreground: host.fg
+        }
+        Button {
+          iconText: "󰋚"
+          iconSize: Style.font.caption
+          text: host.versionsLoading ? catalog.t("editor.loadingVersions") : catalog.t("editor.loadVersions")
+          fontSize: Style.font.caption
+          enabled: !host.versionsLoading
+          bordered: true
+          onClicked: {
+            if (host.selectedApp) host.loadVersions(host.selectedApp.id)
+          }
+        }
+      }
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        visible: host.selectedApp && host.versionsAppId === host.selectedApp.id && host.versionsList.length > 0
+        spacing: Style.space(4)
+
+        Repeater {
+          model: (host.selectedApp && host.versionsAppId === host.selectedApp.id) ? host.versionsList : []
+          delegate: Rectangle {
+            required property var modelData
+            Layout.fillWidth: true
+            implicitHeight: verRow.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius
+            color: host.subtleFill
+            border.width: 1
+            border.color: host.borderHairline
+
+            RowLayout {
+              id: verRow
+              anchors.fill: parent
+              anchors.margins: Style.space(5)
+              spacing: Style.space(6)
+
+              ColumnLayout {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                elide: Text.ElideRight
-                text: String(modelData.tag || "") + (modelData.prerelease ? " [pre]" : "")
-                textFormat: Text.PlainText
-                font.family: host.fontFam
-                font.pixelSize: Style.font.caption
-                font.weight: Font.DemiBold
-                color: host.fg
-              }
+                spacing: Style.space(1)
 
-              Text {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                elide: Text.ElideRight
-                text: {
-                  var parts = []
-                  if (modelData.published_at) parts.push(String(modelData.published_at).slice(0, 10))
-                  if (modelData.verification) parts.push(String(modelData.verification))
-                  if (modelData.asset_name) parts.push(String(modelData.asset_name))
-                  return parts.join(" · ")
+                Text {
+                  Layout.fillWidth: true
+                  Layout.minimumWidth: 0
+                  elide: Text.ElideRight
+                  text: String(modelData.tag || "") + (modelData.prerelease ? " [pre]" : "")
+                  textFormat: Text.PlainText
+                  font.family: host.fontFam
+                  font.pixelSize: Style.font.caption
+                  font.weight: Font.DemiBold
+                  color: host.fg
                 }
-                textFormat: Text.PlainText
-                font.family: host.fontFam
-                font.pixelSize: Style.font.caption
-                color: host.fgDim
-              }
-            }
 
-            Button {
-              readonly property bool isCurrent: !!host.selectedApp &&
-                String(host.selectedApp.version || "").replace(/^v/i, "") === String(modelData.tag || "").replace(/^v/i, "")
-              text: isCurrent ? catalog.t("editor.currentVersion") : catalog.t("editor.installVersion")
-              fontSize: Style.font.caption
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(3)
-              enabled: !isCurrent && !host.selectedJob
-              bordered: true
-              accent: host.accentCol
-              onClicked: {
-                var svc = host.service ? host.service() : Store.service()
-                if (svc && host.selectedApp && modelData.tag) {
-                  svc.queueUpdate(host.selectedApp.id, host.editAllowUnverified, String(modelData.tag))
-                  host.inspectorTab = "overview"
+                Text {
+                  Layout.fillWidth: true
+                  Layout.minimumWidth: 0
+                  elide: Text.ElideRight
+                  text: {
+                    var parts = []
+                    if (modelData.published_at) parts.push(String(modelData.published_at).slice(0, 10))
+                    if (modelData.verification) parts.push(String(modelData.verification))
+                    if (modelData.asset_name) parts.push(String(modelData.asset_name))
+                    return parts.join(" · ")
+                  }
+                  textFormat: Text.PlainText
+                  font.family: host.fontFam
+                  font.pixelSize: Style.font.caption
+                  color: host.fgDim
+                }
+              }
+
+              Button {
+                readonly property bool isCurrent: !!host.selectedApp &&
+                  String(host.selectedApp.version || "").replace(/^v/i, "") === String(modelData.tag || "").replace(/^v/i, "")
+                text: isCurrent ? catalog.t("editor.currentVersion") : catalog.t("editor.installVersion")
+                fontSize: Style.font.caption
+                horizontalPadding: Style.space(8)
+                verticalPadding: Style.space(3)
+                enabled: !isCurrent && !host.selectedJob
+                bordered: true
+                accent: host.accentCol
+                onClicked: {
+                  var svc = host.service ? host.service() : Store.service()
+                  if (svc && host.selectedApp && modelData.tag) {
+                    svc.queueUpdate(host.selectedApp.id, host.editAllowUnverified, String(modelData.tag))
+                    host.inspectorTab = "overview"
+                  }
                 }
               }
             }
