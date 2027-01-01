@@ -23,7 +23,6 @@ struct Paths {
   fs::path bin_dir;
   fs::path default_appimages_dir;
   fs::path trash_dir;
-  fs::path legacy_glasschan_ini;
 
   static std::expected<Paths, std::string> from_env();
   static Paths in_dir(const fs::path& root);
@@ -39,7 +38,6 @@ struct Paths {
   std::expected<void, std::string> ensure_dirs(bool tighten_modes = true) const;
   std::expected<fs::path, std::string> desktop_file_for(std::string_view app_id) const;
   std::expected<fs::path, std::string> autostart_file_for(std::string_view app_id) const;
-  std::expected<fs::path, std::string> symlink_path_for(std::string_view slug) const;
   std::expected<fs::path, std::string> backup_path_for(std::string_view app_id) const;
   std::expected<fs::path, std::string> lock_path_for(std::string_view app_id) const;
 };

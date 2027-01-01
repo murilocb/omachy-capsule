@@ -450,14 +450,8 @@ TEST_CASE(sqlite_cli_lifecycle_rollback_trash_and_symlink_safety) {
   fs::path gov = paths.default_appimages_dir / "goverlay.AppImage";
   write_synthetic_elf64(gov, {0x41, 0x49, 0x02}, "DWARFS\x02\x05payload-v1", std::nullopt);
 
-  fs::create_directories(paths.legacy_glasschan_ini.parent_path());
-  {
-    std::ofstream ini(paths.legacy_glasschan_ini);
-    ini << "[app.goverlay]\nupdate_source = github:benjamimgois/goverlay\nallow_prereleases = true\nallow_unverified = true\nargs = --vulkan\n";
-  }
-
   bool json_mode = false;
-  EXPECT(run_cli({"sync", "--import-legacy"}, paths, json_mode).has_value());
+  EXPECT(run_cli({"sync"}, paths, json_mode).has_value());
 
   auto db = Database::open(paths.db_path());
   EXPECT(db.has_value());
@@ -465,17 +459,16 @@ TEST_CASE(sqlite_cli_lifecycle_rollback_trash_and_symlink_safety) {
   EXPECT(app.has_value() && app->has_value());
   EXPECT((*app)->format == "type2-dwarfs");
 
-  // Real binary in ~/.local/bin must NOT have been clobbered
   EXPECT(!fs::is_symlink(real_bin));
+  EXPECT(!(*app)->symlink_path.has_value());
 
+  EXPECT(run_cli({"source", "goverlay", "--kind", "github", "--repo", "benjamimgois/goverlay", "--prereleases", "true"}, paths, json_mode).has_value());
   auto src = db->get_update_source("goverlay");
   EXPECT(src.has_value() && src->has_value());
   EXPECT((*src)->repo == "benjamimgois/goverlay");
   EXPECT((*src)->allow_prereleases);
   EXPECT(!(*src)->allow_unverified);
   EXPECT(db->get_launch_profile("goverlay")->args.empty());
-  EXPECT(run_cli({"sync", "--import-legacy", "--include-launch"}, paths, json_mode).has_value());
-  EXPECT(db->get_launch_profile("goverlay")->args == "--vulkan");
 
   // Persistent notification dedupe
   EXPECT(db->mark_notified("goverlay", "1.2.0").has_value());
@@ -709,22 +702,16 @@ TEST_CASE(v03_doctor_repair_and_data_cleanup) {
   auto as_file = paths.autostart_file_for("demoapp");
   EXPECT(as_file.has_value());
   fs::remove(*as_file);
-  if (rec.symlink_path) {
-    fs::remove(*rec.symlink_path);
-    fs::create_symlink("/nonexistent/stale.AppImage", *rec.symlink_path);
-  }
   fs::path orphan_icon = paths.icons_dir() / "ghost-orphan.png";
   fs::path orphan_bak = paths.backups_dir() / "ghost-orphan.AppImage.bak";
   { std::ofstream f(orphan_icon); f << "x"; }
   { std::ofstream f(orphan_bak); f << "x"; }
 
-  // Dry-run doctor reports issues without fixing
   auto dry = run_doctor(paths, *db, /*fix=*/false, /*refresh_icons=*/false);
-  EXPECT(dry.has_value() && dry->issues.size() >= 5 && dry->fixed_count == 0);
+  EXPECT(dry.has_value() && dry->issues.size() >= 4 && dry->fixed_count == 0);
 
-  // Repair mode fixes all of them!
   auto fixed = run_doctor(paths, *db, /*fix=*/true, /*refresh_icons=*/false);
-  EXPECT(fixed.has_value() && fixed->fixed_count >= 5);
+  EXPECT(fixed.has_value() && fixed->fixed_count >= 4);
   EXPECT(!fs::exists(orphan_icon));
   EXPECT(!fs::exists(orphan_bak));
   EXPECT(fs::is_regular_file(*as_file));
@@ -795,7 +782,7 @@ TEST_CASE(v04_rename_hide_mtime_sync_and_pango_escape) {
 
   // Overwrite AppImage file on disk with different bytes/mtime -> sync detects & re-integrates while PRESERVING custom_name & hidden!
   write_synthetic_elf64(app_file, {0x41, 0x49, 0x02}, "DWARFS\x02\x05v2-longer-payload-data", std::nullopt);
-  auto sync_rep = sync_library(paths, *db, false);
+  auto sync_rep = sync_library(paths, *db);
   EXPECT(sync_rep.has_value() && sync_rep->updated.size() == 1 && sync_rep->updated[0] == "mycoolapp");
   auto after_sync = db->get_app("mycoolapp")->value();
   EXPECT(after_sync.sha256.value_or("") != orig_sha);
@@ -948,7 +935,7 @@ TEST_CASE(recovery_and_conflicts) {
   rollback_app(p, db, a.id).value();
   EXPECT(fs::exists(file) && !db.get_update_source(a.id)->value().etag);
   std::ofstream(file) << "incomplete";
-  auto result = sync_library(p, db, false).value();
+  auto result = sync_library(p, db).value();
   EXPECT(result.updated.empty() && !result.errors.empty());
   EXPECT(db.get_app(a.id)->value().sha256 == a.sha256);
 }
@@ -987,8 +974,7 @@ TEST_CASE(profile_import_and_actions) {
   auto a = integrate_appimage(p, db, file, {}).value();
   bool json = false;
   EXPECT(!run_cli({"config","sample","--sandbox","true","--wrapper","/usr/bin/env"},p,json));
-  run_cli({"config","sample","--symlink","false"},p,json).value();
-  EXPECT(!fs::is_symlink(*a.symlink_path));
+  EXPECT(!a.symlink_path.has_value());
   auto bundle = (tmp.path / "bundle.json").string();
   run_cli({"export","--output",bundle},p,json).value();
   EXPECT((fs::status(bundle).permissions() & fs::perms::others_read) == fs::perms::none);
@@ -1591,7 +1577,7 @@ TEST_CASE(v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon) {
   fs::path a2 = p.default_appimages_dir / "Beta.AppImage";
   write_synthetic_elf64(a1, {65, 73, 2}, "DWARFS01a1", std::nullopt);
   write_synthetic_elf64(a2, {65, 73, 2}, "DWARFS01a2", std::nullopt);
-  auto srep = sync_library(p, db, false).value();
+  auto srep = sync_library(p, db).value();
   EXPECT(srep.added.size() == 2);
   EXPECT(db.record_launch("alpha").has_value());
   EXPECT(db.record_launch("alpha").has_value());
@@ -1604,11 +1590,6 @@ TEST_CASE(v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon) {
   EXPECT(!fs::exists(p.default_appimages_dir / ".capsule-dl-orphan"));
   EXPECT(!fs::exists(p.state_dir / "sandboxes" / "ghost-app"));
   EXPECT(doc.fixed_count >= 2);
-
-  auto d1 = install_systemd_daemon(p, db, true).value();
-  EXPECT(d1.check_service_installed && d1.check_timer_installed && d1.watch_service_installed);
-  auto d2 = uninstall_systemd_daemon(p, db).value();
-  EXPECT(!d2.check_service_installed && !d2.check_timer_installed && !d2.watch_service_installed);
 }
 
 TEST_CASE(v080_parser_hardening_verify_history_themes_and_completions) {
@@ -1703,29 +1684,9 @@ TEST_CASE(v080_parser_hardening_verify_history_themes_and_completions) {
   auto v2 = verify_installed_apps(db, app.id).value();
   EXPECT(v2.size() == 1 && v2[0].status == "mismatch");
 
-  EXPECT(db.record_update_history(UpdateHistoryEntry{
-      .app_id = app.id,
-      .from_version = "1.0.0",
-      .to_version = "1.1.0",
-      .verification = "zsync+sha256",
-      .used_delta = true,
-      .bytes_downloaded = 12000,
-      .bytes_saved = 50000,
-  }).has_value());
-  auto hist = db.list_update_history(app.id, 10).value();
-  EXPECT(hist.size() == 1 && hist[0].to_version == "1.1.0" && hist[0].used_delta && hist[0].bytes_saved == 50000);
-
-  for (const char* sh : {"bash", "zsh", "fish"}) {
-    std::ostringstream cap;
-    auto* old_buf = std::cout.rdbuf(cap.rdbuf());
+  for (const char* removed_cmd : {"completions", "daemon", "extract", "history", "register-mime"}) {
     bool j = false;
-    auto ok = run_cli({"completions", sh}, p, j);
-    std::cout.rdbuf(old_buf);
-    EXPECT(ok.has_value() && cap.str().find("capsule") != std::string::npos);
-  }
-  {
-    bool j = false;
-    EXPECT(!run_cli({"completions", "invalidsh"}, p, j).has_value());
+    EXPECT(!run_cli({removed_cmd}, p, j).has_value());
   }
 }
 
@@ -1819,22 +1780,6 @@ TEST_CASE(v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening) {
   EXPECT(!encode_url_path_segment("..").has_value());
   EXPECT(!encode_url_path_segment("bad\ntag").has_value());
 
-  auto d_inst = install_systemd_daemon(p, db, true).value();
-  EXPECT(d_inst.watch_service_installed);
-  {
-    std::ifstream wf(fs::path(d_inst.units_dir) / "capsule-watch.service");
-    std::string wtxt((std::istreambuf_iterator<char>(wf)), std::istreambuf_iterator<char>());
-    EXPECT(wtxt.find(" sync --watch") != std::string::npos);
-  }
-  {
-    bool j = false;
-    EXPECT(run_cli({"settings", "--interval", "120"}, p, j).has_value());
-    std::ifstream tf(fs::path(d_inst.units_dir) / "capsule-check.timer");
-    std::string ttxt((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
-    EXPECT(ttxt.find("OnUnitActiveSec=120min") != std::string::npos);
-  }
-  EXPECT(uninstall_systemd_daemon(p, db).has_value());
-
   {
     std::istringstream in_tok(R"({"github":"ghp_from_stdin","gitlab":"glpat_from_stdin"})");
     auto* old_in = std::cin.rdbuf(in_tok.rdbuf());
@@ -1855,17 +1800,6 @@ TEST_CASE(v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening) {
     auto loaded = load_stored_tokens(p);
     EXPECT(!loaded.github.has_value() && loaded.gitlab == "glpat_from_stdin");
   }
-
-  for (int i = 0; i < 510; ++i) {
-    EXPECT(db.record_update_history(UpdateHistoryEntry{
-        .app_id = "cap-test",
-        .from_version = std::to_string(i),
-        .to_version = std::to_string(i + 1),
-        .verification = "sha256",
-    }).has_value());
-  }
-  auto capped = db.list_update_history("cap-test", 200).value();
-  EXPECT(capped.size() == 200 && capped[0].to_version == "510");
 
   auto write_signed_elf = [](const fs::path& out_path, std::string_view sig_content, std::string_view key_content) {
     std::vector<uint8_t> data(64, 0);

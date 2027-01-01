@@ -187,7 +187,6 @@ Json SyncReport::to_json() const {
   j["added"] = to_arr(added);
   j["updated"] = to_arr(updated);
   j["missing"] = to_arr(missing);
-  j["imported_legacy_sources"] = static_cast<uint64_t>(imported_legacy_sources);
   j["errors"] = to_arr(errors);
   return j;
 }
@@ -321,45 +320,6 @@ void refresh_desktop_database(const fs::path& applications_dir) {
   if (auto bin = which_in_path("update-desktop-database")) {
     spawn_detached_quiet({bin->string(), applications_dir.string()});
   }
-}
-
-std::expected<std::optional<std::string>, std::string>
-ensure_cli_symlink(const Paths& paths, std::string_view app_id, const fs::path& appimage_path) {
-  auto lp = paths.symlink_path_for(app_id);
-  if (!lp) return std::unexpected(lp.error());
-
-  std::error_code ec;
-  auto st = fs::symlink_status(*lp, ec);
-  if (!ec && fs::exists(st)) {
-    if (!fs::is_symlink(st)) {
-      return std::optional<std::string>{std::nullopt}; // Never clobber real binary
-    }
-    fs::path cur = fs::read_symlink(*lp, ec);
-    if (!ec) {
-      if (cur == appimage_path) return std::optional<std::string>{lp->string()};
-    }
-    return std::optional<std::string>{std::nullopt};
-  }
-
-  fs::create_symlink(appimage_path, *lp, ec);
-  if (ec) return std::unexpected("failed to create symlink " + lp->string() + ": " + ec.message());
-  return std::optional<std::string>{lp->string()};
-}
-
-std::expected<void, std::string> set_cli_symlink(const Paths& paths, AppRecord& app, bool enabled) {
-  if (enabled) {
-    auto sym = ensure_cli_symlink(paths, app.id, app.file_path);
-    if (!sym) return std::unexpected(sym.error());
-    app.symlink_path = *sym;
-  } else if (app.symlink_path) {
-    std::error_code ec;
-    auto lp = paths.symlink_path_for(app.id);
-    if (lp && *lp == *app.symlink_path && fs::is_symlink(fs::symlink_status(*lp, ec)) &&
-        fs::read_symlink(*lp, ec) == app.file_path && !fs::remove(*lp, ec) && ec)
-      return std::unexpected("cannot remove CLI link: " + ec.message());
-    app.symlink_path.reset();
-  }
-  return {};
 }
 
 static bool owned_desktop(const fs::path& path, std::string_view id, bool autostart = false) {
@@ -563,15 +523,7 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   if (keep_hidden) df.set("NoDisplay", "true");
   if (auto ok = write_desktop(*desktop_path, df, app_id); !ok) return std::unexpected(ok.error());
 
-  bool want_symlink = opts.create_symlink.value_or(settings.create_symlinks && prof_res->manage_symlink);
-  std::optional<std::string> symlink_path;
-  if (want_symlink) {
-    auto sym = ensure_cli_symlink(paths, app_id, dest_path);
-    if (!sym) return std::unexpected(sym.error());
-    symlink_path = *sym;
-  } else if (existing) {
-    symlink_path = existing->symlink_path;
-  }
+  std::optional<std::string> symlink_path = existing ? existing->symlink_path : std::nullopt;
 
   uint64_t fsize = fs::file_size(dest_path, ec);
   int64_t mtime = file_mtime_seconds(dest_path);
@@ -615,7 +567,6 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   if (publish && !opts.copy_instead_of_move && !opts.download_name) fs::remove(canon_src, ec);
   if (!existing) {
     LaunchProfile lp;
-    lp.manage_symlink = opts.create_symlink.value_or(true);
     lp.app_id = app_id;
     (void)db.upsert_launch_profile(lp);
   }
@@ -838,11 +789,7 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
   return app;
 }
 
-std::expected<SyncReport, std::string> sync_library(const Paths& paths,
-                                                    Database& db,
-                                                    bool import_legacy,
-                                                    bool include_launch,
-                                                    bool allow_unverified) {
+std::expected<SyncReport, std::string> sync_library(const Paths& paths, Database& db) {
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
   auto settings_res = db.get_settings(paths);
   if (!settings_res) return std::unexpected(settings_res.error());
@@ -950,87 +897,6 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths,
       else report.added.push_back(rec->id);
     } else {
       report.errors.push_back((w.is_update ? ("failed to refresh " + *w.id_override + ": ") : ("failed to integrate " + w.path.string() + ": ")) + rec.error());
-    }
-  }
-
-  if (import_legacy && fs::is_regular_file(paths.legacy_glasschan_ini, ec)) {
-    std::ifstream in(paths.legacy_glasschan_ini);
-    if (in) {
-      std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      auto legacy_entries = parse_legacy_glasschan_ini(content);
-      auto all_apps = db.list_apps(true).value_or(std::vector<AppRecord>{});
-
-      for (const auto& leg : legacy_entries) {
-        std::string key_slug = slugify(leg.section_key);
-        std::string name_slug = leg.name ? slugify(*leg.name) : "";
-        std::string repo_tail = leg.repo && leg.repo->find('/') != std::string::npos
-                                    ? slugify(leg.repo->substr(leg.repo->find('/') + 1))
-                                    : "";
-        AppRecord* matched = nullptr;
-        for (auto& a : all_apps) {
-          std::string stem_slug = slugify(fs::path(a.file_path).stem().string());
-          if ((leg.appimage_path && a.file_path == *leg.appimage_path) ||
-              a.id == leg.section_key || a.id == key_slug ||
-              slugify(a.name) == key_slug || stem_slug == key_slug ||
-              (!name_slug.empty() && (slugify(a.name) == name_slug || a.id == name_slug)) ||
-              (!repo_tail.empty() && (a.id == repo_tail || stem_slug == repo_tail)) ||
-              (leg.glob && glob_match_ci(*leg.glob, fs::path(a.file_path).filename().string()))) {
-            matched = &a;
-            break;
-          }
-        }
-        if (!matched) continue;
-        auto lock = AppLock::acquire(paths, matched->id);
-        if (!lock) {
-          report.errors.push_back(lock.error());
-          continue;
-        }
-        auto latest = db.get_app(matched->id);
-        if (!latest || !*latest) {
-          report.errors.push_back("cannot refresh " + matched->id + " for legacy import");
-          continue;
-        }
-        *matched = **latest;
-
-        // Preserve version from legacy desktop entry if AppImage did not embed one
-        if (!matched->version && leg.desktop_file_path && fs::is_regular_file(*leg.desktop_file_path, ec)) {
-          std::ifstream din(*leg.desktop_file_path);
-          if (din) {
-            std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
-            if (auto df = DesktopFile::parse(dtxt); df) {
-              if (auto v = df->get("X-AppImage-Version"); v && !trim_ascii(*v).empty()) {
-                matched->version = std::string(*v);
-                (void)db.upsert_app(*matched);
-              }
-            }
-          }
-        }
-
-        if (leg.source_kind) {
-          auto cur = db.get_update_source(matched->id);
-          if (cur && !cur->has_value()) {
-            UpdateSource src;
-            src.app_id = matched->id;
-            src.kind = *leg.source_kind;
-            src.repo = leg.repo;
-            src.url = leg.url;
-            src.filename_glob = leg.glob;
-            src.allow_prereleases = leg.allow_prereleases;
-            src.allow_unverified = allow_unverified && leg.allow_unverified;
-            if (auto saved = db.upsert_update_source(src); saved) ++report.imported_legacy_sources;
-            else report.errors.push_back(matched->id + ": " + saved.error());
-          }
-        }
-
-        if (include_launch && (leg.args || !leg.env.empty() || leg.hidpi)) {
-          if (auto prof = db.get_launch_profile(matched->id); prof) {
-            if (leg.args && prof->args.empty()) prof->args = *leg.args;
-            for (const auto& [k, v] : leg.env) prof->env.try_emplace(k, v);
-            if (leg.hidpi) prof->hidpi_scale = *leg.hidpi;
-            if (auto ok = db.upsert_launch_profile(*prof); !ok) report.errors.push_back(matched->id + ": " + ok.error());
-          }
-        }
-      }
     }
   }
 
@@ -1339,14 +1205,6 @@ Json DoctorReport::to_json() const {
   return j;
 }
 
-Json ExtractReport::to_json() const {
-  Json j = Json::object();
-  j["target"] = target;
-  j["output_dir"] = output_dir;
-  j["format"] = format;
-  return j;
-}
-
 namespace {
 
 uint64_t dir_size_bytes(const fs::path& dir) {
@@ -1601,34 +1459,6 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
       if (fixed_desk) ++rep.fixed_count;
     }
 
-    // Check CLI symlink in ~/.local/bin/<id>
-    if (settings.create_symlinks && prof.manage_symlink) {
-      auto lp = paths.symlink_path_for(app.id);
-      if (lp) {
-        auto st = fs::symlink_status(*lp, ec);
-        bool broken_sym = false;
-        if (ec || !fs::exists(st)) {
-          broken_sym = true;
-        } else if (fs::is_symlink(st)) {
-          fs::path target = fs::read_symlink(*lp, ec);
-          if (ec || target != file_path) broken_sym = true;
-        }
-        if (broken_sym) {
-          bool fixed_sym = false;
-          if (fix) {
-            if (app.symlink_path == lp->string() && fs::is_symlink(st) && !fs::exists(*lp, ec)) fs::remove(*lp, ec);
-            if (auto sym = ensure_cli_symlink(paths, app.id, file_path); sym && sym->has_value()) {
-              app.symlink_path = **sym;
-              (void)db.upsert_app(app);
-              fixed_sym = true;
-            }
-          }
-          rep.issues.push_back({app.id, "symlink", "CLI symlink missing or pointing elsewhere", fixed_sym});
-          if (fixed_sym) ++rep.fixed_count;
-        }
-      }
-    }
-
     // Check autostart entry when enabled
     if (prof.autostart) {
       if (auto as_p = paths.autostart_file_for(app.id); as_p && !fs::is_regular_file(*as_p, ec)) {
@@ -1768,124 +1598,6 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
   return rep;
 }
 
-std::expected<ExtractReport, std::string> extract_appimage_to_dir(
-    const Paths& paths,
-    const Database& db,
-    std::string_view target,
-    std::optional<fs::path> output_dir_override) {
-  fs::path app_path;
-  std::string label;
-
-  if (auto found = db.find_app_by_target(target); found && found->has_value()) {
-    app_path = fs::path((*found)->file_path);
-    label = (*found)->id;
-  } else {
-    app_path = expand_tilde(target, paths.home_dir);
-    label = slugify(app_path.stem().string());
-  }
-
-  std::error_code ec;
-  if (!fs::is_regular_file(app_path, ec)) {
-    return std::unexpected("AppImage file not found: " + app_path.string());
-  }
-  fs::path canon_app = fs::canonical(app_path, ec);
-  if (ec) return std::unexpected("failed to resolve AppImage path: " + app_path.string());
-  app_path = canon_app;
-
-  auto insp = inspect_appimage(app_path);
-  if (!insp) return std::unexpected(insp.error());
-  if (!format_is_valid(insp->format) || !insp->payload_offset) {
-    return std::unexpected("unsupported AppImage format for extraction");
-  }
-
-  fs::path out_dir;
-  if (output_dir_override) {
-    out_dir = *output_dir_override;
-  } else {
-    auto s = db.get_settings(paths);
-    fs::path base = s ? s->resolved_appimages_dir(paths) : paths.default_appimages_dir;
-    out_dir = base / "extracted" / label;
-  }
-  auto out_st = fs::symlink_status(out_dir, ec);
-  if (!ec && fs::exists(out_st)) {
-    if (fs::is_symlink(out_st) || !fs::is_directory(out_st)) {
-      return std::unexpected("refusing to extract into non-directory or symlink destination: " + out_dir.string());
-    }
-    for (const auto& entry : fs::recursive_directory_iterator(
-             out_dir, fs::directory_options::skip_permission_denied, ec)) {
-      if (fs::is_symlink(entry.symlink_status(ec))) {
-        return std::unexpected("refusing to extract into directory containing symlinks: " + out_dir.string());
-      }
-    }
-  }
-  fs::create_directories(out_dir, ec);
-  if (ec) return std::unexpected("failed to create extraction directory: " + ec.message());
-  fs::path canon_out = fs::canonical(out_dir, ec);
-  if (ec) return std::unexpected("failed to resolve extraction directory: " + out_dir.string());
-
-  auto wrap_bwrap = [&](std::vector<std::string> inner) {
-    auto bwrap = which_in_path("bwrap");
-    if (!bwrap) return inner;
-    std::vector<std::string> argv = {
-        bwrap->string(),
-        "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
-        "--ro-bind", "/usr", "/usr",
-        "--ro-bind", "/lib", "/lib",
-    };
-    if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
-    if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
-    argv.insert(argv.end(), {
-        "--ro-bind", app_path.string(), "/in.AppImage",
-        "--bind", canon_out.string(), "/out",
-        "--tmpfs", "/tmp",
-        "--proc", "/proc",
-        "--dev", "/dev",
-        "--chdir", "/out",
-        "--",
-    });
-    argv.insert(argv.end(), inner.begin(), inner.end());
-    return argv;
-  };
-  bool use_bwrap = which_in_path("bwrap").has_value();
-  std::string in_arg = use_bwrap ? "/in.AppImage" : app_path.string();
-  std::string dst_arg = use_bwrap ? "/out" : canon_out.string();
-
-  if (format_is_squashfs(insp->format)) {
-    auto bin = which_in_path("unsquashfs");
-    if (!bin) return std::unexpected("'unsquashfs' (squashfs-tools) is required for full extraction");
-    auto argv = wrap_bwrap({
-        bin->string(),
-        "-f", "-n", "-no-xattrs",
-        "-o", std::to_string(*insp->payload_offset),
-        "-d", dst_arg,
-        in_arg,
-    });
-    if (!run_cmd_checked(argv, 60)) {
-      return std::unexpected("unsquashfs extraction failed");
-    }
-  } else if (format_is_dwarfs(insp->format)) {
-    auto dw = which_in_path("dwarfsextract");
-    if (!dw) return std::unexpected("'dwarfsextract' is required to extract DwarFS AppImages");
-    auto argv = wrap_bwrap({
-        dw->string(),
-        "-i", in_arg,
-        "-o", dst_arg,
-        "-O", std::to_string(*insp->payload_offset),
-    });
-    if (!run_cmd_checked(argv, 60)) {
-      return std::unexpected("dwarfsextract extraction failed");
-    }
-  } else {
-    return std::unexpected("extraction is supported for SquashFS and DwarFS AppImages");
-  }
-
-  return ExtractReport{
-      .target = label,
-      .output_dir = out_dir.string(),
-      .format = std::string(format_to_str(insp->format)),
-  };
-}
-
 std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::string_view kind) {
   std::vector<std::string> argv;
   bool is_icon = (kind == "icon");
@@ -1967,191 +1679,6 @@ std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::st
   std::string trimmed = trim_ascii(out);
   if (trimmed.empty()) return std::optional<std::string>{std::nullopt};
   return std::optional<std::string>{std::move(trimmed)};
-}
-
-std::expected<fs::path, std::string> register_mime_handler(const Paths& paths) {
-  if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
-  fs::path bin = resolve_capsule_bin(paths);
-  fs::path desktop_path = paths.applications_dir / "capsule-handler.desktop";
-  std::error_code ec;
-  bool replace = false;
-  if (fs::exists(fs::symlink_status(desktop_path, ec))) {
-    if (!fs::is_regular_file(fs::symlink_status(desktop_path, ec)) || fs::file_size(desktop_path, ec) > 512 * 1024)
-      return std::unexpected("MIME handler path already in use");
-    std::ifstream in(desktop_path);
-    auto df = DesktopFile::parse(std::string(std::istreambuf_iterator<char>(in), {}));
-    replace = df && df->get("Name") == "Capsule AppImage Manager" &&
-              df->get("Exec") == quote_exec_arg(bin.string()) + " integrate %f";
-    if (!replace) return std::unexpected("MIME handler path belongs to another application");
-  }
-  std::string content =
-      "[Desktop Entry]\n"
-      "Type=Application\n"
-      "Name=Capsule AppImage Manager\n"
-      "Comment=Integrate and run AppImages with Capsule\n"
-      "Exec=" + quote_exec_arg(bin.string()) + " integrate %f\n"
-      "Icon=package-x-generic\n"
-      "MimeType=application/vnd.appimage;application/x-iso9660-appimage;\n"
-      "NoDisplay=true\n"
-      "Terminal=false\n";
-  if (auto ok = atomic_write_bytes(
-          desktop_path,
-          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()), content.size()),
-          0644, replace);
-      !ok) {
-    return std::unexpected(ok.error());
-  }
-  refresh_desktop_database(paths.applications_dir);
-  if (auto xm = which_in_path("xdg-mime")) {
-    spawn_detached_quiet({xm->string(), "default", "capsule-handler.desktop", "application/vnd.appimage"});
-    spawn_detached_quiet({xm->string(), "default", "capsule-handler.desktop", "application/x-iso9660-appimage"});
-  }
-  return desktop_path;
-}
-
-Json DaemonStatus::to_json() const {
-  Json j = Json::object();
-  j["units_dir"] = units_dir;
-  j["check_service_installed"] = check_service_installed;
-  j["check_timer_installed"] = check_timer_installed;
-  j["watch_service_installed"] = watch_service_installed;
-  j["systemctl_available"] = systemctl_available;
-  j["interval_minutes"] = static_cast<int64_t>(interval_minutes);
-  return j;
-}
-
-namespace {
-
-fs::path systemd_user_units_dir(const Paths& paths) {
-  return paths.config_dir.parent_path() / "systemd" / "user";
-}
-
-bool can_talk_systemd_user(const Paths& paths) {
-  const char* real_home = std::getenv("HOME");
-  if (!real_home || !*real_home) return false;
-  std::error_code ec;
-  fs::path real_cfg = fs::weakly_canonical(fs::path(real_home) / ".config", ec);
-  if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
-    real_cfg = fs::weakly_canonical(fs::path(xdg), ec);
-  }
-  fs::path target_cfg = fs::weakly_canonical(paths.config_dir.parent_path(), ec);
-  if (target_cfg != real_cfg) return false;
-  const char* rtd = std::getenv("XDG_RUNTIME_DIR");
-  if (!rtd || !*rtd) return false;
-  return fs::exists(fs::path(rtd) / "systemd" / "private", ec) ||
-         fs::exists(fs::path(rtd) / "bus", ec);
-}
-
-}
-
-DaemonStatus systemd_daemon_status(const Paths& paths, const Database& db) {
-  fs::path udir = systemd_user_units_dir(paths);
-  std::error_code ec;
-  auto settings = db.get_settings(paths);
-  DaemonStatus st;
-  st.units_dir = udir.string();
-  st.check_service_installed = fs::is_regular_file(udir / "capsule-check.service", ec);
-  st.check_timer_installed = fs::is_regular_file(udir / "capsule-check.timer", ec);
-  st.watch_service_installed = fs::is_regular_file(udir / "capsule-watch.service", ec);
-  st.systemctl_available = which_in_path("systemctl").has_value();
-  st.interval_minutes = settings ? std::max<uint32_t>(5u, settings->check_interval_minutes) : 360u;
-  return st;
-}
-
-std::expected<DaemonStatus, std::string> install_systemd_daemon(const Paths& paths,
-                                                                const Database& db,
-                                                                bool include_watch) {
-  if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
-  auto settings = db.get_settings(paths);
-  if (!settings) return std::unexpected(settings.error());
-  uint32_t interval = std::max<uint32_t>(5u, settings->check_interval_minutes);
-
-  fs::path udir = systemd_user_units_dir(paths);
-  std::error_code ec;
-  fs::create_directories(udir, ec);
-  if (ec) return std::unexpected("failed to create systemd user unit dir: " + ec.message());
-
-  fs::path bin = resolve_capsule_bin(paths);
-  std::string check_svc =
-      "[Unit]\n"
-      "Description=Capsule AppImage update check\n"
-      "After=network-online.target\n"
-      "Wants=network-online.target\n\n"
-      "[Service]\n"
-      "Type=oneshot\n"
-      "ExecStart=" + quote_exec_arg(bin.string()) + " check --notify --auto-update\n";
-  std::string check_tmr =
-      "[Unit]\n"
-      "Description=Periodic Capsule AppImage update check\n\n"
-      "[Timer]\n"
-      "OnBootSec=2min\n"
-      "OnUnitActiveSec=" + std::to_string(interval) + "min\n"
-      "RandomizedDelaySec=120\n"
-      "Persistent=true\n\n"
-      "[Install]\n"
-      "WantedBy=timers.target\n";
-
-  if (auto ok = atomic_write_bytes(
-          udir / "capsule-check.service",
-          {reinterpret_cast<const uint8_t*>(check_svc.data()), check_svc.size()}, 0644, true); !ok) {
-    return std::unexpected(ok.error());
-  }
-  if (auto ok = atomic_write_bytes(
-          udir / "capsule-check.timer",
-          {reinterpret_cast<const uint8_t*>(check_tmr.data()), check_tmr.size()}, 0644, true); !ok) {
-    return std::unexpected(ok.error());
-  }
-
-  if (include_watch) {
-    std::string watch_svc =
-        "[Unit]\n"
-        "Description=Capsule AppImages folder watcher\n\n"
-        "[Service]\n"
-        "Type=simple\n"
-        "ExecStart=" + quote_exec_arg(bin.string()) + " sync --watch\n"
-        "Restart=on-failure\n"
-        "RestartSec=5\n\n"
-        "[Install]\n"
-        "WantedBy=default.target\n";
-    if (auto ok = atomic_write_bytes(
-            udir / "capsule-watch.service",
-            {reinterpret_cast<const uint8_t*>(watch_svc.data()), watch_svc.size()}, 0644, true); !ok) {
-      return std::unexpected(ok.error());
-    }
-  }
-
-  if (auto sc = which_in_path("systemctl"); sc && can_talk_systemd_user(paths)) {
-    if (!run_cmd_checked({sc->string(), "--user", "daemon-reload"}, 15)) {
-      return std::unexpected("systemctl --user daemon-reload failed");
-    }
-    if (!run_cmd_checked({sc->string(), "--user", "enable", "--now", "capsule-check.timer"}, 15)) {
-      return std::unexpected("systemctl --user enable capsule-check.timer failed");
-    }
-    if (include_watch &&
-        !run_cmd_checked({sc->string(), "--user", "enable", "--now", "capsule-watch.service"}, 15)) {
-      return std::unexpected("systemctl --user enable capsule-watch.service failed");
-    }
-  }
-  return systemd_daemon_status(paths, db);
-}
-
-std::expected<DaemonStatus, std::string> uninstall_systemd_daemon(const Paths& paths,
-                                                                  const Database& db) {
-  fs::path udir = systemd_user_units_dir(paths);
-  if (auto sc = which_in_path("systemctl"); sc && can_talk_systemd_user(paths)) {
-    (void)run_cmd_checked({sc->string(), "--user", "disable", "--now", "capsule-check.timer"}, 15);
-    (void)run_cmd_checked({sc->string(), "--user", "disable", "--now", "capsule-watch.service"}, 15);
-  }
-  std::error_code ec;
-  fs::remove(udir / "capsule-check.timer", ec);
-  fs::remove(udir / "capsule-check.service", ec);
-  fs::remove(udir / "capsule-watch.service", ec);
-  if (auto sc = which_in_path("systemctl"); sc && can_talk_systemd_user(paths)) {
-    if (!run_cmd_checked({sc->string(), "--user", "daemon-reload"}, 15)) {
-      return std::unexpected("systemctl --user daemon-reload failed after uninstall");
-    }
-  }
-  return systemd_daemon_status(paths, db);
 }
 
 Json VerifyItemResult::to_json() const {

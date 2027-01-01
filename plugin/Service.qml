@@ -157,13 +157,11 @@ Item {
     buildProc.running = true
   }
 
-  function syncFolder(importLegacy) {
+  function syncFolder() {
     if (!ready || syncProc.running) return
     syncStdout = ""
     Store.setSyncing(true)
-    var args = [capsuleBin, "--json", "sync"]
-    if (importLegacy) args.push("--import-legacy")
-    syncProc.command = args
+    syncProc.command = [capsuleBin, "--json", "sync"]
     syncProc.running = true
   }
 
@@ -461,7 +459,6 @@ Item {
     args.push("--interval", String(Math.max(5, Number(s.check_interval_minutes || 360))))
     args.push("--notify-updates", s.notify_updates ? "true" : "false")
     args.push("--keep-backup", s.keep_backup ? "true" : "false")
-    args.push("--create-symlinks", s.create_symlinks ? "true" : "false")
     args.push("--watch-folder", s.watch_folder ? "true" : "false")
     args.push("--auto-update-verified", s.auto_update_verified ? "true" : "false")
     var tokObj = {}
@@ -536,7 +533,7 @@ Item {
   function armCheckTimer(initialDelay) {
     checkTimer.stop()
     var s = Store.data.settings
-    if (!ready || !cliCompatible || !s || !s.auto_check_enabled || Store.data.daemonInstalled) return
+    if (!ready || !cliCompatible || !s || !s.auto_check_enabled) return
     var delayMs = typeof Store.nextCheckDelayMs === "function"
       ? Store.nextCheckDelayMs(Store.data.lastCheckedAt, s.check_interval_minutes, !!initialDelay)
       : (initialDelay ? 2 : Math.max(5, Number(s.check_interval_minutes || 360))) * 60000
@@ -548,7 +545,7 @@ Item {
     watcherRetry.stop()
     Store.setSettings(settings)
     armCheckTimer(initial)
-    restartWatcher = !!settings.watch_folder && !Store.data.daemonWatchInstalled && ready && cliCompatible
+    restartWatcher = !!settings.watch_folder && ready && cliCompatible
     if (watchProc.running) {
       if (!restartWatcher || watchedFolder !== settings.appimages_dir) watchProc.running = false
       else restartWatcher = false
@@ -712,9 +709,8 @@ Item {
       root.syncStdout = ""
       if (env.ok && env.data) {
         var added = env.data.added ? env.data.added.length : 0
-        var imported = env.data.imported_legacy_sources || 0
         if (!root.reportErrors(env.data))
-          Store.setNotice(strings.t("service.synced").arg(String(added)).arg(String(imported)))
+          Store.setNotice(strings.t("service.synced").arg(String(added)))
       } else Store.setError(env.error || strings.t("service.failed"))
       root.refreshList()
     }
@@ -1022,7 +1018,7 @@ Item {
     id: watcherRetry
     interval: 3000
     onTriggered: {
-      if (root.ready && root.cliCompatible && Store.data.settings.watch_folder && !Store.data.daemonWatchInstalled && !watchProc.running) {
+      if (root.ready && root.cliCompatible && Store.data.settings.watch_folder && !watchProc.running) {
         interval = Math.min(interval * 2, 60000)
         root.startWatcher()
       }
@@ -1035,7 +1031,7 @@ Item {
     command: [root.capsuleBin, "--json", "sync", "--watch"]
     onExited: function(code) {
       if (root.restartWatcher) root.startWatcher()
-      else if (root.ready && root.cliCompatible && Store.data.settings.watch_folder && !Store.data.daemonWatchInstalled) {
+      else if (root.ready && root.cliCompatible && Store.data.settings.watch_folder) {
         Store.setError(strings.t("service.watchFailed"))
         watcherRetry.restart()
       }

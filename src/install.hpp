@@ -42,7 +42,6 @@ struct IntegrateOptions {
   bool copy_instead_of_move = false;
   bool side_by_side = false;
   std::optional<std::string> version_override;
-  std::optional<bool> create_symlink;
   std::optional<std::string> download_name;
   std::optional<UpdateSource> source;
 };
@@ -51,7 +50,6 @@ struct SyncReport {
   std::vector<std::string> added;
   std::vector<std::string> updated;
   std::vector<std::string> missing;
-  size_t imported_legacy_sources = 0;
   std::vector<std::string> errors;
 
   Json to_json() const;
@@ -71,15 +69,11 @@ std::expected<void, std::string> check_app_destination(Database& db, const AppRe
                                                        bool check_desktop = true);
 std::expected<void, std::string> write_desktop(const fs::path& path, const DesktopFile& desktop,
                                                std::string_view app_id, bool repair = false);
-std::expected<void, std::string> set_cli_symlink(const Paths& paths, AppRecord& app, bool enabled);
 
 fs::path resolve_capsule_bin(const Paths& paths);
 bool is_appimage_filename(const fs::path& path);
 int64_t file_mtime_seconds(const fs::path& path);
 void refresh_desktop_database(const fs::path& applications_dir);
-
-std::expected<std::optional<std::string>, std::string> ensure_cli_symlink(
-    const Paths& paths, std::string_view app_id, const fs::path& appimage_path);
 
 std::expected<AppRecord, std::string> integrate_appimage(const Paths& paths,
                                                          Database& db,
@@ -98,10 +92,7 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
 std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& paths,
                                                                const fs::path& target);
 std::expected<SyncReport, std::string> sync_library(const Paths& paths,
-                                                    Database& db,
-                                                    bool import_legacy,
-                                                    bool include_launch = false,
-                                                    bool allow_unverified = false);
+                                                    Database& db);
 struct BackupCleanupReport {
   size_t removed_count = 0;
   uint64_t freed_bytes = 0;
@@ -152,14 +143,6 @@ struct DoctorReport {
   Json to_json() const;
 };
 
-struct ExtractReport {
-  std::string target;
-  std::string output_dir;
-  std::string format;
-
-  Json to_json() const;
-};
-
 struct AppDataDir {
   std::string path;
   std::string kind; // "sandbox" | "config" | "cache"
@@ -170,33 +153,9 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
                                                     Database& db,
                                                     bool fix,
                                                     bool refresh_icons = false);
-std::expected<ExtractReport, std::string> extract_appimage_to_dir(
-    const Paths& paths,
-    const Database& db,
-    std::string_view target,
-    std::optional<fs::path> output_dir_override);
 std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppRecord& app);
 
 std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::string_view kind);
-std::expected<fs::path, std::string> register_mime_handler(const Paths& paths);
-
-struct DaemonStatus {
-  std::string units_dir;
-  bool check_service_installed = false;
-  bool check_timer_installed = false;
-  bool watch_service_installed = false;
-  bool systemctl_available = false;
-  uint32_t interval_minutes = 360;
-
-  Json to_json() const;
-};
-
-DaemonStatus systemd_daemon_status(const Paths& paths, const Database& db);
-std::expected<DaemonStatus, std::string> install_systemd_daemon(const Paths& paths,
-                                                                const Database& db,
-                                                                bool include_watch = false);
-std::expected<DaemonStatus, std::string> uninstall_systemd_daemon(const Paths& paths,
-                                                                  const Database& db);
 
 struct VerifyItemResult {
   std::string app_id;

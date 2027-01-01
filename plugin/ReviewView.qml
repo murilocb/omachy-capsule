@@ -92,7 +92,7 @@ ColumnLayout {
     return fields(data, {
       auto_check_enabled: "settings.autoCheck", check_interval_minutes: "settings.interval",
       watch_folder: "settings.watchFolder", notify_updates: "settings.notify",
-      keep_backup: "settings.keepBackup", create_symlinks: "settings.symlinks",
+      keep_backup: "settings.keepBackup",
       move_on_integrate: "review.move", auto_update_verified: "settings.autoUpdateVerified"
     })
   }
@@ -116,7 +116,7 @@ ColumnLayout {
         custom_wrapper: "review.wrapper", custom_wm_class: "editor.wmClass", args: "editor.args",
         sandbox: "editor.sandbox", sandbox_net: "editor.sandboxNet",
         sandbox_strict_dev: "editor.sandboxStrictDev", sandbox_extra_paths: "editor.sandboxPaths",
-        portable_home: "editor.portableHome", manage_symlink: "review.symlink",
+        portable_home: "editor.portableHome",
         extract_and_run: "editor.extractAndRun", gamemode: "editor.gamemode",
         mangohud: "editor.mangohud", wayland_hint: "review.wayland", hidpi_scale: "review.hidpi"
       })

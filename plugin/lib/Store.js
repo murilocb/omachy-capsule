@@ -21,13 +21,11 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.9.3",
+  expectedVersion: "0.9.4",
   cliBuilding: false,
   autoBuildAttemptedFor: "",
   checking: false,
   syncing: false,
-  daemonInstalled: false,
-  daemonWatchInstalled: false,
   verifySummary: null,
   catalogInstall: null,
   unverifiedInstallSpec: "",
@@ -39,7 +37,6 @@ var data = {
     check_interval_minutes: 360,
     move_on_integrate: true,
     keep_backup: true,
-    create_symlinks: true,
     watch_folder: true,
     notify_updates: true,
     auto_update_verified: false
@@ -197,8 +194,6 @@ function setStatusMeta(meta, deferNotify) {
   if (typeof meta.backups_count === "number") data.backupsCount = meta.backups_count
   if (typeof meta.backups_total_bytes === "number") data.backupsTotalBytes = meta.backups_total_bytes
   if (meta.last_checked_at !== undefined) data.lastCheckedAt = meta.last_checked_at || ""
-  if (typeof meta.daemon_check_installed === "boolean") data.daemonInstalled = meta.daemon_check_installed
-  if (typeof meta.daemon_watch_installed === "boolean") data.daemonWatchInstalled = meta.daemon_watch_installed
   data.cliMissing = false
   if (!deferNotify) notify()
 }

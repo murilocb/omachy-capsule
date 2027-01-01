@@ -114,21 +114,6 @@ bool parse_bool_str(std::string_view s, bool fallback) {
   return fallback;
 }
 
-std::optional<std::string> extract_repo_from_url(std::string_view url, std::string_view marker) {
-  size_t pos = url.find(marker);
-  if (pos == std::string_view::npos) return std::nullopt;
-  std::string_view rest = url.substr(pos + marker.size());
-  size_t s1 = rest.find('/');
-  if (s1 == std::string_view::npos || s1 == 0) return std::nullopt;
-  std::string_view owner = rest.substr(0, s1);
-  std::string_view rem = rest.substr(s1 + 1);
-  size_t s2 = rem.find('/');
-  std::string repo(s2 == std::string_view::npos ? rem : rem.substr(0, s2));
-  if (repo.ends_with(".git")) repo.resize(repo.size() - 4);
-  if (repo.empty()) return std::nullopt;
-  return std::string(owner) + "/" + repo;
-}
-
 } // namespace
 
 Json AppRecord::to_json() const {
@@ -158,20 +143,6 @@ Json AppRecord::to_json() const {
   j["launch_count"] = launch_count;
   j["created_at"] = created_at;
   j["updated_at"] = updated_at;
-  return j;
-}
-
-Json UpdateHistoryEntry::to_json() const {
-  Json j = Json::object();
-  j["id"] = id;
-  j["app_id"] = app_id;
-  j["from_version"] = Json::from_optional(from_version);
-  j["to_version"] = Json::from_optional(to_version);
-  j["verification"] = verification;
-  j["used_delta"] = used_delta;
-  j["bytes_downloaded"] = bytes_downloaded;
-  j["bytes_saved"] = bytes_saved;
-  j["created_at"] = created_at;
   return j;
 }
 
@@ -217,7 +188,6 @@ Json LaunchProfile::to_json() const {
   j["sandbox_extra_paths"] = sandbox_extra_paths;
   j["portable_home"] = portable_home;
   j["extract_and_run"] = extract_and_run;
-  j["manage_symlink"] = manage_symlink;
   j["custom_wrapper"] = custom_wrapper;
   j["custom_wm_class"] = custom_wm_class;
   j["autostart"] = autostart;
@@ -242,7 +212,6 @@ Json Settings::to_json() const {
   j["check_interval_minutes"] = static_cast<int64_t>(check_interval_minutes);
   j["move_on_integrate"] = move_on_integrate;
   j["keep_backup"] = keep_backup;
-  j["create_symlinks"] = create_symlinks;
   j["watch_folder"] = watch_folder;
   j["notify_updates"] = notify_updates;
   j["auto_update_verified"] = auto_update_verified;
@@ -1002,30 +971,6 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
   return out;
 }
 
-std::expected<void, std::string> Database::record_update_history(const UpdateHistoryEntry& entry) {
-  static constexpr const char* kSql =
-      "INSERT INTO update_history (app_id, from_version, to_version, verification, used_delta,"
-      " bytes_downloaded, bytes_saved, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
-  StmtGuard g;
-  if (sqlite3_prepare_v2(conn_, kSql, -1, &g.stmt, nullptr) != SQLITE_OK) {
-    return std::unexpected(sqlite3_errmsg(conn_));
-  }
-  std::string ts = entry.created_at.empty() ? now_iso() : entry.created_at;
-  bind_text(g.stmt, 1, entry.app_id);
-  bind_opt_text(g.stmt, 2, entry.from_version);
-  bind_opt_text(g.stmt, 3, entry.to_version);
-  bind_text(g.stmt, 4, entry.verification);
-  sqlite3_bind_int64(g.stmt, 5, entry.used_delta ? 1 : 0);
-  sqlite3_bind_int64(g.stmt, 6, static_cast<sqlite3_int64>(entry.bytes_downloaded));
-  sqlite3_bind_int64(g.stmt, 7, static_cast<sqlite3_int64>(entry.bytes_saved));
-  bind_text(g.stmt, 8, ts);
-  if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
-  (void)exec_sql(
-      "DELETE FROM update_history WHERE id NOT IN ("
-      "SELECT id FROM update_history ORDER BY id DESC LIMIT 500);");
-  return {};
-}
-
 std::expected<bool, std::string> Database::integrity_check() const {
   StmtGuard g;
   if (sqlite3_prepare_v2(conn_, "PRAGMA quick_check(1);", -1, &g.stmt, nullptr) != SQLITE_OK) {
@@ -1035,47 +980,6 @@ std::expected<bool, std::string> Database::integrity_check() const {
     return to_lower_ascii(trim_ascii(col_text(g.stmt, 0))) == "ok";
   }
   return false;
-}
-
-std::expected<std::vector<UpdateHistoryEntry>, std::string> Database::list_update_history(
-    std::optional<std::string_view> app_id, size_t limit) const {
-  size_t lim = std::clamp<size_t>(limit, 1, 200);
-  const char* sql = app_id && !app_id->empty()
-                        ? "SELECT id, app_id, from_version, to_version, verification, used_delta,"
-                          " bytes_downloaded, bytes_saved, created_at FROM update_history"
-                          " WHERE app_id = ?1 ORDER BY id DESC LIMIT ?2"
-                        : "SELECT id, app_id, from_version, to_version, verification, used_delta,"
-                          " bytes_downloaded, bytes_saved, created_at FROM update_history"
-                          " ORDER BY id DESC LIMIT ?1";
-  StmtGuard g;
-  if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
-    return std::unexpected(sqlite3_errmsg(conn_));
-  }
-  if (app_id && !app_id->empty()) {
-    bind_text(g.stmt, 1, *app_id);
-    sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(lim));
-  } else {
-    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(lim));
-  }
-  std::vector<UpdateHistoryEntry> out;
-  int rc = SQLITE_OK;
-  while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) {
-    UpdateHistoryEntry e;
-    e.id = sqlite3_column_int64(g.stmt, 0);
-    e.app_id = col_text(g.stmt, 1);
-    e.from_version = col_opt_text(g.stmt, 2);
-    e.to_version = col_opt_text(g.stmt, 3);
-    e.verification = col_text(g.stmt, 4);
-    e.used_delta = sqlite3_column_int64(g.stmt, 5) != 0;
-    sqlite3_int64 dl = sqlite3_column_int64(g.stmt, 6);
-    sqlite3_int64 sv = sqlite3_column_int64(g.stmt, 7);
-    e.bytes_downloaded = dl > 0 ? static_cast<uint64_t>(dl) : 0ULL;
-    e.bytes_saved = sv > 0 ? static_cast<uint64_t>(sv) : 0ULL;
-    e.created_at = col_text(g.stmt, 8);
-    out.push_back(std::move(e));
-  }
-  if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
-  return out;
 }
 
 std::expected<void, std::string> Database::clear_backup_metadata(std::string_view id) {
@@ -1281,7 +1185,7 @@ std::expected<void, std::string> Database::upsert_launch_profile(const LaunchPro
   sqlite3_bind_int64(g.stmt, 7, p.mangohud ? 1 : 0);
   sqlite3_bind_int64(g.stmt, 8, p.sandbox ? 1 : 0);
   sqlite3_bind_int64(g.stmt, 9, p.extract_and_run ? 1 : 0);
-  sqlite3_bind_int64(g.stmt, 10, p.manage_symlink ? 1 : 0);
+  sqlite3_bind_int64(g.stmt, 10, 0);
   bind_text(g.stmt, 11, p.custom_wrapper);
   sqlite3_bind_int64(g.stmt, 12, p.autostart ? 1 : 0);
   sqlite3_bind_int64(g.stmt, 13, p.sandbox_net ? 1 : 0);
@@ -1323,7 +1227,6 @@ Database::get_launch_profile(std::string_view app_id) const {
     p.mangohud = sqlite3_column_int64(g.stmt, 6) != 0;
     p.sandbox = sqlite3_column_int64(g.stmt, 7) != 0;
     p.extract_and_run = sqlite3_column_int64(g.stmt, 8) != 0;
-    p.manage_symlink = sqlite3_column_int64(g.stmt, 9) != 0;
     p.custom_wrapper = col_text(g.stmt, 10);
     p.autostart = sqlite3_column_int64(g.stmt, 11) != 0;
     p.sandbox_net = sqlite3_column_int64(g.stmt, 12) != 0;
@@ -1372,7 +1275,6 @@ Database::get_all_launch_profiles() const {
     p.mangohud = sqlite3_column_int64(g.stmt, 6) != 0;
     p.sandbox = sqlite3_column_int64(g.stmt, 7) != 0;
     p.extract_and_run = sqlite3_column_int64(g.stmt, 8) != 0;
-    p.manage_symlink = sqlite3_column_int64(g.stmt, 9) != 0;
     p.custom_wrapper = col_text(g.stmt, 10);
     p.autostart = sqlite3_column_int64(g.stmt, 11) != 0;
     p.sandbox_net = sqlite3_column_int64(g.stmt, 12) != 0;
@@ -1407,7 +1309,6 @@ std::expected<Settings, std::string> Database::get_settings(const Paths& paths) 
       if (res.ec == std::errc{}) s.check_interval_minutes = std::clamp(n, 5u, 10080u);
     } else if (k == "move_on_integrate") s.move_on_integrate = parse_bool_str(v, s.move_on_integrate);
     else if (k == "keep_backup") s.keep_backup = parse_bool_str(v, s.keep_backup);
-    else if (k == "create_symlinks") s.create_symlinks = parse_bool_str(v, s.create_symlinks);
     else if (k == "watch_folder") s.watch_folder = parse_bool_str(v, s.watch_folder);
     else if (k == "notify_updates") s.notify_updates = parse_bool_str(v, s.notify_updates);
     else if (k == "auto_update_verified") s.auto_update_verified = parse_bool_str(v, s.auto_update_verified);
@@ -1440,7 +1341,6 @@ std::expected<void, std::string> Database::save_settings(const Settings& s) {
            {"check_interval_minutes", std::to_string(s.check_interval_minutes)},
            {"move_on_integrate", std::string(bstr(s.move_on_integrate))},
            {"keep_backup", std::string(bstr(s.keep_backup))},
-           {"create_symlinks", std::string(bstr(s.create_symlinks))},
            {"watch_folder", std::string(bstr(s.watch_folder))},
            {"notify_updates", std::string(bstr(s.notify_updates))},
            {"auto_update_verified", std::string(bstr(s.auto_update_verified))},
@@ -1513,139 +1413,6 @@ std::optional<std::string> Database::latest_checked_at() const {
     return col_opt_text(g.stmt, 0);
   }
   return std::nullopt;
-}
-
-std::vector<LegacyAppEntry> parse_legacy_glasschan_ini(std::string_view content) {
-  // Maintain insertion order while merging paired [app.<hash>] and [app.<hash>.update_manager] sections.
-  std::vector<std::string> order;
-  std::map<std::string, LegacyAppEntry> by_key;
-  LegacyAppEntry* current = nullptr;
-
-  auto strip_field_codes = [](std::string_view raw_args) -> std::string {
-    std::string out;
-    size_t i = 0;
-    while (i < raw_args.size()) {
-      while (i < raw_args.size() && std::isspace(static_cast<unsigned char>(raw_args[i]))) ++i;
-      size_t st = i;
-      while (i < raw_args.size() && !std::isspace(static_cast<unsigned char>(raw_args[i]))) ++i;
-      std::string_view tok = raw_args.substr(st, i - st);
-      if (tok.empty() || tok == "%u" || tok == "%U" || tok == "%f" || tok == "%F") continue;
-      if (!out.empty()) out.push_back(' ');
-      out.append(tok);
-    }
-    return out;
-  };
-
-  size_t pos = 0;
-  while (pos <= content.size()) {
-    size_t nl = content.find('\n', pos);
-    std::string_view raw = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
-    std::string line = trim_ascii(raw);
-
-    if (!line.empty() && line.front() != '#' && line.front() != ';') {
-      if (line.front() == '[' && line.back() == ']' && line.size() > 2) {
-        current = nullptr;
-        std::string sec = trim_ascii(std::string_view(line).substr(1, line.size() - 2));
-        if (sec != "settings" && sec != "general") {
-          if (sec.starts_with("app.")) sec.erase(0, 4);
-          else if (sec.starts_with("app:")) sec.erase(0, 4);
-          if (sec.ends_with(".update_manager")) {
-            sec.resize(sec.size() - std::string_view(".update_manager").size());
-          }
-          auto [it, inserted] = by_key.try_emplace(sec, LegacyAppEntry{.section_key = sec});
-          if (inserted) order.push_back(sec);
-          current = &it->second;
-        }
-      } else if (current) {
-        size_t eq = line.find('=');
-        if (eq != std::string::npos) {
-          std::string k = to_lower_ascii(trim_ascii(std::string_view(line).substr(0, eq)));
-          std::string v = trim_ascii(std::string_view(line).substr(eq + 1));
-          if (!v.empty()) {
-            if (k == "name") {
-              current->name = v;
-            } else if (k == "appimage_path" || k == "file_path") {
-              current->appimage_path = v;
-            } else if (k == "desktop_file_path") {
-              current->desktop_file_path = v;
-            } else if (k == "icon_path") {
-              current->icon_path = v;
-            } else if (k == "manager") {
-              std::string low = to_lower_ascii(v);
-              if (low.find("github") != std::string::npos) current->source_kind = "github";
-              else if (low.find("gitlab") != std::string::npos) current->source_kind = "gitlab";
-              else if (low.find("codeberg") != std::string::npos) current->source_kind = "codeberg";
-              else if (low.find("forgejo") != std::string::npos) current->source_kind = "forgejo";
-              else if (low.find("zsync") != std::string::npos) current->source_kind = "zsync";
-              else if (low.find("static") != std::string::npos) current->source_kind = "static";
-            } else if (k == "update_source" || k == "source" || k == "provider") {
-              std::string low = to_lower_ascii(v);
-              if (low.starts_with("github:")) {
-                current->source_kind = "github";
-                current->repo = trim_ascii(std::string_view(v).substr(7));
-              } else if (low.starts_with("gitlab:")) {
-                current->source_kind = "gitlab";
-                current->repo = trim_ascii(std::string_view(v).substr(7));
-              } else if (low.starts_with("codeberg:")) {
-                current->source_kind = "codeberg";
-                current->repo = trim_ascii(std::string_view(v).substr(9));
-              } else if (low.starts_with("zsync:")) {
-                current->source_kind = "zsync";
-                current->url = trim_ascii(std::string_view(v).substr(6));
-              } else if (low.starts_with("static:")) {
-                current->source_kind = "static";
-                current->url = trim_ascii(std::string_view(v).substr(7));
-              } else {
-                current->source_kind = low;
-              }
-            } else if (k == "repo" || k == "update_repo" || k == "github_repo") {
-              current->repo = v;
-              if (!current->source_kind) current->source_kind = "github";
-            } else if (k == "url" || k == "update_url") {
-              if (v.find("github.com/") != std::string::npos && !current->repo) {
-                if (auto r = extract_repo_from_url(v, "github.com/"); r) {
-                  current->source_kind = "github";
-                  current->repo = *r;
-                }
-              } else {
-                current->url = v;
-              }
-            } else if (k == "glob" || k == "asset_glob" || k == "update_glob" ||
-                       k == "filename_glob" || k == "repo_filename") {
-              current->glob = v;
-            } else if (k == "allow_prereleases" || k == "prereleases" || k == "prerelease") {
-              current->allow_prereleases = parse_bool_str(v, false);
-            } else if (k == "allow_unverified") {
-              current->allow_unverified = parse_bool_str(v, false);
-            } else if (k == "args" || k == "launch_args" || k == "default_exec_arguments") {
-              std::string clean = strip_field_codes(v);
-              if (!clean.empty()) current->args = clean;
-            } else if (k == "hidpi" || k == "hidpi_scale") {
-              current->hidpi = v;
-            } else if (k == "env") {
-              size_t p = 0;
-              while (p < v.size()) {
-                while (p < v.size() && std::isspace(static_cast<unsigned char>(v[p]))) ++p;
-                size_t st = p;
-                while (p < v.size() && !std::isspace(static_cast<unsigned char>(v[p]))) ++p;
-                std::string_view pair = std::string_view(v).substr(st, p - st);
-                if (size_t e = pair.find('='); e != std::string_view::npos && e > 0) {
-                  current->env[std::string(pair.substr(0, e))] = std::string(pair.substr(e + 1));
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    if (nl == std::string_view::npos) break;
-    pos = nl + 1;
-  }
-
-  std::vector<LegacyAppEntry> entries;
-  entries.reserve(order.size());
-  for (const auto& k : order) entries.push_back(std::move(by_key[k]));
-  return entries;
 }
 
 } // namespace capsule

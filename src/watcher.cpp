@@ -12,8 +12,7 @@
 
 namespace capsule {
 
-std::expected<void, std::string> watch_folder(const Paths& paths, Database& db, bool import_legacy,
-                                              bool include_launch, bool allow_unverified) {
+std::expected<void, std::string> watch_folder(const Paths& paths, Database& db) {
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
   auto settings = db.get_settings(paths);
   if (!settings) return std::unexpected(settings.error());
@@ -33,7 +32,7 @@ std::expected<void, std::string> watch_folder(const Paths& paths, Database& db, 
   }
 
   // Subscribe first so a file closed during the initial scan is never missed.
-  auto first = sync_library(paths, db, import_legacy, include_launch, allow_unverified);
+  auto first = sync_library(paths, db);
   if (!first) {
     ::close(ifd);
     return std::unexpected(first.error());
@@ -86,7 +85,7 @@ std::expected<void, std::string> watch_folder(const Paths& paths, Database& db, 
 
     if (pending && (std::chrono::steady_clock::now() - pending_since) >= kDebounce) {
       pending = false;
-      auto rep = sync_library(paths, db, false);
+      auto rep = sync_library(paths, db);
       // Another CLI process may already have committed the change by now.
       Json ev = rep ? rep->to_json() : Json::object();
       if (!rep) {

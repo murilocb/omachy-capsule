@@ -48,7 +48,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.9.3"
+  property string expectedVersion: "0.9.4"
   property string noticeText: ""
   property string errorText: ""
 
@@ -113,7 +113,6 @@ Panel {
   property string setInterval: "360"
   property bool setNotify: true
   property bool setKeepBackup: true
-  property bool setSymlinks: true
   property bool setWatchFolder: true
   property bool setAutoUpdateVerified: false
   property bool setHasGithubToken: false
@@ -332,7 +331,7 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.9.3"
+    expectedVersion = Store.data.expectedVersion || "0.9.4"
     verifySummary = Store.data.verifySummary || null
     catalogInstall = Store.data.catalogInstall || null
     if (Store.data.unverifiedInstallSpec) {
@@ -358,7 +357,6 @@ Panel {
     setInterval = String(s.check_interval_minutes || 360)
     setNotify = s.notify_updates !== false
     setKeepBackup = s.keep_backup !== false
-    setSymlinks = s.create_symlinks !== false
     setWatchFolder = s.watch_folder !== false
     setAutoUpdateVerified = !!s.auto_update_verified
     setHasGithubToken = !!s.has_github_token

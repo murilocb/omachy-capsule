@@ -52,54 +52,8 @@ void print_json_ok(const Json& data) {
 }
 
 void print_help() {
-  std::cout << R"(capsule )" << CAPSULE_VERSION << R"( - Fast, secure AppImage manager for Linux and Omarchy
-
-Usage: capsule [--json] <command> [options]
-
-Commands:
-  list [--all] [--summary]          List integrated AppImages with live running/update status
-  status [--brief]                  Show system and library status counts
-  preview <FILE|REPO>               Inspect a local AppImage or GitHub/GitLab/Codeberg repo
-  search [QUERY] [--category NAME] [--limit N] [--offset N] [--refresh]
-                                    Search the AppImageHub catalog (cached locally)
-  run <FILE> [--sandbox] [--no-net] [-- args...]
-                                    Try a local AppImage once without integrating it
-  integrate <SOURCE> [opts]         Integrate a local .AppImage, https:// URL, or owner/repo
-  launch <TARGET> [--new-instance] [--action <ID>] [--delay <SECS>]
-                                    Launch app, Desktop Action, or focus its Hyprland window
-  quit <TARGET>                     Gracefully stop running processes for an AppImage
-  check [TARGET] [--notify] [--auto-update]
-                                    Check for updates in parallel with ETag caching
-  versions <TARGET> [--limit N]     List recent upstream releases for an integrated app
-  update [TARGET | --all] [--version <TAG>] [--verified-only] [--skip-running] [opts]
-                                    Download, verify, and atomically update or switch version
-  rollback <TARGET>                 Restore previous version backup atomically
-  remove <TARGET> [--trash|--delete-file] [--data-dir PATH ... | --clean-data]
-                                    Unintegrate app, optionally trashing binary and app data
-  inspect-data <TARGET>             Show sandbox and XDG config/cache directories for an app
-  extract <TARGET> [--output <DIR>] Extract AppImage contents to a directory without executing it
-  doctor [--fix] [--refresh-icons]  Verify and repair .desktop files, icons, symlinks, and orphans
-  verify [TARGET | --all]           Verify on-disk SHA-256 integrity and embedded/GPG signatures
-  history [TARGET] [--limit N]      Show recent update history and zsync delta savings
-  source <TARGET> [--detect | opts] Inspect, auto-detect, or edit update source
-  config <TARGET> [opts]            Inspect or edit launch profile, wrapper, autostart, favorite
-  set-icon <TARGET> <IMAGE>         Install a sanitized custom PNG/SVG icon for an app
-  reset-icon <TARGET>               Restore the embedded icon from the AppImage
-  rename <TARGET> [NAME | --reset]  Set a persistent custom display name (or restore default)
-  hide <TARGET> / unhide <TARGET>   Hide/show app in desktop launcher (NoDisplay=true)
-  cleanup-backups                   Delete saved rollback backups and report freed space
-  export [--output <FILE>] [--omit-env]  Export a private JSON library
-  import <FILE> [--dry-run] [--merge] [--include-launch] [--install] [--allow-unverified]
-                                    Review or restore a library. Launch profiles require explicit opt-in.
-  pick-file [--kind appimage|icon|json|dir]
-                                    Open native desktop file or folder picker dialog
-  sync [--import-legacy [--include-launch] [--allow-unverified]] [--watch]
-  settings [opts]                   Inspect or edit global settings
-  daemon [status|install|uninstall] [--watch]
-                                    Manage systemd --user check timer and folder watcher
-  completions <bash|zsh|fish>       Print shell completion script
-  register-mime                     Register .AppImage desktop MIME handler
-)";
+  std::cout << "capsule " << CAPSULE_VERSION << " - Backend helper for the Capsule Omarchy plugin\n"
+            << "Usage: capsule [--json] <command> [options]\n";
 }
 
 std::expected<bool, std::string> parse_bool_flag(std::string_view v) {
@@ -190,128 +144,6 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
 
   const std::string& cmd = args[0];
   const bool json = out_json_mode;
-
-  if (cmd == "completions") {
-    if (args.size() < 2) return std::unexpected("usage: capsule completions <bash|zsh|fish>");
-    std::string sh = to_lower_ascii(args[1]);
-    if (sh == "bash") {
-      std::cout << R"BASH(_capsule_completions() {
-  local cur prev words cword
-  cur="${COMP_WORDS[COMP_CWORD]}"
-  prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="list status preview search run integrate launch quit check versions update rollback remove inspect-data extract doctor verify history source config set-icon reset-icon rename hide unhide cleanup-backups export import sync settings daemon completions register-mime"
-  if [[ ${COMP_CWORD} -eq 1 ]]; then
-    COMPREPLY=($(compgen -W "--json --version --help ${cmds}" -- "${cur}"))
-    return
-  fi
-  if [[ ${COMP_CWORD} -eq 2 && "${COMP_WORDS[1]}" == "--json" ]]; then
-    COMPREPLY=($(compgen -W "${cmds}" -- "${cur}"))
-    return
-  fi
-  local sub="${COMP_WORDS[1]}"
-  [[ "${sub}" == "--json" && ${COMP_CWORD} -ge 2 ]] && sub="${COMP_WORDS[2]}"
-  case "${sub}" in
-    launch|quit|check|versions|update|rollback|remove|inspect-data|extract|verify|history|source|config|set-icon|reset-icon|rename|hide|unhide)
-      if [[ "${cur}" != -* ]]; then
-        local ids
-        ids="$(capsule list --all 2>/dev/null | awk 'NR==1 && $0 ~ /^No AppImages/ {exit} {print $1}')"
-        COMPREPLY=($(compgen -W "${ids}" -- "${cur}"))
-        return
-      fi
-      ;;
-    daemon)
-      COMPREPLY=($(compgen -W "status install uninstall --watch" -- "${cur}"))
-      return
-      ;;
-    completions)
-      COMPREPLY=($(compgen -W "bash zsh fish" -- "${cur}"))
-      return
-      ;;
-  esac
-}
-complete -F _capsule_completions capsule
-)BASH";
-      return {};
-    }
-    if (sh == "zsh") {
-      std::cout << R"ZSH(#compdef capsule
-_capsule() {
-  local -a commands
-  commands=(
-    'list:List integrated AppImages'
-    'status:Show library and system status'
-    'preview:Inspect a local AppImage or repository'
-    'search:Search AppImageHub catalog'
-    'run:Run a local AppImage ephemerally'
-    'integrate:Integrate an AppImage or repository'
-    'launch:Launch or focus an integrated AppImage'
-    'quit:Gracefully stop a running AppImage'
-    'check:Check for upstream updates'
-    'versions:List recent upstream releases'
-    'update:Download, verify, and update an AppImage'
-    'rollback:Restore previous backup atomically'
-    'remove:Unintegrate an AppImage'
-    'inspect-data:List candidate app data folders'
-    'extract:Extract AppImage contents safely'
-    'doctor:Verify and repair library integrity'
-    'verify:Verify on-disk SHA-256 and signatures'
-    'history:Show update history and zsync savings'
-    'source:Inspect, detect, or edit update source'
-    'config:Inspect or edit launch profile'
-    'set-icon:Install custom PNG/SVG icon'
-    'reset-icon:Restore embedded icon'
-    'rename:Set custom display name'
-    'hide:Hide app from desktop launcher'
-    'unhide:Show app in desktop launcher'
-    'cleanup-backups:Delete saved rollback backups'
-    'export:Export library JSON'
-    'import:Review or restore library JSON'
-    'sync:Synchronize AppImages folder'
-    'settings:Inspect or edit global settings'
-    'daemon:Manage systemd user timer and watcher'
-    'completions:Print shell completion script'
-    'register-mime:Register .AppImage MIME handler'
-  )
-  if (( CURRENT == 2 )); then
-    _describe 'command' commands
-    return
-  fi
-  case "$words[2]" in
-    launch|quit|check|versions|update|rollback|remove|inspect-data|extract|verify|history|source|config|set-icon|reset-icon|rename|hide|unhide)
-      local -a ids
-      ids=(${(f)"$(capsule list --all 2>/dev/null | awk 'NR==1 && $0 ~ /^No AppImages/ {exit} {print $1}')"})
-      _describe 'app' ids
-      ;;
-    daemon)
-      _values 'action' status install uninstall
-      ;;
-    completions)
-      _values 'shell' bash zsh fish
-      ;;
-  esac
-}
-if [[ "$funcstack[1]" == "_capsule" ]]; then
-  _capsule "$@"
-else
-  compdef _capsule capsule
-fi
-)ZSH";
-      return {};
-    }
-    if (sh == "fish") {
-      std::cout << R"FISH(function __capsule_apps
-  capsule list --all 2>/dev/null | awk 'NR==1 && $0 ~ /^No AppImages/ {exit} {print $1}'
-end
-set -l __capsule_cmds list status preview search run integrate launch quit check versions update rollback remove inspect-data extract doctor verify history source config set-icon reset-icon rename hide unhide cleanup-backups export import sync settings daemon completions register-mime
-complete -c capsule -f -n "not __fish_seen_subcommand_from $__capsule_cmds" -a "$__capsule_cmds"
-complete -c capsule -f -n "__fish_seen_subcommand_from launch quit check versions update rollback remove inspect-data extract verify history source config set-icon reset-icon rename hide unhide" -a "(__capsule_apps)"
-complete -c capsule -f -n "__fish_seen_subcommand_from daemon" -a "status install uninstall"
-complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
-)FISH";
-      return {};
-    }
-    return std::unexpected("unsupported shell '" + sh + "' (expected bash, zsh, or fish)");
-  }
 
   // `pick-file` and `preview` do not require opening the DB
   if (cmd == "pick-file") {
@@ -567,9 +399,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
       sj["has_gitlab_token"] = stored_tok.gitlab.has_value();
       payload["settings"] = std::move(sj);
       payload["last_checked_at"] = Json::from_optional(db.latest_checked_at());
-      auto dst = systemd_daemon_status(paths, db);
-      payload["daemon_check_installed"] = dst.check_timer_installed;
-      payload["daemon_watch_installed"] = dst.watch_service_installed;
       print_json_ok(payload);
       return {};
     }
@@ -617,7 +446,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
       else if (a == "--in-place") opts.in_place = true;
       else if (a == "--copy") opts.copy_instead_of_move = true;
       else if (a == "--side-by-side") opts.side_by_side = true;
-      else if (a == "--no-symlink") opts.create_symlink = false;
       else if (a == "--update-source") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); update_src_spec = *v; }
       else if (a == "--glob") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); glob = *v; }
       else if (a == "--tag-prefix") { auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error()); tag_prefix = *v; }
@@ -1051,29 +879,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     return {};
   }
 
-  if (cmd == "extract") {
-    std::string target;
-    std::optional<fs::path> output_dir;
-    for (size_t i = 1; i < args.size(); ++i) {
-      if (args[i] == "--output" || args[i] == "-o") {
-        auto v = need_val(args, i, args[i]);
-        if (!v) return std::unexpected(v.error());
-        output_dir = expand_tilde(*v, paths.home_dir);
-      } else if (target.empty()) {
-        target = args[i];
-      }
-    }
-    if (target.empty()) return std::unexpected("usage: capsule extract <TARGET|FILE> [--output <DIR>]");
-    auto rep = extract_appimage_to_dir(paths, db, target, output_dir);
-    if (!rep) return std::unexpected(rep.error());
-    if (json) {
-      print_json_ok(rep->to_json());
-    } else {
-      std::cout << "Extracted " << rep->target << " (" << rep->format << ") -> " << rep->output_dir << "\n";
-    }
-    return {};
-  }
-
   if (cmd == "doctor") {
     bool fix = false;
     bool refresh_icons = false;
@@ -1135,56 +940,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
       }
       if (failures > 0) {
         return std::unexpected(std::to_string(failures) + " AppImage(s) failed integrity verification");
-      }
-    }
-    return {};
-  }
-
-  if (cmd == "history") {
-    std::optional<std::string> target;
-    size_t limit = 30;
-    for (size_t i = 1; i < args.size(); ++i) {
-      if (args[i] == "--limit") {
-        auto v = need_val(args, i, args[i]);
-        if (!v) return std::unexpected(v.error());
-        uint64_t n = 0;
-        auto parsed = std::from_chars(v->data(), v->data() + v->size(), n);
-        if (parsed.ec != std::errc{} || parsed.ptr != v->data() + v->size() || n == 0) {
-          return std::unexpected("invalid --limit value: " + *v);
-        }
-        limit = static_cast<size_t>(std::min<uint64_t>(n, 200));
-      } else if (!target) {
-        target = args[i];
-      } else {
-        return std::unexpected("unexpected argument for history: " + args[i]);
-      }
-    }
-    std::optional<std::string> app_id;
-    if (target) {
-      auto found = db.find_app_by_target(*target);
-      if (!found) return std::unexpected(found.error());
-      app_id = *found ? (*found)->id : *target;
-    }
-    auto entries = db.list_update_history(app_id ? std::optional<std::string_view>(*app_id) : std::nullopt, limit);
-    if (!entries) return std::unexpected(entries.error());
-    if (json) {
-      Json arr = Json::array();
-      for (const auto& e : *entries) arr.push_back(e.to_json());
-      print_json_ok(arr);
-    } else if (entries->empty()) {
-      std::cout << "No update history recorded yet.\n";
-    } else {
-      for (const auto& e : *entries) {
-        std::string delta_info = e.used_delta
-                                     ? (" delta saved " + std::to_string(e.bytes_saved / 1024) + " KiB")
-                                     : "";
-        std::printf("%-20s %-20s %s -> %s [%s]%s\n",
-                    e.created_at.c_str(),
-                    e.app_id.c_str(),
-                    e.from_version.value_or("?").c_str(),
-                    e.to_version.value_or("?").c_str(),
-                    e.verification.c_str(),
-                    delta_info.c_str());
       }
     }
     return {};
@@ -1342,7 +1097,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     if (!prof_res) return std::unexpected(prof_res.error());
     LaunchProfile prof = *prof_res;
     bool mutated = false;
-    bool symlink_changed = false, autostart_changed = false, wm_class_changed = false;
+    bool autostart_changed = false, wm_class_changed = false;
     std::optional<bool> favorite_change;
 
     for (size_t i = 2; i < args.size(); ++i) {
@@ -1378,7 +1133,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         autostart_changed = true;
       } else if (a == "--gamemode" || a == "--mangohud" || a == "--sandbox" ||
                  a == "--sandbox-net" || a == "--sandbox-strict-dev" || a == "--portable-home" ||
-                 a == "--extract-and-run" || a == "--symlink" || a == "--autostart" || a == "--favorite") {
+                 a == "--extract-and-run" || a == "--autostart" || a == "--favorite") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         auto b = parse_bool_flag(*v); if (!b) return std::unexpected(b.error());
         if (a == "--gamemode") { prof.gamemode = *b; mutated = true; }
@@ -1388,7 +1143,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         else if (a == "--sandbox-strict-dev") { prof.sandbox_strict_dev = *b; mutated = true; }
         else if (a == "--portable-home") { prof.portable_home = *b; mutated = true; }
         else if (a == "--extract-and-run") { prof.extract_and_run = *b; mutated = true; }
-        else if (a == "--symlink") { prof.manage_symlink = *b; mutated = true; symlink_changed = true; }
         else if (a == "--autostart") { prof.autostart = *b; mutated = true; autostart_changed = true; }
         else if (a == "--favorite") { favorite_change = *b; }
       } else {
@@ -1400,10 +1154,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
       return std::unexpected("Bubblewrap and a custom wrapper cannot be enabled together");
     if (prof.sandbox && prof.portable_home)
       return std::unexpected("Bubblewrap sandbox and portable home cannot be enabled together");
-    if (symlink_changed) {
-      if (auto ok = set_cli_symlink(paths, **app, prof.manage_symlink); !ok) return std::unexpected(ok.error());
-      if (auto ok = db.upsert_app(**app); !ok) return std::unexpected(ok.error());
-    }
     if (favorite_change) {
       if (auto ok = db.set_favorite((*app)->id, *favorite_change); !ok) return std::unexpected(ok.error());
     }
@@ -1628,7 +1378,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     if (const auto* settings = bundle->find("settings"); settings && settings->is_object()) {
       Json changes = Json::object();
       for (const auto key : {"auto_check_enabled", "check_interval_minutes", "move_on_integrate",
-                             "keep_backup", "create_symlinks", "watch_folder", "notify_updates",
+                             "keep_backup", "watch_folder", "notify_updates",
                              "auto_update_verified"})
         if (auto value = settings->find(key)) changes[key] = *value;
       review["settings"] = std::move(changes);
@@ -1663,7 +1413,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
           if (auto v = lp->get_string(key)) preview_prof[key] = *v;
         }
         for (const auto* key : {"gamemode", "mangohud", "sandbox", "sandbox_net", "sandbox_strict_dev",
-                                "portable_home", "extract_and_run", "manage_symlink", "autostart"}) {
+                                "portable_home", "extract_and_run", "autostart"}) {
           if (auto b = lp->get_bool(key)) preview_prof[key] = *b;
         }
         if (auto n = lp->get_int("autostart_delay")) preview_prof["autostart_delay"] = *n;
@@ -1702,7 +1452,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         }
         if (auto b = sj->get_bool("move_on_integrate")) s.move_on_integrate = *b;
         if (auto b = sj->get_bool("keep_backup")) s.keep_backup = *b;
-        if (auto b = sj->get_bool("create_symlinks")) s.create_symlinks = *b;
         if (auto b = sj->get_bool("watch_folder")) s.watch_folder = *b;
         if (auto b = sj->get_bool("notify_updates")) s.notify_updates = *b;
         if (auto b = sj->get_bool("auto_update_verified")) s.auto_update_verified = *b;
@@ -1828,7 +1577,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
             if (auto b = lp->get_bool("sandbox_strict_dev")) prof.sandbox_strict_dev = *b;
             if (auto b = lp->get_bool("portable_home")) prof.portable_home = *b;
             if (auto b = lp->get_bool("extract_and_run")) prof.extract_and_run = *b;
-            if (auto b = lp->get_bool("manage_symlink")) prof.manage_symlink = *b;
             if (auto b = lp->get_bool("autostart")) prof.autostart = *b;
             if (auto n = lp->get_int("autostart_delay"); n && *n >= 0) {
               prof.autostart_delay = static_cast<uint32_t>(std::min<int64_t>(*n, 300));
@@ -1844,7 +1592,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
             auto record = db.get_app(id);
             if (!record || !*record) return std::unexpected("app missing during import");
             if (auto ok = set_app_autostart(paths, **record, prof.autostart, prof.autostart_delay); !ok) return ok;
-            if (auto ok = set_cli_symlink(paths, **record, prof.manage_symlink); !ok) return ok;
             if (lp->get_string("custom_wm_class")) {
               std::error_code dec;
               if (fs::is_regular_file((*record)->desktop_path, dec)) {
@@ -1891,24 +1638,20 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
   }
 
   if (cmd == "sync") {
-    bool import_legacy = false, watch = false, include_launch = false, allow_unverified = false;
+    bool watch = false;
     for (size_t i = 1; i < args.size(); ++i) {
-      if (args[i] == "--import-legacy") import_legacy = true;
-      else if (args[i] == "--watch") watch = true;
-      else if (args[i] == "--include-launch") include_launch = true;
-      else if (args[i] == "--allow-unverified") allow_unverified = true;
+      if (args[i] == "--watch") watch = true;
       else return std::unexpected("unknown sync option: " + args[i]);
     }
-    if (watch) return watch_folder(paths, db, import_legacy, include_launch, allow_unverified);
-    auto rep = sync_library(paths, db, import_legacy, include_launch, allow_unverified);
+    if (watch) return watch_folder(paths, db);
+    auto rep = sync_library(paths, db);
     if (!rep) return std::unexpected(rep.error());
     if (json) {
       print_json_ok(rep->to_json());
     } else {
       std::cout << "Sync complete: " << rep->added.size() << " added, "
                 << rep->updated.size() << " updated, "
-                << rep->missing.size() << " missing, "
-                << rep->imported_legacy_sources << " legacy sources imported\n";
+                << rep->missing.size() << " missing\n";
       for (const auto& e : rep->errors) std::cerr << "  error: " << e << "\n";
     }
     return {};
@@ -1921,8 +1664,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     TokenStore tokens = load_stored_tokens(paths);
     bool mutated = false;
     bool tokens_mutated = false;
-    bool interval_changed = false;
-    bool auto_update_changed = false;
 
     auto read_stdin_bounded = [](size_t max_bytes) -> std::string {
       std::string out;
@@ -1980,25 +1721,19 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         if (res.ec != std::errc{} || res.ptr != v->data() + v->size()) {
           return std::unexpected("invalid --interval value: " + *v);
         }
-        uint32_t next_interval = static_cast<uint32_t>(std::clamp<uint64_t>(n, 5, 10080));
-        if (next_interval != s.check_interval_minutes) interval_changed = true;
-        s.check_interval_minutes = next_interval;
+        s.check_interval_minutes = static_cast<uint32_t>(std::clamp<uint64_t>(n, 5, 10080));
         mutated = true;
       } else if (a == "--auto-check" || a == "--move-on-integrate" || a == "--keep-backup" ||
-                 a == "--create-symlinks" || a == "--watch-folder" || a == "--notify-updates" ||
+                 a == "--watch-folder" || a == "--notify-updates" ||
                  a == "--auto-update-verified") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         auto b = parse_bool_flag(*v); if (!b) return std::unexpected(b.error());
         if (a == "--auto-check") s.auto_check_enabled = *b;
         else if (a == "--move-on-integrate") s.move_on_integrate = *b;
         else if (a == "--keep-backup") s.keep_backup = *b;
-        else if (a == "--create-symlinks") s.create_symlinks = *b;
         else if (a == "--watch-folder") s.watch_folder = *b;
         else if (a == "--notify-updates") s.notify_updates = *b;
-        else if (a == "--auto-update-verified") {
-          if (s.auto_update_verified != *b) auto_update_changed = true;
-          s.auto_update_verified = *b;
-        }
+        else if (a == "--auto-update-verified") s.auto_update_verified = *b;
         mutated = true;
       } else {
         return std::unexpected("unknown option for settings: " + a);
@@ -2007,14 +1742,6 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
 
     if (mutated) {
       if (auto ok = db.save_settings(s); !ok) return std::unexpected(ok.error());
-      if (interval_changed || auto_update_changed) {
-        auto dst = systemd_daemon_status(paths, db);
-        if (dst.check_timer_installed) {
-          if (auto ok = install_systemd_daemon(paths, db, dst.watch_service_installed); !ok) {
-            return std::unexpected(ok.error());
-          }
-        }
-      }
     }
     if (tokens_mutated) {
       if (auto ok = save_stored_tokens(paths, tokens); !ok) return std::unexpected(ok.error());
@@ -2028,55 +1755,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     return {};
   }
 
-  if (cmd == "daemon") {
-    std::string action = (args.size() >= 2) ? to_lower_ascii(args[1]) : "status";
-    bool include_watch = false;
-    for (size_t i = 2; i < args.size(); ++i) {
-      if (args[i] == "--watch") include_watch = true;
-      else return std::unexpected("unknown option for daemon: " + args[i]);
-    }
-    if (action == "status") {
-      auto st = systemd_daemon_status(paths, db);
-      if (json) print_json_ok(st.to_json());
-      else {
-        std::cout << "Units dir:     " << st.units_dir << "\n"
-                  << "Check timer:   " << (st.check_timer_installed ? "installed" : "not installed")
-                  << " (every " << st.interval_minutes << "m)\n"
-                  << "Watch service: " << (st.watch_service_installed ? "installed" : "not installed") << "\n";
-      }
-      return {};
-    }
-    if (action == "install") {
-      auto st = install_systemd_daemon(paths, db, include_watch);
-      if (!st) return std::unexpected(st.error());
-      if (json) print_json_ok(st->to_json());
-      else std::cout << "Installed systemd user daemon units in " << st->units_dir << "\n";
-      return {};
-    }
-    if (action == "uninstall") {
-      auto st = uninstall_systemd_daemon(paths, db);
-      if (!st) return std::unexpected(st.error());
-      if (json) print_json_ok(st->to_json());
-      else std::cout << "Removed systemd user daemon units from " << st->units_dir << "\n";
-      return {};
-    }
-    return std::unexpected("usage: capsule daemon [status|install|uninstall] [--watch]");
-  }
-
-  if (cmd == "register-mime") {
-    auto p = register_mime_handler(paths);
-    if (!p) return std::unexpected(p.error());
-    if (json) {
-      Json o = Json::object();
-      o["desktop_handler"] = p->string();
-      print_json_ok(o);
-    } else {
-      std::cout << "Registered MIME handler at " << p->string() << "\n";
-    }
-    return {};
-  }
-
-  return std::unexpected("unknown command '" + cmd + "' (run `capsule --help`)");
+  return std::unexpected("unknown command '" + cmd + "'");
 }
 
 } // namespace capsule

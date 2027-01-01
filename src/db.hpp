@@ -58,20 +58,6 @@ struct CatalogRow {
   std::string install_target;
 };
 
-struct UpdateHistoryEntry {
-  int64_t id = 0;
-  std::string app_id;
-  std::optional<std::string> from_version;
-  std::optional<std::string> to_version;
-  std::string verification;
-  bool used_delta = false;
-  uint64_t bytes_downloaded = 0;
-  uint64_t bytes_saved = 0;
-  std::string created_at;
-
-  Json to_json() const;
-};
-
 struct UpdateSource {
   std::string app_id;
   std::string kind = "github";
@@ -130,7 +116,6 @@ struct LaunchProfile {
   std::string sandbox_extra_paths;
   bool portable_home = false;
   bool extract_and_run = false;
-  bool manage_symlink = true;
   std::string custom_wrapper;
   std::string custom_wm_class;
   bool autostart = false;
@@ -145,7 +130,6 @@ struct Settings {
   uint32_t check_interval_minutes = 360;
   bool move_on_integrate = true;
   bool keep_backup = true;
-  bool create_symlinks = true;
   bool watch_folder = true;
   bool notify_updates = true;
   bool auto_update_verified = false;
@@ -175,25 +159,6 @@ struct AppView {
 
   Json to_json() const;
 };
-
-struct LegacyAppEntry {
-  std::string section_key;
-  std::optional<std::string> name;
-  std::optional<std::string> appimage_path;
-  std::optional<std::string> desktop_file_path;
-  std::optional<std::string> icon_path;
-  std::optional<std::string> source_kind;
-  std::optional<std::string> repo;
-  std::optional<std::string> url;
-  std::optional<std::string> glob;
-  bool allow_prereleases = false;
-  bool allow_unverified = false;
-  std::optional<std::string> args;
-  std::map<std::string, std::string> env;
-  std::optional<std::string> hidpi;
-};
-
-std::vector<LegacyAppEntry> parse_legacy_glasschan_ini(std::string_view content);
 
 class Database {
 public:
@@ -228,10 +193,6 @@ public:
       std::optional<std::string_view> category = std::nullopt,
       size_t offset = 0) const;
 
-  std::expected<void, std::string> record_update_history(const UpdateHistoryEntry& entry);
-  std::expected<std::vector<UpdateHistoryEntry>, std::string> list_update_history(
-      std::optional<std::string_view> app_id = std::nullopt,
-      size_t limit = 30) const;
   std::expected<bool, std::string> integrity_check() const;
 
   std::expected<void, std::string> upsert_update_source(const UpdateSource& src);

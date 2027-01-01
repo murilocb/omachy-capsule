@@ -10,11 +10,8 @@ PLUGINS_ROOT="$(realpath -m "${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/plugins
 REAL_REPO_DIR="$(realpath -m "${REPO_DIR}")"
 BUILD_DIR=""
 
-REGISTER_MIME=false
-IMPORT_LEGACY=false
 SYMLINK_PLUGIN=false
 BINARY_ONLY=false
-INSTALL_COMPLETIONS=false
 UNINSTALL=false
 
 _BIN_STAGE=""
@@ -52,27 +49,21 @@ trap cleanup_on_exit EXIT
 
 for arg in "$@"; do
   case "$arg" in
-    --register-mime) REGISTER_MIME=true ;;
-    --import-legacy) IMPORT_LEGACY=true ;;
     --dev-link) SYMLINK_PLUGIN=true ;;
     --binary-only) BINARY_ONLY=true ;;
-    --completions) INSTALL_COMPLETIONS=true ;;
     --uninstall) UNINSTALL=true ;;
     -h|--help)
       cat <<EOF
 Usage: ./install.sh [OPTIONS]
 
-Build and install Capsule CLI (~/.local/bin/capsule) from the local C++23
-source checkout (CMake + Ninja) and install the Omarchy shell plugin
-(~/.config/omarchy/plugins/${PLUGIN_ID}).
+Build and install the Capsule backend helper (~/.local/bin/capsule) from the
+local C++23 source checkout (CMake + Ninja) and install the Omarchy shell
+plugin (~/.config/omarchy/plugins/${PLUGIN_ID}).
 
 Options:
   --binary-only     Build and install ~/.local/bin/capsule only (used by 1-click plugin setup)
   --dev-link        Symlink plugin directory instead of copying (for local dev)
-  --import-legacy   Sync ~/AppImages and import update sources from legacy apps.ini
-  --register-mime   Register Capsule as default desktop handler for .AppImage files
-  --completions     Install shell completions for bash, zsh, and fish
-  --uninstall       Remove Capsule CLI, plugin, daemon units, completions, and MIME handler
+  --uninstall       Remove Capsule backend helper and Omarchy plugin
 EOF
       exit 0
       ;;
@@ -195,22 +186,16 @@ install_plugin_dir() {
   fi
 }
 
-install_completions() {
-  local data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
-  local cfg_home="${XDG_CONFIG_HOME:-${HOME}/.config}"
-  mkdir -p "${data_home}/bash-completion/completions" "${data_home}/zsh/site-functions" "${cfg_home}/fish/completions"
-  "${BIN_DIR}/capsule" completions bash > "${data_home}/bash-completion/completions/capsule"
-  "${BIN_DIR}/capsule" completions zsh > "${data_home}/zsh/site-functions/_capsule"
-  "${BIN_DIR}/capsule" completions fish > "${cfg_home}/fish/completions/capsule.fish"
-}
-
 run_uninstall() {
   local data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
   local cfg_home="${XDG_CONFIG_HOME:-${HOME}/.config}"
-  if [ -x "${BIN_DIR}/capsule" ]; then
-    "${BIN_DIR}/capsule" daemon uninstall >/dev/null 2>&1 || true
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now capsule-check.timer capsule-watch.service >/dev/null 2>&1 || true
   fi
   rm -f "${BIN_DIR}/capsule"
+  rm -f "${cfg_home}/systemd/user/capsule-check.timer" \
+        "${cfg_home}/systemd/user/capsule-check.service" \
+        "${cfg_home}/systemd/user/capsule-watch.service"
   rm -f "${data_home}/applications/capsule-handler.desktop"
   rm -f "${data_home}/bash-completion/completions/capsule"
   rm -f "${data_home}/zsh/site-functions/_capsule"
@@ -221,7 +206,7 @@ run_uninstall() {
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${data_home}/applications" >/dev/null 2>&1 || true
   fi
-  echo "Capsule uninstalled (CLI, plugin, daemon units, completions, MIME handler)."
+  echo "Capsule uninstalled (backend helper and plugin)."
   echo "Your AppImages and state directory (~/.local/state/capsule, ~/.config/capsule) were preserved."
 }
 
@@ -236,23 +221,7 @@ if [ "${BINARY_ONLY}" = false ]; then
   install_plugin_dir
 fi
 
-if [ "${IMPORT_LEGACY}" = true ]; then
-  echo "Syncing AppImages and importing legacy update sources..."
-  "${BIN_DIR}/capsule" sync --import-legacy
-fi
-
-if [ "${REGISTER_MIME}" = true ]; then
-  echo "Registering MIME handler..."
-  "${BIN_DIR}/capsule" register-mime
-fi
-
-if [ "${INSTALL_COMPLETIONS}" = true ]; then
-  echo "Installing bash, zsh, and fish completions..."
-  install_completions
-fi
-
 echo
 echo "Done! Next steps:"
 echo "  1. Validate plugin: omarchy plugin validate \"${PLUGIN_DIR}\""
 echo "  2. Enable plugin in Omarchy Setup > Plugins (or run: omarchy bar put ${PLUGIN_ID} --section right)"
-echo "  3. Try CLI: capsule sync && capsule list"

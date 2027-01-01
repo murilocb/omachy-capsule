@@ -149,24 +149,6 @@ ColumnLayout {
               Layout.fillWidth: true
               Layout.minimumWidth: 0
               elide: Text.ElideRight
-              text: catalog.t("settings.symlinks")
-              textFormat: Text.PlainText
-              font.family: host.fontFam
-              font.pixelSize: Style.font.bodySmall
-              color: host.fg
-            }
-            ToggleSwitch {
-              checked: host.setSymlinks
-              onToggled: host.setSymlinks = !host.setSymlinks
-            }
-          }
-
-          RowLayout {
-            Layout.fillWidth: true
-            Text {
-              Layout.fillWidth: true
-              Layout.minimumWidth: 0
-              elide: Text.ElideRight
               text: catalog.t("settings.watchFolder")
               textFormat: Text.PlainText
               font.family: host.fontFam
@@ -403,18 +385,6 @@ ColumnLayout {
             bordered: true
             onClicked: host.startFilePick("import", "", "")
           }
-
-          Button {
-            iconText: "󰋺"
-            iconSize: Style.font.bodySmall
-            text: catalog.t("settings.importLegacy")
-            fontSize: Style.font.bodySmall
-            bordered: true
-            onClicked: {
-              var svc = settingsPage.resolveService("sync-legacy")
-              if (svc) svc.syncFolder(true)
-            }
-          }
         }
       }
     }
@@ -455,7 +425,6 @@ ColumnLayout {
             check_interval_minutes: parseInt(host.setInterval, 10) || 360,
             notify_updates: host.setNotify,
             keep_backup: host.setKeepBackup,
-            create_symlinks: host.setSymlinks,
             watch_folder: host.setWatchFolder,
             auto_update_verified: !!host.setAutoUpdateVerified
           }

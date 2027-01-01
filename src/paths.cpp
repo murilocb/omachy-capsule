@@ -44,7 +44,6 @@ std::expected<Paths, std::string> Paths::from_env() {
   p.config_dir = xdg_config / "capsule";
   p.bin_dir = home_dir / ".local/bin";
   p.default_appimages_dir = home_dir / "AppImages";
-  p.legacy_glasschan_ini = xdg_config / "io.github.glasschan.appimage/apps.ini";
   return p;
 }
 
@@ -59,7 +58,6 @@ Paths Paths::in_dir(const fs::path& root) {
   p.bin_dir = root / "bin";
   p.default_appimages_dir = root / "AppImages";
   p.trash_dir = root / "share/Trash";
-  p.legacy_glasschan_ini = root / "config/io.github.glasschan.appimage/apps.ini";
   return p;
 }
 
@@ -87,11 +85,6 @@ std::expected<fs::path, std::string> Paths::desktop_file_for(std::string_view ap
 std::expected<fs::path, std::string> Paths::autostart_file_for(std::string_view app_id) const {
   if (auto ok = validate_flat_id(app_id); !ok) return std::unexpected(ok.error());
   return autostart_dir / ("capsule-" + std::string(app_id) + ".desktop");
-}
-
-std::expected<fs::path, std::string> Paths::symlink_path_for(std::string_view slug) const {
-  if (auto ok = validate_flat_id(slug); !ok) return std::unexpected(ok.error());
-  return bin_dir / std::string(slug);
 }
 
 std::expected<fs::path, std::string> Paths::backup_path_for(std::string_view app_id) const {

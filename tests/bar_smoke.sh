@@ -242,7 +242,6 @@ ShellRoot {
     property bool setAutoCheck: false
     property bool setNotify: false
     property bool setKeepBackup: true
-    property bool setSymlinks: true
     property bool setWatchFolder: false
     property bool setAutoUpdateVerified: false
     property string setGithubToken: ""
