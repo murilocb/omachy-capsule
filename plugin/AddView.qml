@@ -78,7 +78,7 @@ Flickable {
       Button {
         iconText: "󰍉"
         iconSize: Style.font.bodySmall
-        text: catalog.t("integrate.preview")
+        text: host.previewLoading ? catalog.t("integrate.previewing") : catalog.t("integrate.preview")
         fontSize: Style.font.bodySmall
         bordered: true
         enabled: host.canPreviewInput(host.addSourceInput) && !host.previewLoading
@@ -176,10 +176,42 @@ Flickable {
       }
     }
 
+    Rectangle {
+      Layout.fillWidth: true
+      visible: host.previewLoading && host.previewData === null
+      implicitHeight: Style.space(66)
+      radius: Style.cornerRadius
+      color: Util.alpha(host.accentCol, 0.08)
+      border.width: 1
+      border.color: Util.alpha(host.accentCol, 0.32)
+
+      RowLayout {
+        anchors.centerIn: parent
+        width: Math.min(parent.width - Style.space(24), Style.space(520))
+        spacing: Style.space(8)
+        Item { Layout.fillWidth: true }
+        Text {
+          text: "󰔪"
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.icon * 1.1
+          color: host.accentCol
+        }
+        Text {
+          text: catalog.t("integrate.previewingDetail")
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.bodySmall
+          color: host.fg
+        }
+        Item { Layout.fillWidth: true }
+      }
+    }
+
     // Friendly drop target hint when idle
     Rectangle {
       Layout.fillWidth: true
-      visible: host.previewData === null
+      visible: !host.previewLoading && host.previewData === null
       implicitHeight: Style.space(66)
       radius: Style.cornerRadius
       color: host.subtleFill

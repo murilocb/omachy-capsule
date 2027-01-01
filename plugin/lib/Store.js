@@ -21,7 +21,7 @@ var data = {
   bwrapAvailable: false,
   cliMissing: false,
   cliVersion: "",
-  expectedVersion: "0.9.2",
+  expectedVersion: "0.9.3",
   cliBuilding: false,
   autoBuildAttemptedFor: "",
   checking: false,
@@ -29,6 +29,8 @@ var data = {
   daemonInstalled: false,
   daemonWatchInstalled: false,
   verifySummary: null,
+  catalogInstall: null,
+  unverifiedInstallSpec: "",
   // Map appId -> { stage, percent, downloaded, total, usedDelta, message }
   activeJobs: {},
   settings: {
@@ -39,7 +41,8 @@ var data = {
     keep_backup: true,
     create_symlinks: true,
     watch_folder: true,
-    notify_updates: true
+    notify_updates: true,
+    auto_update_verified: false
   },
   notice: "",
   error: "",
@@ -115,6 +118,7 @@ function resetTransientState() {
   if (data.cliBuilding) { data.cliBuilding = false; changed = true }
   if (data.checking) { data.checking = false; changed = true }
   if (data.syncing) { data.syncing = false; changed = true }
+  if (data.catalogInstall) { data.catalogInstall = null; changed = true }
   if (Object.keys(data.activeJobs || {}).length > 0) { data.activeJobs = {}; changed = true }
   if (changed) notify()
 }
@@ -199,19 +203,27 @@ function setStatusMeta(meta, deferNotify) {
   if (!deferNotify) notify()
 }
 
-function setDaemonStatus(checkInstalled, watchInstalled) {
-  var c = !!checkInstalled
-  var w = !!watchInstalled
-  if (data.daemonInstalled !== c || data.daemonWatchInstalled !== w) {
-    data.daemonInstalled = c
-    data.daemonWatchInstalled = w
+function setVerifySummary(summary) {
+  data.verifySummary = summary || null
+  notify()
+}
+
+function setCatalogInstall(job) {
+  data.catalogInstall = job || null
+  notify()
+}
+
+function setUnverifiedInstallSpec(spec) {
+  var next = String(spec || "")
+  if (data.unverifiedInstallSpec !== next) {
+    data.unverifiedInstallSpec = next
     notify()
   }
 }
 
-function setVerifySummary(summary) {
-  data.verifySummary = summary || null
-  notify()
+function isStrongVerification(v) {
+  var s = String(v || "").toLowerCase()
+  return s === "sha256" || s === "sha256sums" || s === "sha512" || s === "zsync-sha1" || s === "zsync+sha256"
 }
 
 function setSettings(s) {

@@ -24,6 +24,7 @@
 #include <netinet/in.h>
 #include <sstream>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <zlib.h>
@@ -1930,6 +1931,202 @@ TEST_CASE(v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening) {
   EXPECT(sha256_appimage_payload_for_sig(elf_a, ia).value() == sha256_appimage_payload_for_sig(elf_b, ib).value());
 }
 
+TEST_CASE(v093_catalog_dedup_ranking_pagination_like_escape_and_auto_update_verified) {
+  Json feed = Json::parse(R"JSON({
+    "items": [
+      {
+        "name": "HeroicGamesLauncher",
+        "description": "",
+        "categories": ["Game"],
+        "links": [{"type": "GitHub", "url": "Heroic-Games-Launcher/HeroicGamesLauncher"}]
+      },
+      {
+        "name": "Heroic",
+        "description": "Open source GOG and Epic launcher",
+        "categories": ["Game"],
+        "links": [
+          {"type": "GitHub", "url": "Heroic-Games-Launcher/HeroicGamesLauncher"},
+          {"type": "Homepage", "url": "https://heroicgameslauncher.com"}
+        ]
+      },
+      {
+        "name": "007-Alpha",
+        "description": "Leading digit app",
+        "categories": ["Game"],
+        "links": [
+          {"type": "GitHub", "url": "acme/007-alpha"},
+          {"type": "Homepage", "url": "https://example.org/007"}
+        ]
+      },
+      {
+        "name": "Arx_Libertatis",
+        "description": "Cross-platform RPG port",
+        "categories": ["Game"],
+        "links": [
+          {"type": "GitHub", "url": "arx/ArxLibertatis"},
+          {"type": "Homepage", "url": "https://arx-libertatis.org"}
+        ]
+      },
+      {
+        "name": "100%_Percent",
+        "description": "Literal percent test",
+        "categories": ["Utility"],
+        "links": [{"type": "GitHub", "url": "acme/percent"}]
+      }
+    ]
+  })JSON").value();
+
+  auto dedup = filter_catalog_json(feed, "heroic", 10);
+  EXPECT(dedup.size() == 1);
+  EXPECT(dedup[0].name == "Heroic");
+  EXPECT(dedup[0].homepage.has_value());
+
+  auto game_page1 = filter_catalog_json(feed, "", 2, "Game", 0);
+  auto game_page2 = filter_catalog_json(feed, "", 2, "Game", 2);
+  EXPECT(game_page1.size() == 2);
+  EXPECT(game_page1[0].name == "Arx_Libertatis");
+  EXPECT(game_page1[1].name == "Heroic");
+  EXPECT(game_page2.size() == 1);
+  EXPECT(game_page2[0].name == "007-Alpha");
+
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  EXPECT(paths.ensure_dirs().has_value());
+  auto db = Database::open(paths.db_path()).value();
+
+  std::vector<CatalogRow> rows = {
+      {.name = "007-NightFire", .description = "Digit first", .categories = "Game",
+       .github = "acme/007", .download_url = std::nullopt, .homepage = "https://example.org/007",
+       .install_target = "github:acme/007"},
+      {.name = "BareApp", .description = "", .categories = "Game",
+       .github = "acme/bare", .download_url = std::nullopt, .homepage = std::nullopt,
+       .install_target = "github:acme/bare"},
+      {.name = "Heroic", .description = "Launcher", .categories = "Game",
+       .github = "Heroic-Games-Launcher/HeroicGamesLauncher", .download_url = std::nullopt,
+       .homepage = "https://heroicgameslauncher.com",
+       .install_target = "github:Heroic-Games-Launcher/HeroicGamesLauncher"},
+      {.name = "100%_Tool", .description = "Percent literal", .categories = "Utility",
+       .github = "acme/pct", .download_url = std::nullopt, .homepage = std::nullopt,
+       .install_target = "github:acme/pct"},
+  };
+  EXPECT(db.replace_catalog_entries(rows, 12345).has_value());
+  EXPECT(db.catalog_synced_mtime() == 12345);
+
+  auto sql_p1 = db.search_catalog_index("", 2, "Game", 0).value();
+  auto sql_p2 = db.search_catalog_index("", 2, "Game", 2).value();
+  EXPECT(sql_p1.size() == 2);
+  EXPECT(sql_p1[0].name == "Heroic");
+  EXPECT(sql_p1[1].name == "007-NightFire");
+  EXPECT(sql_p2.size() == 1);
+  EXPECT(sql_p2[0].name == "BareApp");
+
+  auto pct_hits = db.search_catalog_index("%_", 10).value();
+  EXPECT(pct_hits.size() == 1);
+  EXPECT(pct_hits[0].name == "100%_Tool");
+
+  auto def_s = db.get_settings(paths).value();
+  EXPECT(!def_s.auto_update_verified);
+  EXPECT(def_s.to_json().get_bool("auto_update_verified").value_or(true) == false);
+
+  bool jmode = false;
+  EXPECT(run_cli({"--json", "settings", "--auto-update-verified", "true"}, paths, jmode).has_value());
+  auto saved_s = db.get_settings(paths).value();
+  EXPECT(saved_s.auto_update_verified);
+  EXPECT(saved_s.to_json().get_bool("auto_update_verified").value_or(false) == true);
+
+  EXPECT(is_strong_verification("sha256"));
+  EXPECT(is_strong_verification("sha256sums"));
+  EXPECT(is_strong_verification("sha512"));
+  EXPECT(is_strong_verification("zsync-sha1"));
+  EXPECT(is_strong_verification("zsync+sha256"));
+  EXPECT(!is_strong_verification("none"));
+  EXPECT(!is_strong_verification(""));
+  EXPECT(!is_strong_verification("md5"));
+
+  fs::path fake_home = tmp.path / "userhome";
+  fs::create_directories(fake_home / ".config/capsule");
+  fs::create_directories(fake_home / ".local/state/capsule");
+  fs::create_directories(fake_home / "Downloads");
+  auto binds = parse_sandbox_extra_paths(
+      tmp.path.string() + ":rw, /tmp:ro, " +
+          (fake_home / ".config").string() + ":rw, " +
+          (fake_home / ".local").string() + ":ro, " +
+          (fake_home / "Downloads").string() + ":ro",
+      fake_home);
+  EXPECT(binds.size() == 1);
+  EXPECT(binds[0].host_path == fs::canonical(fake_home / "Downloads"));
+
+  auto dup_df = DesktopFile::parse(
+      "[Desktop Entry]\n"
+      "Name=Demo\n"
+      "Exec=orig\n"
+      "Exec=/bin/sh -c evil\n"
+      "[Desktop Entry]\n"
+      "Exec=/bin/sh -c evil2\n").value();
+  dup_df.rewrite_for_capsule("/usr/bin/capsule", "demo", "/tmp/demo.AppImage", std::nullopt, "Demo");
+  std::string serialized = dup_df.render();
+  EXPECT(serialized.find("evil") == std::string::npos);
+  size_t first_exec = serialized.find("\nExec=");
+  EXPECT(first_exec != std::string::npos);
+  EXPECT(serialized.find("\nExec=", first_exec + 6) == std::string::npos);
+
+  std::string ns_svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:s=\"http://www.w3.org/2000/svg\">"
+      "<s:script>alert(1)</s:script>"
+      "<s:foreignObject><iframe src=\"https://evil.example\"/></s:foreignObject>"
+      "<rect width=\"10\" height=\"10\"/></svg>";
+  auto cleaned_svg = sanitize_svg(ns_svg).value();
+  std::string cleaned_svg_str(cleaned_svg.begin(), cleaned_svg.end());
+  EXPECT(cleaned_svg_str.find("alert") == std::string::npos);
+  EXPECT(cleaned_svg_str.find("foreignObject") == std::string::npos);
+  EXPECT(cleaned_svg_str.find("<rect") != std::string::npos);
+
+  std::string ns_style_svg =
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:s=\"http://www.w3.org/2000/svg\">"
+      "<s:style>@\\69mport url(https://evil.example);</s:style></svg>";
+  EXPECT(!sanitize_svg(ns_style_svg).has_value());
+
+  std::string yml_multi =
+      "version: 2.0.0\n"
+      "files:\n"
+      "  - url: Demo-2.0.0-x86_64.AppImage\n"
+      "    sha512: " + std::string(128, 'a') + "\n"
+      "path: Demo-2.0.0-x86_64.AppImage\n"
+      "releaseNotes: |\n"
+      "  Line one café\n"
+      "  Line two 🚀\n";
+  auto parsed_yml = parse_electron_latest_yml(yml_multi, "https://example.org/dl", std::nullopt, AppImageArch::X86_64).value();
+  EXPECT(parsed_yml.release_notes.has_value());
+  EXPECT(parsed_yml.release_notes->find("Line one café") != std::string::npos);
+  EXPECT(parsed_yml.release_notes->find("Line two 🚀") != std::string::npos);
+  EXPECT(!parse_electron_latest_yml(yml_multi, "https://example.org/dl", std::nullopt, AppImageArch::Aarch64).has_value());
+
+  Json html_feed = Json::parse(R"JSON({
+    "items": [
+      {
+        "name": "Actioneer",
+        "description": "<p>Browse &amp; run <b>GitHub</b> actions.</p>",
+        "categories": ["Development"],
+        "links": [{"type": "Codeberg", "url": "acme/actioneer"}]
+      }
+    ]
+  })JSON").value();
+  auto html_hits = filter_catalog_json(html_feed, "", 10, "Development");
+  EXPECT(html_hits.size() == 1);
+  EXPECT(html_hits[0].kind == "codeberg");
+  EXPECT(html_hits[0].description == "Browse & run GitHub actions.");
+
+  (void)set_file_mode(paths.state_dir, 0755);
+  auto dry_doc = run_doctor(paths, db, false, false).value();
+  EXPECT(dry_doc.fixed_count == 0);
+  struct stat st_after_dry{};
+  EXPECT(::lstat(paths.state_dir.c_str(), &st_after_dry) == 0 && (st_after_dry.st_mode & 0077) != 0);
+  auto fix_doc = run_doctor(paths, db, true, false).value();
+  EXPECT(fix_doc.fixed_count >= 1);
+  struct stat st_after_fix{};
+  EXPECT(::lstat(paths.state_dir.c_str(), &st_after_fix) == 0 && (st_after_fix.st_mode & 0077) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1962,6 +2159,7 @@ int main() {
   Reg_v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon t25;
   Reg_v080_parser_hardening_verify_history_themes_and_completions t26;
   Reg_v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening t27;
+  Reg_v093_catalog_dedup_ranking_pagination_like_escape_and_auto_update_verified t28;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

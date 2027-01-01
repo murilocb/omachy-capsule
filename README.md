@@ -18,7 +18,7 @@ omarchy bar put io.github.murilocb.capsule --section right
 
 - **Anchored Omarchy Bar Widget & 2-Pane Panel**:
   - Uses Omarchy's native `KeyboardPanel` anchored directly to the Capsule bar icon with live count, urgent update indicator, smooth morphing across neighbouring bar panels, drag-and-drop `.AppImage` inspection, and `en` / `pt-BR` translations.
-  - Dedicated **Library** (2-pane Master-Detail with instant search, sort modes for `Name`, `Recent`, `Most used`, `Size`, `Updated`, clean filter chips for `All`, `Favorites`, `Running`, `Updates`, `Errors`, and `Hidden`, persistent error diagnostics with 1-click retry/edit, and a collapsible **Advanced options** drawer in Configure), **Discover** (dedicated full-height AppImageHub browser across 5,500+ apps with instant SQLite FTS5 search, category filter chips, quick-pick suggestions, installed badges, and 1-click preview/add), **Add** (local file browser, drag-and-drop, ephemeral **Try in sandbox**, HTTPS URL, or GitHub/GitLab/Codeberg repository), and **Settings** (masked GitHub token sent over stdin, SHA-256 & signature verification, maintenance, and export/import).
+  - Dedicated **Library** (2-pane Master-Detail with instant search, keyboard shortcuts `Ctrl+U` / `Ctrl+Shift+U` / `Ctrl+E` / `Ctrl+S`, sort modes for `Name`, `Recent`, `Most used`, `Size`, `Updated`, clean filter chips for `All`, `Favorites`, `Running`, `Updates`, `Errors`, and `Hidden`, persistent error diagnostics with 1-click retry/edit, and a collapsible **Advanced options** drawer in Configure), **Discover** (dedicated full-height AppImageHub browser across 5,000+ deduplicated apps with instant SQLite FTS5 search, quality-ranked category browsing with pagination, keyboard navigation, installed badges with jump-to-library, and 1-click verified install with live progress), **Add** (local file browser, drag-and-drop, ephemeral **Try in sandbox**, HTTPS URL, or GitHub/GitLab/Codeberg repository), and **Settings** (native folder picker, optional auto-update for idle verified apps, masked GitHub token sent over stdin, SHA-256 & signature verification, maintenance, and export/import).
   - Visual release notes and **Versions & downgrade picker**, live download speed (MB/s), ETA, and **Cancel** button, persistent custom display names (`rename`), hide/show (`NoDisplay=true`), custom & resettable icons, Desktop Actions, and 1-click CLI setup.
 - **Zero-execution, hardened C++23 inspection**:
   - Pure-C++ ELF32/ELF64 parser (`AI\x01`, `AI\x02`, SquashFS, DwarFS, magicless images, `.upd_info`, embedded `.sha256_sig`/`.sig_key` detection).
@@ -67,7 +67,7 @@ Then either click **Build & install CLI** inside the Capsule panel, or run:
 ~/.config/omarchy/plugins/io.github.murilocb.capsule/install.sh --binary-only
 ```
 
-`install.sh` compiles the C++23 CLI directly from the reviewed local checkout using CMake + Ninja and installs `~/.local/bin/capsule` atomically (without downloading remote executables). Prebuilt `x86_64` binaries with `SHA256SUMS` are also published on [GitHub Releases](https://github.com/murilocb/omachy-capsule/releases) for optional manual inspection and installation.
+`install.sh` compiles the C++23 CLI directly from the reviewed local checkout using CMake + Ninja and installs `~/.local/bin/capsule` atomically (without downloading remote executables). Prebuilt `x86_64` and `aarch64` binaries plus `capsule-plugin.tar.gz` and `SHA256SUMS` are also published on [GitHub Releases](https://github.com/murilocb/omachy-capsule/releases) for optional manual inspection and installation.
 
 ### Optional Installer Flags
 
@@ -141,8 +141,8 @@ When you update Capsule through the Omarchy plugin manager, an already-installed
 
 The bar displays the installed count (including hidden apps) and available updates for visible apps. Inside the panel:
 - `Ctrl+F` focuses Library search, `Ctrl+N` opens Add, `Ctrl+,` opens Settings, `Ctrl+1/2/3/4` switches views (Library, Discover, Add, Settings)
-- `Ctrl+R` checks for updates, `Ctrl+E` toggles the Config editor for the selected app
-- `Up/Down`, `PageUp/PageDown` navigate the list, `Enter` launches/focuses (`Shift+Enter` opens a new instance), and `Esc` clears search/filters or returns to the library.
+- `Ctrl+R` checks for updates, `Ctrl+U` updates the selected app, `Ctrl+Shift+U` updates all eligible apps, `Ctrl+E` toggles the Config editor (`Ctrl+S` saves while editing)
+- `Up/Down`, `PageUp/PageDown` navigate Library and Discover lists, `Enter` launches/focuses (`Shift+Enter` opens a new instance) or installs/opens in Discover, and `Esc` clears search/filters or returns to the library.
 
 ## Build & Test
 

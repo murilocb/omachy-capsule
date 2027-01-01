@@ -64,18 +64,28 @@ std::optional<ZsyncDownloadReport> try_delta_download(
   size_t carry = 0;
   const uint16_t bs16 = static_cast<uint16_t>(bs);
 
-  auto try_match_window = [&](std::span<const uint8_t> blk_span, uint32_t masked_rsum, uint64_t file_off) -> bool {
+  auto try_match_window = [&](std::span<const uint8_t> blk_span, uint32_t masked_rsum, uint64_t file_off,
+                              std::optional<size_t> tail_avail = std::nullopt) -> bool {
     auto it = rsum_map.find(masked_rsum);
     if (it == rsum_map.end()) return false;
+    auto block_allowed = [&](size_t blk_idx) {
+      if (matched_seed_off[blk_idx]) return false;
+      if (tail_avail) {
+        if (blk_idx + 1 != num_blocks) return false;
+        uint64_t blk_len = control.length - static_cast<uint64_t>(blk_idx) * bs;
+        if (blk_len > *tail_avail) return false;
+      }
+      return true;
+    };
     bool any_unmatched = false;
     for (size_t blk_idx : it->second) {
-      if (!matched_seed_off[blk_idx]) { any_unmatched = true; break; }
+      if (block_allowed(blk_idx)) { any_unmatched = true; break; }
     }
     if (!any_unmatched) return false;
     auto digest = md4(blk_span);
     bool hit = false;
     for (size_t blk_idx : it->second) {
-      if (!matched_seed_off[blk_idx] &&
+      if (block_allowed(blk_idx) &&
           std::memcmp(digest.data(), control.blocks[blk_idx].md4_prefix.data(),
                       control.checksum_len) == 0) {
         matched_seed_off[blk_idx] = file_off;
@@ -144,7 +154,7 @@ std::optional<ZsyncDownloadReport> try_delta_download(
       std::vector<uint8_t> pad(bs, 0);
       std::memcpy(pad.data(), win.data(), avail);
       uint32_t rv = zsync_rsum(pad, control.rsum_len);
-      try_match_window(pad, rv, buf_file_off);
+      try_match_window(pad, rv, buf_file_off, avail);
       break;
     }
   }

@@ -55,7 +55,7 @@ ColumnLayout {
 
         RowLayout {
           Layout.fillWidth: true
-          spacing: Style.space(8)
+          spacing: Style.space(6)
           TextField {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
@@ -64,6 +64,13 @@ ColumnLayout {
             foreground: host.fg
             accent: host.accentCol
             onTextChanged: host.setDir = text
+          }
+          PanelActionButton {
+            iconText: "󰉋"
+            tooltipText: catalog.t("settings.chooseDir")
+            foreground: host.fg
+            hoverColor: host.accentCol
+            onClicked: host.startFilePick("dir", "", "")
           }
           TextField {
             Layout.preferredWidth: Style.space(120)
@@ -169,6 +176,24 @@ ColumnLayout {
             ToggleSwitch {
               checked: host.setWatchFolder
               onToggled: host.setWatchFolder = !host.setWatchFolder
+            }
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              elide: Text.ElideRight
+              text: catalog.t("settings.autoUpdateVerified")
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.bodySmall
+              color: host.fg
+            }
+            ToggleSwitch {
+              checked: !!host.setAutoUpdateVerified
+              onToggled: { if (host.setAutoUpdateVerified !== undefined) host.setAutoUpdateVerified = !host.setAutoUpdateVerified }
             }
           }
         }
@@ -288,7 +313,7 @@ ColumnLayout {
         Rectangle {
           Layout.fillWidth: true
           visible: !!host.verifySummary
-          implicitHeight: verSummaryLbl.implicitHeight + Style.space(14)
+          implicitHeight: verSummaryRow.implicitHeight + Style.space(12)
           radius: Style.cornerRadius
           color: (host.verifySummary && host.verifySummary.failures > 0)
             ? Util.alpha(host.urgentCol, 0.12)
@@ -298,28 +323,44 @@ ColumnLayout {
             ? Util.alpha(host.urgentCol, 0.42)
             : Util.alpha(host.accentCol, 0.35)
 
-          Text {
-            id: verSummaryLbl
+          RowLayout {
+            id: verSummaryRow
             anchors.fill: parent
-            anchors.margins: Style.space(7)
-            wrapMode: Text.WordWrap
-            text: {
-              var vs = host.verifySummary
-              if (!vs) return ""
-              if (vs.failures > 0) {
-                return catalog.t("settings.verifyDetailFail")
-                  .arg(String(vs.failures))
-                  .arg((vs.failedApps || []).join(", "))
+            anchors.margins: Style.space(6)
+            spacing: Style.space(6)
+
+            Text {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              wrapMode: Text.WordWrap
+              text: {
+                var vs = host.verifySummary
+                if (!vs) return ""
+                if (vs.failures > 0) {
+                  return catalog.t("settings.verifyDetailFail")
+                    .arg(String(vs.failures))
+                    .arg((vs.failedApps || []).join(", "))
+                    .arg(String(vs.signedCount || 0))
+                }
+                return catalog.t("settings.verifyDetailOk")
+                  .arg(String(vs.total || 0))
                   .arg(String(vs.signedCount || 0))
               }
-              return catalog.t("settings.verifyDetailOk")
-                .arg(String(vs.total || 0))
-                .arg(String(vs.signedCount || 0))
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.caption
+              color: (host.verifySummary && host.verifySummary.failures > 0) ? host.urgentCol : host.fg
             }
-            textFormat: Text.PlainText
-            font.family: host.fontFam
-            font.pixelSize: Style.font.caption
-            color: (host.verifySummary && host.verifySummary.failures > 0) ? host.urgentCol : host.fg
+
+            PanelActionButton {
+              iconText: "󰅖"
+              tooltipText: catalog.t("panel.close")
+              foreground: host.fgDim
+              onClicked: {
+                if (host.dismissVerifySummary) host.dismissVerifySummary()
+                else if (typeof Store.setVerifySummary === "function") Store.setVerifySummary(null)
+              }
+            }
           }
         }
 
@@ -415,7 +456,8 @@ ColumnLayout {
             notify_updates: host.setNotify,
             keep_backup: host.setKeepBackup,
             create_symlinks: host.setSymlinks,
-            watch_folder: host.setWatchFolder
+            watch_folder: host.setWatchFolder,
+            auto_update_verified: !!host.setAutoUpdateVerified
           }
           if (host.setClearGithubToken) payload.github_token = ""
           else if (host.setGithubToken.trim().length > 0) payload.github_token = host.setGithubToken.trim()

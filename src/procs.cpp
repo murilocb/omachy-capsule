@@ -116,43 +116,44 @@ std::optional<std::string> match_pid_to_app(
       env_buf.append(chunk, take);
     }
     ::close(fd);
-    if (env_buf.find("CAPSULE_APP_PATH=") != std::string::npos) {
-      size_t pos = 0;
-      while (pos < env_buf.size()) {
-        size_t end = env_buf.find('\0', pos);
-        std::string_view entry = (end == std::string::npos) ? std::string_view(env_buf).substr(pos)
-                                                            : std::string_view(env_buf).substr(pos, end - pos);
-        if (entry.starts_with("CAPSULE_APP_PATH=")) {
-          fs::path ap(std::string(entry.substr(17)));
-          if (auto it = by_canonical.find(ap); it != by_canonical.end()) return it->second;
-          fs::path canon = fs::canonical(ap, ec);
-          if (!ec) {
-            if (auto it = by_canonical.find(canon); it != by_canonical.end()) return it->second;
-          }
-          return std::nullopt;
-        }
-        if (end == std::string::npos) break;
-        pos = end + 1;
+    std::optional<std::string_view> appimage_val;
+    std::optional<std::string_view> capsule_path_val;
+    size_t pos = 0;
+    while (pos < env_buf.size()) {
+      size_t end = env_buf.find('\0', pos);
+      std::string_view entry = (end == std::string::npos) ? std::string_view(env_buf).substr(pos)
+                                                          : std::string_view(env_buf).substr(pos, end - pos);
+      if (entry.starts_with("APPIMAGE=") && !appimage_val) {
+        appimage_val = entry.substr(9);
+      } else if (entry.starts_with("CAPSULE_APP_PATH=") && !capsule_path_val) {
+        capsule_path_val = entry.substr(17);
       }
+      if (end == std::string::npos) break;
+      pos = end + 1;
     }
-    if (env_buf.find("APPIMAGE=") != std::string::npos) {
-      size_t pos = 0;
-      while (pos < env_buf.size()) {
-        size_t end = env_buf.find('\0', pos);
-        std::string_view entry = (end == std::string::npos) ? std::string_view(env_buf).substr(pos)
-                                                            : std::string_view(env_buf).substr(pos, end - pos);
-        if (entry.starts_with("APPIMAGE=")) {
-          saw_appimage_env = true;
-          fs::path ap(std::string(entry.substr(9)));
-          if (auto it = by_canonical.find(ap); it != by_canonical.end()) return it->second;
-          fs::path canon = fs::canonical(ap, ec);
-          if (!ec) {
-            if (auto it = by_canonical.find(canon); it != by_canonical.end()) return it->second;
-          }
-        }
-        if (end == std::string::npos) break;
-        pos = end + 1;
+
+    auto match_path_str = [&](std::string_view raw) -> std::optional<std::string> {
+      if (raw.empty()) return std::nullopt;
+      fs::path ap(raw);
+      if (auto it = by_canonical.find(ap); it != by_canonical.end()) return it->second;
+      fs::path canon = fs::canonical(ap, ec);
+      if (!ec) {
+        if (auto it = by_canonical.find(canon); it != by_canonical.end()) return it->second;
       }
+      return std::nullopt;
+    };
+
+    if (appimage_val && !appimage_val->empty() && *appimage_val != "/app.AppImage") {
+      saw_appimage_env = true;
+      return match_path_str(*appimage_val);
+    }
+    if (capsule_path_val && !capsule_path_val->empty()) {
+      saw_appimage_env = true;
+      return match_path_str(*capsule_path_val);
+    }
+    if (appimage_val && !appimage_val->empty()) {
+      saw_appimage_env = true;
+      if (auto m = match_path_str(*appimage_val); m) return m;
     }
   }
 

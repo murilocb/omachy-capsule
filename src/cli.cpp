@@ -60,7 +60,7 @@ Commands:
   list [--all] [--summary]          List integrated AppImages with live running/update status
   status [--brief]                  Show system and library status counts
   preview <FILE|REPO>               Inspect a local AppImage or GitHub/GitLab/Codeberg repo
-  search [QUERY] [--category NAME] [--limit N] [--refresh]
+  search [QUERY] [--category NAME] [--limit N] [--offset N] [--refresh]
                                     Search the AppImageHub catalog (cached locally)
   run <FILE> [--sandbox] [--no-net] [-- args...]
                                     Try a local AppImage once without integrating it
@@ -68,9 +68,10 @@ Commands:
   launch <TARGET> [--new-instance] [--action <ID>] [--delay <SECS>]
                                     Launch app, Desktop Action, or focus its Hyprland window
   quit <TARGET>                     Gracefully stop running processes for an AppImage
-  check [TARGET] [--notify]         Check for updates in parallel with ETag caching
+  check [TARGET] [--notify] [--auto-update]
+                                    Check for updates in parallel with ETag caching
   versions <TARGET> [--limit N]     List recent upstream releases for an integrated app
-  update [TARGET | --all] [--version <TAG>] [opts]
+  update [TARGET | --all] [--version <TAG>] [--verified-only] [--skip-running] [opts]
                                     Download, verify, and atomically update or switch version
   rollback <TARGET>                 Restore previous version backup atomically
   remove <TARGET> [--trash|--delete-file] [--data-dir PATH ... | --clean-data]
@@ -90,7 +91,8 @@ Commands:
   export [--output <FILE>] [--omit-env]  Export a private JSON library
   import <FILE> [--dry-run] [--merge] [--include-launch] [--install] [--allow-unverified]
                                     Review or restore a library. Launch profiles require explicit opt-in.
-  pick-file [--kind appimage|icon]  Open native desktop file picker dialog
+  pick-file [--kind appimage|icon|json|dir]
+                                    Open native desktop file or folder picker dialog
   sync [--import-legacy [--include-launch] [--allow-unverified]] [--watch]
   settings [opts]                   Inspect or edit global settings
   daemon [status|install|uninstall] [--watch]
@@ -202,13 +204,17 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     COMPREPLY=($(compgen -W "--json --version --help ${cmds}" -- "${cur}"))
     return
   fi
+  if [[ ${COMP_CWORD} -eq 2 && "${COMP_WORDS[1]}" == "--json" ]]; then
+    COMPREPLY=($(compgen -W "${cmds}" -- "${cur}"))
+    return
+  fi
   local sub="${COMP_WORDS[1]}"
   [[ "${sub}" == "--json" && ${COMP_CWORD} -ge 2 ]] && sub="${COMP_WORDS[2]}"
   case "${sub}" in
     launch|quit|check|versions|update|rollback|remove|inspect-data|extract|verify|history|source|config|set-icon|reset-icon|rename|hide|unhide)
       if [[ "${cur}" != -* ]]; then
         local ids
-        ids="$(capsule list --all 2>/dev/null | awk '{print $1}')"
+        ids="$(capsule list --all 2>/dev/null | awk 'NR==1 && $0 ~ /^No AppImages/ {exit} {print $1}')"
         COMPREPLY=($(compgen -W "${ids}" -- "${cur}"))
         return
       fi
@@ -273,7 +279,7 @@ _capsule() {
   case "$words[2]" in
     launch|quit|check|versions|update|rollback|remove|inspect-data|extract|verify|history|source|config|set-icon|reset-icon|rename|hide|unhide)
       local -a ids
-      ids=(${(f)"$(capsule list --all 2>/dev/null | awk '{print $1}')"})
+      ids=(${(f)"$(capsule list --all 2>/dev/null | awk 'NR==1 && $0 ~ /^No AppImages/ {exit} {print $1}')"})
       _describe 'app' ids
       ;;
     daemon)
@@ -284,13 +290,17 @@ _capsule() {
       ;;
   esac
 }
-compdef _capsule capsule
+if [[ "$funcstack[1]" == "_capsule" ]]; then
+  _capsule "$@"
+else
+  compdef _capsule capsule
+fi
 )ZSH";
       return {};
     }
     if (sh == "fish") {
       std::cout << R"FISH(function __capsule_apps
-  capsule list --all 2>/dev/null | awk '{print $1}'
+  capsule list --all 2>/dev/null | awk 'NR==1 && $0 ~ /^No AppImages/ {exit} {print $1}'
 end
 set -l __capsule_cmds list status preview search run integrate launch quit check versions update rollback remove inspect-data extract doctor verify history source config set-icon reset-icon rename hide unhide cleanup-backups export import sync settings daemon completions register-mime
 complete -c capsule -f -n "not __fish_seen_subcommand_from $__capsule_cmds" -a "$__capsule_cmds"
@@ -406,7 +416,15 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     return {};
   }
 
-  auto db_res = Database::open(paths.db_path());
+  bool tighten_db_mode = true;
+  if (cmd == "doctor") {
+    bool has_fix = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--fix") has_fix = true;
+    }
+    if (!has_fix) tighten_db_mode = false;
+  }
+  auto db_res = Database::open(paths.db_path(), tighten_db_mode);
   if (!db_res) return std::unexpected(db_res.error());
   Database& db = *db_res;
 
@@ -414,6 +432,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     std::string query;
     std::optional<std::string> category;
     size_t limit = 20;
+    size_t offset = 0;
     bool refresh = false;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--refresh") refresh = true;
@@ -429,7 +448,16 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         if (res.ec != std::errc{} || res.ptr != v->data() + v->size() || n == 0) {
           return std::unexpected("invalid --limit value: " + *v);
         }
-        limit = static_cast<size_t>(std::min<uint64_t>(n, 50));
+        limit = static_cast<size_t>(std::min<uint64_t>(n, 100));
+      } else if (args[i] == "--offset") {
+        auto v = need_val(args, i, args[i]);
+        if (!v) return std::unexpected(v.error());
+        uint64_t n = 0;
+        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (res.ec != std::errc{} || res.ptr != v->data() + v->size()) {
+          return std::unexpected("invalid --offset value: " + *v);
+        }
+        offset = static_cast<size_t>(std::min<uint64_t>(n, 10000));
       } else {
         if (!query.empty()) query += ' ';
         query += args[i];
@@ -437,7 +465,8 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     }
     auto entries = search_catalog(
         paths, query, limit, refresh, &db,
-        category ? std::optional<std::string_view>(*category) : std::nullopt);
+        category ? std::optional<std::string_view>(*category) : std::nullopt,
+        offset);
     if (!entries) return std::unexpected(entries.error());
     if (json) {
       Json arr = Json::array();
@@ -760,11 +789,13 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
   if (cmd == "check") {
     std::optional<std::string> target;
     bool notify = false;
+    bool auto_update = false;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--notify") notify = true;
+      else if (args[i] == "--auto-update") auto_update = true;
       else if (!target) target = args[i];
     }
-    auto res = check_updates(paths, db, target ? std::optional<std::string_view>(*target) : std::nullopt, notify);
+    auto res = check_updates(paths, db, target ? std::optional<std::string_view>(*target) : std::nullopt, notify, auto_update);
     if (!res) return std::unexpected(res.error());
     if (json) {
       Json arr = Json::array();
@@ -775,7 +806,10 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     } else {
       for (const auto& r : *res) {
         std::string badge = r.status;
-        if (r.status == "update_available") {
+        if (r.status == "auto_updated") {
+          badge = "AUTO-UPDATED -> " + r.current_version.value_or(r.available_version.value_or("latest")) +
+                  " [" + r.verification.value_or("verified") + "]";
+        } else if (r.status == "update_available") {
           badge = std::string(r.version_differs ? "DIFFERENT VERSION " : "UPDATE ") + r.current_version.value_or("?") + " -> " +
                   r.available_version.value_or("?") + " [" + r.verification.value_or("none") + "]";
         } else if (r.status == "not_modified") {
@@ -837,10 +871,12 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
   if (cmd == "update") {
     std::optional<std::string> target;
     std::optional<std::string> version_override;
-    bool all = false, allow_unverified = false;
+    bool all = false, allow_unverified = false, verified_only = false, skip_running = false;
     for (size_t i = 1; i < args.size(); ++i) {
       if (args[i] == "--all") all = true;
       else if (args[i] == "--allow-unverified") allow_unverified = true;
+      else if (args[i] == "--verified-only") verified_only = true;
+      else if (args[i] == "--skip-running") skip_running = true;
       else if (args[i] == "--version") {
         auto v = need_val(args, i, args[i]);
         if (!v) return std::unexpected(v.error());
@@ -848,6 +884,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
       } else if (!target) target = args[i];
     }
     if (all && version_override) return std::unexpected("--version cannot be combined with --all");
+    if (verified_only && allow_unverified) return std::unexpected("--verified-only cannot be combined with --allow-unverified");
 
     std::vector<std::string> targets;
     if (all) {
@@ -867,6 +904,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     }
 
     Json updated_arr = Json::array();
+    Json skipped_arr = Json::array();
     Json failures_arr = Json::array();
     std::string first_err;
     size_t ok_count = 0;
@@ -882,7 +920,9 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
               std::cerr << "[" << ev.app_id << "] " << *ev.message << "\n";
             }
           },
-          version_override ? std::optional<std::string_view>(*version_override) : std::nullopt);
+          version_override ? std::optional<std::string_view>(*version_override) : std::nullopt,
+          verified_only,
+          skip_running);
       if (res) {
         ++ok_count;
         updated_arr.push_back(res->to_json());
@@ -895,6 +935,14 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
                       << " KiB, downloaded " << (res->downloaded_bytes / 1024) << " KiB)";
           }
           std::cout << "\n";
+        }
+      } else if ((verified_only || skip_running) && res.error().starts_with("skipped: ")) {
+        Json pair = Json::array();
+        pair.push_back(t);
+        pair.push_back(res.error().substr(9));
+        skipped_arr.push_back(std::move(pair));
+        if (!json) {
+          std::cout << "Skipped " << t << ": " << res.error().substr(9) << "\n";
         }
       } else {
         if (first_err.empty()) first_err = res.error();
@@ -914,10 +962,13 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
       }
     }
 
-    if (!first_err.empty() && ok_count == 0) return std::unexpected("update failed: " + first_err);
+    if (!first_err.empty() && ok_count == 0 && skipped_arr.as_array().empty()) {
+      return std::unexpected("update failed: " + first_err);
+    }
     if (json) {
       Json out = Json::object();
       out["updated"] = std::move(updated_arr);
+      out["skipped"] = std::move(skipped_arr);
       out["failures"] = std::move(failures_arr);
       print_json_ok(out);
     }
@@ -1577,7 +1628,8 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     if (const auto* settings = bundle->find("settings"); settings && settings->is_object()) {
       Json changes = Json::object();
       for (const auto key : {"auto_check_enabled", "check_interval_minutes", "move_on_integrate",
-                             "keep_backup", "create_symlinks", "watch_folder", "notify_updates"})
+                             "keep_backup", "create_symlinks", "watch_folder", "notify_updates",
+                             "auto_update_verified"})
         if (auto value = settings->find(key)) changes[key] = *value;
       review["settings"] = std::move(changes);
     }
@@ -1653,6 +1705,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         if (auto b = sj->get_bool("create_symlinks")) s.create_symlinks = *b;
         if (auto b = sj->get_bool("watch_folder")) s.watch_folder = *b;
         if (auto b = sj->get_bool("notify_updates")) s.notify_updates = *b;
+        if (auto b = sj->get_bool("auto_update_verified")) s.auto_update_verified = *b;
         if (auto ok = db.save_settings(s); !ok) return std::unexpected(ok.error());
       }
     }
@@ -1792,6 +1845,21 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
             if (!record || !*record) return std::unexpected("app missing during import");
             if (auto ok = set_app_autostart(paths, **record, prof.autostart, prof.autostart_delay); !ok) return ok;
             if (auto ok = set_cli_symlink(paths, **record, prof.manage_symlink); !ok) return ok;
+            if (lp->get_string("custom_wm_class")) {
+              std::error_code dec;
+              if (fs::is_regular_file((*record)->desktop_path, dec)) {
+                std::ifstream din((*record)->desktop_path);
+                if (din) {
+                  std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+                  if (auto df = DesktopFile::parse(txt); df) {
+                    if (!prof.custom_wm_class.empty()) df->set("StartupWMClass", prof.custom_wm_class);
+                    else if ((*record)->wm_class && !(*record)->wm_class->empty()) df->set("StartupWMClass", *(*record)->wm_class);
+                    else df->remove_key("StartupWMClass");
+                    if (auto ok = write_desktop((*record)->desktop_path, *df, (*record)->id); !ok) return ok;
+                  }
+                }
+              }
+            }
             if (auto ok = db.upsert_app(**record); !ok) return ok;
           }
           return {};
@@ -1854,6 +1922,7 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
     bool mutated = false;
     bool tokens_mutated = false;
     bool interval_changed = false;
+    bool auto_update_changed = false;
 
     auto read_stdin_bounded = [](size_t max_bytes) -> std::string {
       std::string out;
@@ -1916,7 +1985,8 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         s.check_interval_minutes = next_interval;
         mutated = true;
       } else if (a == "--auto-check" || a == "--move-on-integrate" || a == "--keep-backup" ||
-                 a == "--create-symlinks" || a == "--watch-folder" || a == "--notify-updates") {
+                 a == "--create-symlinks" || a == "--watch-folder" || a == "--notify-updates" ||
+                 a == "--auto-update-verified") {
         auto v = need_val(args, i, a); if (!v) return std::unexpected(v.error());
         auto b = parse_bool_flag(*v); if (!b) return std::unexpected(b.error());
         if (a == "--auto-check") s.auto_check_enabled = *b;
@@ -1925,6 +1995,10 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
         else if (a == "--create-symlinks") s.create_symlinks = *b;
         else if (a == "--watch-folder") s.watch_folder = *b;
         else if (a == "--notify-updates") s.notify_updates = *b;
+        else if (a == "--auto-update-verified") {
+          if (s.auto_update_verified != *b) auto_update_changed = true;
+          s.auto_update_verified = *b;
+        }
         mutated = true;
       } else {
         return std::unexpected("unknown option for settings: " + a);
@@ -1933,10 +2007,12 @@ complete -c capsule -f -n "__fish_seen_subcommand_from completions" -a "bash zsh
 
     if (mutated) {
       if (auto ok = db.save_settings(s); !ok) return std::unexpected(ok.error());
-      if (interval_changed) {
+      if (interval_changed || auto_update_changed) {
         auto dst = systemd_daemon_status(paths, db);
         if (dst.check_timer_installed) {
-          (void)install_systemd_daemon(paths, db, dst.watch_service_installed);
+          if (auto ok = install_systemd_daemon(paths, db, dst.watch_service_installed); !ok) {
+            return std::unexpected(ok.error());
+          }
         }
       }
     }

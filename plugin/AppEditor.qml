@@ -16,9 +16,12 @@ ColumnLayout {
   visible: host.inspectorTab === "config"
   spacing: Style.space(8)
 
+  readonly property bool hasSandboxConflict: host.editSandbox && (host.editPortableHome || host.editWrapper.trim().length > 0)
+
   Connections {
     target: editorRoot.host
     function onSelectedAppIdChanged() { editorRoot.showAdvanced = false }
+    function onEditorConflictRevealChanged() { editorRoot.showAdvanced = true }
   }
 
   PanelSectionHeader {
@@ -187,6 +190,46 @@ ColumnLayout {
       ToggleSwitch {
         checked: host.editAutostart
         onToggled: host.editAutostart = !host.editAutostart
+      }
+    }
+  }
+
+  Rectangle {
+    Layout.fillWidth: true
+    visible: editorRoot.hasSandboxConflict
+    implicitHeight: conflictRow.implicitHeight + Style.space(10)
+    radius: Style.cornerRadius
+    color: Util.alpha(host.warningCol, 0.14)
+    border.width: 1
+    border.color: Util.alpha(host.warningCol, 0.45)
+
+    RowLayout {
+      id: conflictRow
+      anchors.fill: parent
+      anchors.margins: Style.space(6)
+      spacing: Style.space(6)
+
+      Text {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        wrapMode: Text.WordWrap
+        text: "󰀪 " + catalog.t(host.editPortableHome ? "editor.portableConflict" : "editor.conflict")
+        textFormat: Text.PlainText
+        font.family: host.fontFam
+        font.pixelSize: Style.font.caption
+        color: host.warningCol
+      }
+
+      Button {
+        visible: !editorRoot.showAdvanced
+        text: catalog.t("editor.advancedShow")
+        fontSize: Style.font.caption
+        horizontalPadding: Style.space(7)
+        verticalPadding: Style.space(2)
+        bordered: true
+        accent: host.warningCol
+        foreground: host.warningCol
+        onClicked: editorRoot.showAdvanced = true
       }
     }
   }

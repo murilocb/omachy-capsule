@@ -93,7 +93,7 @@ ColumnLayout {
       auto_check_enabled: "settings.autoCheck", check_interval_minutes: "settings.interval",
       watch_folder: "settings.watchFolder", notify_updates: "settings.notify",
       keep_backup: "settings.keepBackup", create_symlinks: "settings.symlinks",
-      move_on_integrate: "review.move"
+      move_on_integrate: "review.move", auto_update_verified: "settings.autoUpdateVerified"
     })
   }
 

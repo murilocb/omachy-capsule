@@ -63,8 +63,6 @@ public:
 
   std::expected<std::string, std::string> validate_url(std::string_view raw_url) const;
 
-  std::expected<std::string, std::string> resolve_redirect_url(std::string_view raw_url) const;
-
   std::expected<FetchResult, std::string> get_bytes(
       std::string_view raw_url,
       std::optional<std::string_view> etag,

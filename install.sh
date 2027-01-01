@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ID="io.github.murilocb.capsule"
 BIN_DIR="${HOME}/.local/bin"
-PLUGIN_DIR="${HOME}/.config/omarchy/plugins/${PLUGIN_ID}"
+PLUGIN_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/plugins/${PLUGIN_ID}"
 CACHE_ROOT="${XDG_CACHE_HOME:-${HOME}/.cache}/capsule"
 PLUGINS_ROOT="$(realpath -m "${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/plugins")"
 REAL_REPO_DIR="$(realpath -m "${REPO_DIR}")"

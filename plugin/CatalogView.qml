@@ -17,11 +17,37 @@ ColumnLayout {
   visible: !host.cliMissing && host.activeView === "catalog"
   spacing: Style.space(10)
 
+  function ensureSelectedVisible() {
+    if (catalogList.count > 0) catalogList.positionViewAtIndex(host.catalogSelectedIndex, ListView.Contain)
+  }
+
+  function triggerSearch(q, forceRefresh, appendMode) {
+    catalogDebounce.stop()
+    host.runCatalogSearch(q, forceRefresh, appendMode)
+  }
+
+  function triggerSelectedEntry() {
+    var arr = host.catalogResults || []
+    if (arr.length === 0) return
+    var idx = Math.max(0, Math.min(arr.length - 1, host.catalogSelectedIndex))
+    var entry = arr[idx]
+    if (!entry || !entry.repo) return
+    var inst = host.findInstalledCatalogApp(entry.kind, entry.repo)
+    if (inst) {
+      host.showAppInLibrary(inst)
+      return
+    }
+    var svc = host.service ? host.service() : Store.service()
+    if (svc && !host.catalogInstall) {
+      svc.installFromCatalog(String(entry.kind || "github") + ":" + String(entry.repo), entry.name || entry.repo)
+    }
+  }
+
   Timer {
     id: catalogDebounce
     interval: 250
     repeat: false
-    onTriggered: host.runCatalogSearch(host.catalogQuery, false)
+    onTriggered: catalogPage.triggerSearch(host.catalogQuery, false, false)
   }
 
   RowLayout {
@@ -72,7 +98,7 @@ ColumnLayout {
       foreground: host.catalogLoading ? host.accentCol : host.fg
       hoverColor: host.accentCol
       enabled: !host.catalogLoading
-      onClicked: host.runCatalogSearch(host.catalogQuery, true)
+      onClicked: catalogPage.triggerSearch(host.catalogQuery, true, false)
     }
   }
 
@@ -99,8 +125,7 @@ ColumnLayout {
         foreground: host.fgDim
         onClicked: {
           host.catalogQuery = ""
-          catalogDebounce.stop()
-          host.runCatalogSearch("", false)
+          catalogPage.triggerSearch("", false, false)
           catalogSearchField.forceActiveFocus()
         }
       }
@@ -112,14 +137,39 @@ ColumnLayout {
         } else {
           catalogDebounce.stop()
           if (trimmed.length === 0 && host.catalogCategory === "") {
-            host.catalogResults = []
-            host.catalogLoaded = false
+            host.runCatalogSearch("", false, false)
           }
         }
       }
+      Keys.onDownPressed: {
+        var arr = host.catalogResults || []
+        if (arr.length > 0) {
+          host.catalogSelectedIndex = Math.min(arr.length - 1, host.catalogSelectedIndex + 1)
+          catalogPage.ensureSelectedVisible()
+        }
+      }
+      Keys.onUpPressed: {
+        var arr = host.catalogResults || []
+        if (arr.length > 0) {
+          host.catalogSelectedIndex = Math.max(0, host.catalogSelectedIndex - 1)
+          catalogPage.ensureSelectedVisible()
+        }
+      }
+      Keys.onPressed: function(ev) {
+        if (ev.key !== Qt.Key_PageDown && ev.key !== Qt.Key_PageUp) return
+        if (catalogList.count === 0) return
+        var delta = ev.key === Qt.Key_PageDown ? catalogList.pageSize : -catalogList.pageSize
+        host.catalogSelectedIndex = Math.max(0, Math.min(catalogList.count - 1, host.catalogSelectedIndex + delta))
+        catalogPage.ensureSelectedVisible()
+        ev.accepted = true
+      }
       onAccepted: {
-        catalogDebounce.stop()
-        host.runCatalogSearch(text, false)
+        var trimmed = text.trim()
+        if (trimmed !== host.catalogLoadedQuery || !host.catalogLoaded || (host.catalogResults || []).length === 0) {
+          catalogPage.triggerSearch(text, false, false)
+        } else if (!host.catalogLoading) {
+          catalogPage.triggerSelectedEntry()
+        }
       }
     }
 
@@ -130,10 +180,7 @@ ColumnLayout {
       fontSize: Style.font.bodySmall
       bordered: true
       enabled: !host.catalogLoading
-      onClicked: {
-        catalogDebounce.stop()
-        host.runCatalogSearch(host.catalogQuery, false)
-      }
+      onClicked: catalogPage.triggerSearch(host.catalogQuery, false, false)
     }
   }
 
@@ -163,8 +210,91 @@ ColumnLayout {
         accent: host.accentCol
         onClicked: {
           host.catalogCategory = (host.catalogCategory === modelData && modelData !== "") ? "" : modelData
-          catalogDebounce.stop()
-          host.runCatalogSearch(host.catalogQuery, false)
+          catalogPage.triggerSearch(host.catalogQuery, false, false)
+        }
+      }
+    }
+  }
+
+  Rectangle {
+    Layout.fillWidth: true
+    visible: host.catalogInstall !== null
+    implicitHeight: catProgCol.implicitHeight + Style.space(14)
+    radius: Style.cornerRadius
+    color: Util.alpha(host.accentCol, 0.10)
+    border.width: 1
+    border.color: Util.alpha(host.accentCol, 0.40)
+
+    ColumnLayout {
+      id: catProgCol
+      anchors.fill: parent
+      anchors.margins: Style.space(7)
+      spacing: Style.space(4)
+
+      RowLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(6)
+        Text {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          elide: Text.ElideRight
+          text: host.catalogInstall
+            ? (host.catalogInstall.message || catalog.t("catalog.installing").arg(host.catalogInstall.name || ""))
+            : ""
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          font.weight: Font.DemiBold
+          color: host.accentCol
+        }
+        Text {
+          visible: host.catalogInstall && (host.catalogInstall.speedBps || 0) > 0
+          text: {
+            if (!host.catalogInstall) return ""
+            var spd = Store.formatSpeed(host.catalogInstall.speedBps)
+            var eta = Store.formatEta(host.catalogInstall.etaSeconds)
+            return eta ? (spd + " · " + eta) : spd
+          }
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        Text {
+          text: host.catalogInstall ? (String(host.catalogInstall.percent || 0) + "%") : ""
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        PanelActionButton {
+          iconText: "󰅖"
+          tooltipText: catalog.t("catalog.cancelInstall")
+          foreground: host.urgentCol
+          onClicked: {
+            var svc = host.service ? host.service() : Store.service()
+            if (svc) svc.cancelCatalogInstall()
+          }
+        }
+      }
+
+      Rectangle {
+        Layout.fillWidth: true
+        height: Style.space(4)
+        radius: height / 2
+        color: Util.alpha(host.fg, 0.12)
+
+        Rectangle {
+          height: parent.height
+          radius: parent.radius
+          color: host.accentCol
+          width: parent.width * Math.max(0.04, Math.min(1.0, (host.catalogInstall ? (host.catalogInstall.percent || 0) : 0) / 100.0))
+          Behavior on width {
+            NumberAnimation {
+              duration: Style.duration(140)
+              easing.type: Easing.OutCubic
+            }
+          }
         }
       }
     }
@@ -219,7 +349,7 @@ ColumnLayout {
         Layout.maximumWidth: parent.width
         spacing: Style.space(6)
         Repeater {
-          model: ["Obsidian", "Blender", "Krita", "FreeCAD", "Godot", "Audacity"]
+          model: ["Obsidian", "KeePassXC", "Bitwarden", "Joplin", "Audacity", "Heroic"]
           delegate: Button {
             required property string modelData
             text: modelData
@@ -230,7 +360,7 @@ ColumnLayout {
             accent: host.accentCol
             onClicked: {
               host.catalogQuery = modelData
-              host.runCatalogSearch(modelData, false)
+              catalogPage.triggerSearch(modelData, false, false)
             }
           }
         }
@@ -271,7 +401,7 @@ ColumnLayout {
         onClicked: {
           host.catalogQuery = ""
           host.catalogCategory = ""
-          host.runCatalogSearch("", false)
+          catalogPage.triggerSearch("", false, false)
           catalogSearchField.forceActiveFocus()
         }
       }
@@ -285,12 +415,38 @@ ColumnLayout {
       boundsBehavior: Flickable.StopAtBounds
       spacing: Style.space(6)
       model: host.catalogResults || []
+      readonly property int pageSize: Math.max(1, Math.floor(height * count / Math.max(1, contentHeight)))
       readonly property real scrollOffset: contentY - originY
 
-      delegate: Rectangle {
+      footer: Item {
+        width: catalogList.width - (catalogListWrap.hasOverflow ? Style.space(8) : 0)
+        height: host.catalogHasMore ? (loadMoreBtn.implicitHeight + Style.space(14)) : 0
+        visible: host.catalogHasMore
+
+        Button {
+          id: loadMoreBtn
+          anchors.centerIn: parent
+          iconText: "󰅀"
+          iconSize: Style.font.caption
+          text: host.catalogLoading ? catalog.t("catalog.loadingMore") : catalog.t("catalog.loadMore")
+          fontSize: Style.font.caption
+          horizontalPadding: Style.space(14)
+          verticalPadding: Style.space(5)
+          bordered: true
+          enabled: !host.catalogLoading
+          onClicked: catalogPage.triggerSearch(host.catalogLoadedQuery, false, true)
+        }
+      }
+
+      delegate: CursorSurface {
         id: catCard
         required property var modelData
-        readonly property bool alreadyInstalled: host.isCatalogRepoInstalled(modelData.kind, modelData.repo)
+        required property int index
+        readonly property bool isSelected: host.catalogSelectedIndex === index
+        readonly property var installedApp: host.findInstalledCatalogApp(modelData.kind, modelData.repo)
+        readonly property bool alreadyInstalled: installedApp !== null
+        readonly property string installSpec: String(modelData.kind || "github") + ":" + String(modelData.repo || "")
+        readonly property bool installingThis: !!host.catalogInstall && host.catalogInstall.spec === installSpec
         readonly property string projectUrl: {
           var hp = String(modelData.homepage || "").trim()
           if (/^https:\/\//i.test(hp)) return hp
@@ -299,16 +455,25 @@ ColumnLayout {
 
         width: catalogList.width - (catalogListWrap.hasOverflow ? Style.space(8) : 0)
         implicitHeight: catRow.implicitHeight + Style.space(14)
-        radius: Style.cornerRadius
-        color: host.subtleFill
-        border.width: 1
-        border.color: host.borderHairline
+        hasCursor: catMouse.containsMouse
+        current: isSelected
+        bordered: true
+        foreground: host.fg
+        accent: host.accentCol
+
+        MouseArea {
+          id: catMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: host.catalogSelectedIndex = catCard.index
+        }
 
         RowLayout {
           id: catRow
           anchors.fill: parent
           anchors.margins: Style.space(8)
-          spacing: Style.space(10)
+          spacing: Style.space(8)
 
           ColumnLayout {
             Layout.fillWidth: true
@@ -396,17 +561,49 @@ ColumnLayout {
             }
           }
 
+          PanelActionButton {
+            visible: !catCard.alreadyInstalled
+            iconText: "󰍉"
+            tooltipText: catalog.t("catalog.inspect")
+            foreground: host.fgDim
+            hoverColor: host.accentCol
+            onClicked: host.selectCatalogEntry(modelData)
+          }
+
           Button {
-            iconText: "󰐕"
+            visible: catCard.alreadyInstalled
+            iconText: "󰀻"
             iconSize: Style.font.caption
-            text: catalog.t("catalog.inspect")
+            text: catalog.t("catalog.showInLibrary")
             fontSize: Style.font.caption
             horizontalPadding: Style.space(9)
             verticalPadding: Style.space(4)
             bordered: true
             accent: host.accentCol
+            foreground: host.fg
+            onClicked: host.showAppInLibrary(catCard.installedApp)
+          }
+
+          Button {
+            visible: !catCard.alreadyInstalled
+            iconText: "󰇚"
+            iconSize: Style.font.caption
+            text: catCard.installingThis
+              ? (String((host.catalogInstall && host.catalogInstall.percent) || 0) + "%")
+              : catalog.t("catalog.install")
+            fontSize: Style.font.caption
+            horizontalPadding: Style.space(9)
+            verticalPadding: Style.space(4)
+            bordered: true
+            selected: !catCard.installingThis
+            enabled: !host.catalogInstall
+            accent: host.accentCol
             foreground: host.accentCol
-            onClicked: host.selectCatalogEntry(modelData)
+            onClicked: {
+              host.catalogSelectedIndex = catCard.index
+              var svc = host.service ? host.service() : Store.service()
+              if (svc) svc.installFromCatalog(catCard.installSpec, modelData.name || modelData.repo)
+            }
           }
         }
       }

@@ -148,6 +148,7 @@ struct Settings {
   bool create_symlinks = true;
   bool watch_folder = true;
   bool notify_updates = true;
+  bool auto_update_verified = false;
 
   static Settings defaults(const Paths& paths);
   fs::path resolved_appimages_dir(const Paths& paths) const;
@@ -203,7 +204,7 @@ public:
   Database(Database&& other) noexcept;
   Database& operator=(Database&& other) noexcept;
 
-  static std::expected<Database, std::string> open(const fs::path& path);
+  static std::expected<Database, std::string> open(const fs::path& path, bool tighten_mode = true);
 
   std::expected<void, std::string> upsert_app(const AppRecord& app);
   std::expected<LibraryCounts, std::string> library_counts() const;
@@ -224,7 +225,8 @@ public:
   std::expected<std::vector<CatalogRow>, std::string> search_catalog_index(
       std::string_view query,
       size_t limit,
-      std::optional<std::string_view> category = std::nullopt) const;
+      std::optional<std::string_view> category = std::nullopt,
+      size_t offset = 0) const;
 
   std::expected<void, std::string> record_update_history(const UpdateHistoryEntry& entry);
   std::expected<std::vector<UpdateHistoryEntry>, std::string> list_update_history(

@@ -243,6 +243,15 @@ std::optional<std::string_view> DesktopFile::get(std::string_view key) const {
 void DesktopFile::set(std::string_view key, std::string_view value) {
   std::string kc = sanitize_desktop_key(key);
   std::string vc = sanitize_desktop_value(value);
+  bool seen_entry_group = false;
+  std::erase_if(groups, [&](const DesktopGroup& g) {
+    if (g.name != "Desktop Entry") return false;
+    if (!seen_entry_group) {
+      seen_entry_group = true;
+      return false;
+    }
+    return true;
+  });
   DesktopGroup* target = nullptr;
   for (auto& g : groups) {
     if (g.name == "Desktop Entry") {
@@ -254,13 +263,21 @@ void DesktopFile::set(std::string_view key, std::string_view value) {
     groups.push_back(DesktopGroup{"Desktop Entry", {}});
     target = &groups.back();
   }
-  for (auto& line : target->entries) {
+  bool replaced = false;
+  std::erase_if(target->entries, [&](DesktopLine& line) {
     if (line.kind == DesktopLine::Kind::KeyValue && line.key == kc) {
-      line.value = std::move(vc);
-      return;
+      if (!replaced) {
+        line.value = vc;
+        replaced = true;
+        return false;
+      }
+      return true;
     }
+    return false;
+  });
+  if (!replaced) {
+    target->entries.push_back({DesktopLine::Kind::KeyValue, std::move(kc), std::move(vc)});
   }
-  target->entries.push_back({DesktopLine::Kind::KeyValue, std::move(kc), std::move(vc)});
 }
 
 void DesktopFile::remove_key(std::string_view key) {
@@ -303,6 +320,15 @@ void DesktopFile::rewrite_for_capsule(const fs::path& capsule_bin,
                                       const fs::path& appimage_path,
                                       const std::optional<fs::path>& icon_path,
                                       std::optional<std::string_view> display_name) {
+  bool seen_entry_group = false;
+  std::erase_if(groups, [&](const DesktopGroup& g) {
+    if (g.name != "Desktop Entry") return false;
+    if (!seen_entry_group) {
+      seen_entry_group = true;
+      return false;
+    }
+    return true;
+  });
   std::string orig_exec(get("Exec").value_or(""));
   auto field_code = extract_field_code(orig_exec);
 

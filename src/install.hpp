@@ -26,7 +26,9 @@ public:
   AppLock(AppLock&& other) noexcept;
   AppLock& operator=(AppLock&& other) noexcept;
 
-  static std::expected<AppLock, std::string> acquire(const Paths& paths, std::string_view app_id);
+  static std::expected<AppLock, std::string> acquire(const Paths& paths,
+                                                     std::string_view app_id,
+                                                     bool tighten_modes = true);
 
 private:
   int fd_ = -1;

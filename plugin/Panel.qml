@@ -48,7 +48,7 @@ Panel {
   property bool cliMissing: false
   property bool cliBuilding: false
   property string cliVersion: ""
-  property string expectedVersion: "0.9.2"
+  property string expectedVersion: "0.9.3"
   property string noticeText: ""
   property string errorText: ""
 
@@ -81,14 +81,25 @@ Panel {
   property bool previewLoading: false
   property string catalogQuery: ""
   property string catalogCategory: ""
+  property string catalogLoadedQuery: ""
+  property string activeCatalogQuery: ""
+  property int catalogSearchSeq: 0
+  property int activeCatalogSeq: 0
   property string pendingCatalogQuery: ""
   property bool pendingCatalogPending: false
   property bool pendingCatalogRefresh: false
+  property bool pendingCatalogAppend: false
   property bool catalogLoaded: false
   property var catalogResults: []
+  property bool catalogHasMore: false
+  property bool catalogAppendMode: false
+  property bool catalogRefreshOnly: false
   property bool catalogLoading: false
   property string catalogStdout: ""
+  property int catalogSelectedIndex: 0
+  property var catalogInstall: null
   property var verifySummary: null
+  property int editorConflictReveal: 0
 
   // File picker process state
   property string pickStdout: ""
@@ -104,6 +115,7 @@ Panel {
   property bool setKeepBackup: true
   property bool setSymlinks: true
   property bool setWatchFolder: true
+  property bool setAutoUpdateVerified: false
   property bool setHasGithubToken: false
   property string setGithubToken: ""
   property bool setClearGithubToken: false
@@ -320,8 +332,17 @@ Panel {
     cliMissing = !!Store.data.cliMissing
     cliBuilding = !!Store.data.cliBuilding
     cliVersion = Store.data.cliVersion || ""
-    expectedVersion = Store.data.expectedVersion || "0.9.2"
+    expectedVersion = Store.data.expectedVersion || "0.9.3"
     verifySummary = Store.data.verifySummary || null
+    catalogInstall = Store.data.catalogInstall || null
+    if (Store.data.unverifiedInstallSpec) {
+      var unvSpec = Store.data.unverifiedInstallSpec
+      if (typeof Store.setUnverifiedInstallSpec === "function") Store.setUnverifiedInstallSpec("")
+      addSourceInput = unvSpec
+      previewData = null
+      openView("add")
+      runPreview(unvSpec)
+    }
     if (noticeText !== Store.data.notice) {
       noticeText = Store.data.notice || ""
       if (noticeText) noticeClearTimer.restart()
@@ -339,6 +360,7 @@ Panel {
     setKeepBackup = s.keep_backup !== false
     setSymlinks = s.create_symlinks !== false
     setWatchFolder = s.watch_folder !== false
+    setAutoUpdateVerified = !!s.auto_update_verified
     setHasGithubToken = !!s.has_github_token
     setGithubToken = ""
     setClearGithubToken = false
@@ -435,8 +457,14 @@ Panel {
       console.warn("Capsule: service unavailable for saveEditor")
       return Store.setError(strings.t("service.requireCli"))
     }
-    if (editSandbox && editWrapper.trim()) return Store.setError(strings.t("editor.conflict"))
-    if (editSandbox && editPortableHome) return Store.setError(strings.t("editor.portableConflict"))
+    if (editSandbox && editWrapper.trim()) {
+      editorConflictReveal += 1
+      return Store.setError(strings.t("editor.conflict"))
+    }
+    if (editSandbox && editPortableHome) {
+      editorConflictReveal += 1
+      return Store.setError(strings.t("editor.portableConflict"))
+    }
     if (!Store.parseEnvText(editEnvText)) return Store.setError(strings.t("editor.badEnv"))
     var trimmedName = editDisplayName.trim()
     if (trimmedName !== editOrigCustomName) {
@@ -485,33 +513,65 @@ Panel {
     if (app) review.begin("cleanup", app.id, app.name || app.id)
   }
 
+  function restoreViewFocus(viewName) {
+    var targetView = viewName || activeView
+    Qt.callLater(function() {
+      if (cliMissing) { contentRoot.forceActiveFocus(); return }
+      if (targetView === "catalog") {
+        if (catalogView.searchInput) catalogView.searchInput.forceActiveFocus()
+        else contentRoot.forceActiveFocus()
+      } else if (targetView === "add") {
+        if (addView.sourceInput) addView.sourceInput.forceActiveFocus()
+        else contentRoot.forceActiveFocus()
+      } else if (targetView === "library") {
+        if (items.length > 0 && libraryView.searchInput) libraryView.searchInput.forceActiveFocus()
+        else contentRoot.forceActiveFocus()
+      } else {
+        contentRoot.forceActiveFocus()
+      }
+    })
+  }
+
+  onInspectorTabChanged: {
+    if (inspectorTab === "overview" && activeView === "library") restoreViewFocus("library")
+  }
+
   function openView(viewName) {
     activeView = viewName
     if (viewName === "settings") {
       loadSettingsForm()
-    } else if (viewName === "catalog") {
-      Qt.callLater(function() { if (catalogView.searchInput) catalogView.searchInput.forceActiveFocus() })
-    } else if (viewName === "add") {
-      Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
-    } else if (viewName === "library") {
-      Qt.callLater(function() { if (libraryView.searchInput) libraryView.searchInput.forceActiveFocus() })
     }
+    restoreViewFocus(viewName)
   }
 
-  function isCatalogRepoInstalled(kind, repo) {
+  function findInstalledCatalogApp(kind, repo) {
     var targetRepo = String(repo || "").trim().toLowerCase()
     var targetKind = String(kind || "github").trim().toLowerCase()
-    if (!targetRepo) return false
+    if (!targetRepo) return null
     var arr = items || []
     for (var i = 0; i < arr.length; i++) {
       var src = arr[i] && arr[i].update_source
       if (!src || !src.repo) continue
       if (String(src.kind || "").toLowerCase() === targetKind &&
           String(src.repo).trim().toLowerCase() === targetRepo) {
-        return true
+        return arr[i]
       }
     }
-    return false
+    return null
+  }
+
+  function showAppInLibrary(app) {
+    if (!app || !app.id) return
+    filterQuery = ""
+    activeFilter = app.hidden ? "hidden" : "all"
+    selectedAppId = app.id
+    inspectorTab = "overview"
+    restoreSelectionById()
+    openView("library")
+  }
+
+  function dismissVerifySummary() {
+    if (typeof Store.setVerifySummary === "function") Store.setVerifySummary(null)
   }
 
   function selectCatalogEntry(entry) {
@@ -560,7 +620,7 @@ Panel {
     pickTargetAppId = appId || ""
     pickTargetAppName = appName || ""
     pickingFile = true
-    var kind = mode === "icon" ? "icon" : (mode === "import" ? "json" : "appimage")
+    var kind = mode === "dir" ? "dir" : (mode === "icon" ? "icon" : (mode === "import" ? "json" : "appimage"))
     pickProc.command = [capsuleBin, "--json", "pick-file", "--kind", kind]
     pickProc.running = true
   }
@@ -588,30 +648,52 @@ Panel {
     previewProc.running = true
   }
 
-  function runCatalogSearch(query, forceRefresh) {
+  function runCatalogSearch(query, forceRefresh, appendMode) {
     var trimmed = String(query || "").trim()
+    var append = !!appendMode
     if (cliMissing || cliOutdated) return
-    if (trimmed.length === 0 && catalogCategory === "" && !forceRefresh) {
+    if (!append && trimmed.length === 0 && catalogCategory === "" && !forceRefresh) {
+      catalogSearchSeq += 1
+      pendingCatalogPending = false
+      pendingCatalogQuery = ""
+      pendingCatalogRefresh = false
+      pendingCatalogAppend = false
+      catalogLoadedQuery = ""
       catalogResults = []
       catalogLoaded = false
+      catalogHasMore = false
+      catalogSelectedIndex = 0
       return
     }
     if (catalogSearchProc.running) {
       pendingCatalogPending = true
       pendingCatalogQuery = trimmed
       pendingCatalogRefresh = !!forceRefresh
+      pendingCatalogAppend = append
       return
     }
+    catalogSearchSeq += 1
+    activeCatalogSeq = catalogSearchSeq
+    activeCatalogQuery = trimmed
     pendingCatalogPending = false
     pendingCatalogQuery = ""
     pendingCatalogRefresh = false
+    pendingCatalogAppend = false
     catalogStdout = ""
     catalogLoading = true
+    catalogAppendMode = append
+    catalogRefreshOnly = (!append && trimmed.length === 0 && catalogCategory === "" && !!forceRefresh)
     var args = [capsuleBin, "--json", "search"]
-    if (trimmed.length > 0) args.push(trimmed)
-    if (catalogCategory !== "") args.push("--category", catalogCategory)
-    if (forceRefresh) args.push("--refresh")
-    args.push("--limit", "30")
+    if (catalogRefreshOnly) {
+      args.push("--refresh", "--limit", "1")
+    } else {
+      if (trimmed.length > 0) args.push(trimmed)
+      if (catalogCategory !== "") args.push("--category", catalogCategory)
+      if (forceRefresh) args.push("--refresh")
+      var offset = append ? (catalogResults ? catalogResults.length : 0) : 0
+      args.push("--limit", "31")
+      if (offset > 0) args.push("--offset", String(offset))
+    }
     catalogSearchProc.command = args
     catalogSearchProc.running = true
   }
@@ -632,13 +714,7 @@ Panel {
       syncFromStore()
       requestRefresh()
       confirmRemoveId = ""
-      if (activeView === "library") {
-        Qt.callLater(function() { if (libraryView.searchInput) libraryView.searchInput.forceActiveFocus() })
-      } else if (activeView === "catalog") {
-        Qt.callLater(function() { if (catalogView.searchInput) catalogView.searchInput.forceActiveFocus() })
-      } else if (activeView === "add") {
-        Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
-      }
+      restoreViewFocus(activeView)
     } else {
       pickingFile = false
       confirmRemoveId = ""
@@ -652,11 +728,13 @@ Panel {
     }
     onExited: function(code) {
       root.pickingFile = false
-      if (root.opened && root.activeView === "add") {
-        Qt.callLater(function() { if (addView.sourceInput) addView.sourceInput.forceActiveFocus() })
-      }
-      if (code !== 0) return
+      if (root.opened) root.restoreViewFocus(root.activeView)
       var env = Store.parseEnvelope(root.pickStdout)
+      root.pickStdout = ""
+      if (code !== 0) {
+        if (env.error) Store.setError(env.error)
+        return
+      }
       if (!env.ok || !env.data || !env.data.path) return
       var chosen = String(env.data.path)
       if (root.pickTargetMode === "add") {
@@ -668,6 +746,9 @@ Panel {
         if (svc) svc.setCustomIcon(root.pickTargetAppId, root.pickTargetAppName, chosen)
       } else if (root.pickTargetMode === "import") {
         review.begin("import", chosen, chosen)
+      } else if (root.pickTargetMode === "dir") {
+        root.setDir = chosen
+        root.activeView = "settings"
       }
     }
   }
@@ -703,22 +784,59 @@ Panel {
     }
     onExited: function(code) {
       root.catalogLoading = false
-      root.catalogLoaded = true
+      var stale = root.activeCatalogSeq !== root.catalogSearchSeq
+      var finishedQuery = root.activeCatalogQuery
+      var wasAppend = root.catalogAppendMode
+      var wasRefreshOnly = root.catalogRefreshOnly
+      root.catalogAppendMode = false
+      root.catalogRefreshOnly = false
       var env = Store.parseEnvelope(root.catalogStdout)
       root.catalogStdout = ""
-      if (code === 0 && env.ok && Array.isArray(env.data)) {
-        root.catalogResults = env.data
-      } else {
-        root.catalogResults = []
-        Store.setError(env.error || strings.t("integrate.searchFailed"))
+      if (!stale) {
+        if (wasRefreshOnly) {
+          if (code === 0 && env.ok) {
+            root.catalogLoadedQuery = ""
+            root.catalogResults = []
+            root.catalogLoaded = false
+            root.catalogHasMore = false
+            root.catalogSelectedIndex = 0
+            Store.setNotice(strings.t("catalog.refreshed"))
+          } else {
+            Store.setError(env.error || strings.t("integrate.searchFailed"))
+          }
+        } else if (code === 0 && env.ok && Array.isArray(env.data)) {
+          root.catalogLoaded = true
+          root.catalogLoadedQuery = finishedQuery
+          var page = env.data
+          var hasMore = page.length > 30
+          if (hasMore) page = page.slice(0, 30)
+          root.catalogHasMore = hasMore
+          if (wasAppend) {
+            root.catalogResults = (root.catalogResults || []).concat(page)
+          } else {
+            root.catalogResults = page
+            root.catalogSelectedIndex = 0
+          }
+        } else {
+          if (!wasAppend) {
+            root.catalogLoaded = true
+            root.catalogLoadedQuery = finishedQuery
+            root.catalogResults = []
+            root.catalogHasMore = false
+            root.catalogSelectedIndex = 0
+          }
+          Store.setError(env.error || strings.t("integrate.searchFailed"))
+        }
       }
       if (root.pendingCatalogPending) {
         var nextQ = root.pendingCatalogQuery
         var nextRef = root.pendingCatalogRefresh
+        var nextApp = root.pendingCatalogAppend
         root.pendingCatalogPending = false
         root.pendingCatalogQuery = ""
         root.pendingCatalogRefresh = false
-        root.runCatalogSearch(nextQ, nextRef)
+        root.pendingCatalogAppend = false
+        root.runCatalogSearch(nextQ, nextRef, nextApp)
       }
     }
   }
@@ -823,9 +941,13 @@ Panel {
     yielding: root.pinned
     centerOnBar: false
     padding: Style.spacing.panelPadding
-    focusTarget: root.activeView === "catalog"
-      ? catalogView.searchInput
-      : (root.activeView === "add" ? addView.sourceInput : (root.activeView === "library" ? libraryView.searchInput : contentRoot))
+    focusTarget: root.cliMissing
+      ? contentRoot
+      : (root.activeView === "catalog"
+        ? catalogView.searchInput
+        : (root.activeView === "add"
+          ? addView.sourceInput
+          : (root.activeView === "library" && root.items.length > 0 ? libraryView.searchInput : contentRoot)))
     contentWidth: panel.fittedContentWidth(Style.space(780))
     contentHeight: panel.fittedContentHeight(Style.space(550))
 
@@ -833,6 +955,7 @@ Panel {
       id: contentRoot
       anchors.fill: parent
       clip: true
+      focus: true
 
       DropArea {
         anchors.fill: parent
@@ -873,6 +996,23 @@ Panel {
               root.loadConfigFormFor(root.selectedApp)
               root.inspectorTab = "config"
             }
+            ev.accepted = true
+            return
+          }
+          if (ev.key === Qt.Key_U) {
+            var usvc = Store.service()
+            if (usvc) {
+              if ((ev.modifiers & Qt.ShiftModifier) !== 0) {
+                if (root.bulkUpdateCount > 0) usvc.updateAll()
+              } else if (root.activeView === "library" && root.selectedApp && root.selectedApp.update_available && !root.selectedJob) {
+                usvc.queueUpdate(root.selectedApp.id, false)
+              }
+            }
+            ev.accepted = true
+            return
+          }
+          if (ev.key === Qt.Key_S && root.activeView === "library" && root.inspectorTab === "config" && root.selectedApp) {
+            root.saveEditor(root.selectedApp)
             ev.accepted = true
             return
           }

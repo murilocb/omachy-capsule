@@ -503,49 +503,6 @@ std::expected<std::string, std::string> HttpClient::validate_url(std::string_vie
   return validate_url_policy(raw_url, allow_local_http_);
 }
 
-std::expected<std::string, std::string> HttpClient::resolve_redirect_url(std::string_view raw_url) const {
-  auto valid = validate_and_resolve_url(raw_url, allow_local_http_);
-  if (!valid) return std::unexpected(valid.error());
-  ValidatedUrl current = std::move(*valid);
-
-  for (int hop = 0; hop <= kMaxRedirects; ++hop) {
-    if (is_net_cancelled()) return std::unexpected("cancelled by user");
-    CURL* h = static_cast<CURL*>(acquire_easy_handle());
-    if (!h) return std::unexpected("curl_easy_init failed");
-
-    HeaderState headers;
-    std::vector<uint8_t> body;
-    BufWriteState wst{&body, 0, false};
-    SlistGuard resolve_list;
-    if (!current.resolve_entry.empty()) resolve_list.append(current.resolve_entry);
-
-    bool allow_local = allow_local_http_;
-    apply_common_curl_opts(h, allow_local, current.normalized, resolve_list);
-    curl_easy_setopt(h, CURLOPT_NOBODY, 1L);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, 20L);
-    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(h, CURLOPT_HEADERDATA, &headers);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, buf_write_cb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, &wst);
-
-    CURLcode res = curl_easy_perform(h);
-    if (res == CURLE_ABORTED_BY_CALLBACK || is_net_cancelled()) return std::unexpected("cancelled by user");
-    if (res != CURLE_OK) return current.normalized;
-    long status = 0;
-    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
-    if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && headers.location) {
-      auto next = resolve_relative_url(current.normalized, *headers.location);
-      if (!next) return std::unexpected(next.error());
-      auto next_ok = validate_and_resolve_url(*next, allow_local_http_);
-      if (!next_ok) return std::unexpected(next_ok.error());
-      current = std::move(*next_ok);
-      continue;
-    }
-    return current.normalized;
-  }
-  return std::unexpected("too many redirects resolving " + std::string(raw_url));
-}
-
 std::expected<FetchResult, std::string> HttpClient::get_bytes(
     std::string_view raw_url,
     std::optional<std::string_view> etag,
@@ -895,14 +852,18 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
       }
 
       written_total = wst.written;
-      if (wst.total_expected > 0) total_expected = wst.total_expected;
-      if (!resuming) {
+      if (!resuming || status == 200) {
+        total_expected = wst.total_expected;
+        final_etag.reset();
+        resume_validator.reset();
         if (headers.etag) {
           final_etag = headers.etag;
           resume_validator = headers.etag;
         } else if (headers.last_modified) {
           resume_validator = headers.last_modified;
         }
+      } else if (wst.total_expected > 0) {
+        total_expected = wst.total_expected;
       }
 
       if (wst.exceeded) return std::unexpected("download exceeded maximum byte limit");
@@ -974,13 +935,14 @@ TokenStore load_stored_tokens(const Paths& paths) {
   std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   auto parsed = Json::parse(raw);
   if (!parsed || !parsed->is_object()) return out;
+  constexpr std::string_view kBadTokenChars("\r\n\0", 3);
   if (auto gh = parsed->get_string("github"); gh) {
     std::string t = trim_ascii(*gh);
-    if (!t.empty() && t.find_first_of("\r\n\0") == std::string::npos) out.github = std::move(t);
+    if (!t.empty() && t.find_first_of(kBadTokenChars) == std::string::npos) out.github = std::move(t);
   }
   if (auto gl = parsed->get_string("gitlab"); gl) {
     std::string t = trim_ascii(*gl);
-    if (!t.empty() && t.find_first_of("\r\n\0") == std::string::npos) out.gitlab = std::move(t);
+    if (!t.empty() && t.find_first_of(kBadTokenChars) == std::string::npos) out.gitlab = std::move(t);
   }
   return out;
 }
@@ -990,7 +952,7 @@ std::expected<void, std::string> save_stored_tokens(const Paths& paths, const To
     if (!raw) return std::optional<std::string>{std::nullopt};
     std::string t = trim_ascii(*raw);
     if (t.empty()) return std::optional<std::string>{std::nullopt};
-    if (t.find_first_of("\r\n\0") != std::string::npos) {
+    if (t.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
       return std::unexpected("token contains invalid control characters");
     }
     return std::optional<std::string>{std::move(t)};

@@ -26,10 +26,17 @@ Item {
   property string watchedFolder: ""
   property bool noBackup: false
   property bool updateCancelled: false
+  property bool updateSkipped: false
   property bool updateErrorSeen: false
   property string updateStderrTail: ""
   property string updateBatchError: ""
   property string actionBatchError: ""
+  property bool checkWasAuto: false
+  property string catalogInstallSpec: ""
+  property string catalogInstallName: ""
+  property bool catalogInstallCancelled: false
+  property string catalogInstallStdout: ""
+  property string catalogInstallStderrTail: ""
   property var shell: null
   property var manifest: null
   onManifestChanged: {
@@ -50,7 +57,6 @@ Item {
   property var updateQueue: []
   property var actionQueue: []
   property string currentUpdateId: ""
-  property bool currentUpdateAllowUnverified: false
 
   property string listStdout: ""
   property string statusStdout: ""
@@ -161,9 +167,10 @@ Item {
     syncProc.running = true
   }
 
-  function checkUpdates(targetId, notifyUser) {
+  function checkUpdates(targetId, notifyUser, autoTriggered) {
     if (!ready || checkProc.running) return
     checkStdout = ""
+    checkWasAuto = !!autoTriggered
     Store.setChecking(true)
     var args = [capsuleBin, "--json", "check"]
     if (targetId && targetId.length > 0) args.push(targetId)
@@ -172,7 +179,7 @@ Item {
     checkProc.running = true
   }
 
-  function queueUpdate(appId, allowUnverified, versionTag) {
+  function queueUpdate(appId, allowUnverified, versionTag, verifiedOnly, skipRunning) {
     if (!ready || !appId) return
     for (var i = 0; i < updateQueue.length; i++) {
       if (updateQueue[i].id === appId) return
@@ -192,7 +199,13 @@ Item {
     if (!updateProc.running && updateQueue.length === 0 && currentUpdateId === "") {
       updateBatchError = ""
     }
-    updateQueue.push({ id: appId, allowUnverified: !!allowUnverified, versionTag: String(versionTag || "") })
+    updateQueue.push({
+      id: appId,
+      allowUnverified: !!allowUnverified,
+      versionTag: String(versionTag || ""),
+      verifiedOnly: !!verifiedOnly,
+      skipRunning: !!skipRunning
+    })
     pumpUpdateQueue()
   }
 
@@ -227,13 +240,15 @@ Item {
     var next = updateQueue.shift()
     noBackup = false
     updateCancelled = false
+    updateSkipped = false
     updateErrorSeen = false
     updateStderrTail = ""
     currentUpdateId = next.id
-    currentUpdateAllowUnverified = next.allowUnverified
 
     var args = [capsuleBin, "--json", "update", next.id]
-    if (next.allowUnverified) args.push("--allow-unverified")
+    if (next.verifiedOnly) args.push("--verified-only")
+    else if (next.allowUnverified) args.push("--allow-unverified")
+    if (next.skipRunning) args.push("--skip-running")
     if (next.versionTag && next.versionTag.length > 0) args.push("--version", next.versionTag)
     Store.setJobProgress(next.id, {
       stage: "starting",
@@ -273,10 +288,32 @@ Item {
     if (/^https:\/\//i.test(u)) Quickshell.execDetached(["xdg-open", u])
   }
 
-  function copyToClipboard(text, label) {
-    if (!text) return
-    Quickshell.execDetached(["wl-copy", "--", String(text)])
-    Store.setNotice(strings.t("service.copied").arg(label || ""))
+  function installFromCatalog(spec, appName) {
+    if (!ready || !spec || catalogInstallProc.running) return
+    catalogInstallSpec = String(spec)
+    catalogInstallName = String(appName || spec)
+    catalogInstallCancelled = false
+    catalogInstallStdout = ""
+    catalogInstallStderrTail = ""
+    if (typeof Store.setCatalogInstall === "function") {
+      Store.setCatalogInstall({
+        spec: catalogInstallSpec,
+        name: catalogInstallName,
+        stage: "resolving",
+        percent: 0,
+        speedBps: 0,
+        etaSeconds: -1,
+        message: ""
+      })
+    }
+    catalogInstallProc.command = [capsuleBin, "--json", "integrate", catalogInstallSpec]
+    catalogInstallProc.running = true
+  }
+
+  function cancelCatalogInstall() {
+    if (!catalogInstallProc.running) return
+    catalogInstallCancelled = true
+    catalogInstallProc.running = false
   }
 
   function quitApp(appId, appName) {
@@ -303,11 +340,6 @@ Item {
     runAction("remove", appName || appId, args)
   }
 
-  function extractApp(appId, appName) {
-    if (!appId) return
-    runAction("extract", appName || appId, [capsuleBin, "--json", "extract", appId])
-  }
-
   function runDoctor(fix, refreshIcons) {
     var args = [capsuleBin, "--json", "doctor"]
     if (fix) args.push("--fix")
@@ -318,13 +350,6 @@ Item {
   function verifyLibrary() {
     if (!cliCompatible) return Store.setError(strings.t("service.requireCli"))
     runAction("verify", "library", [capsuleBin, "--json", "verify", "--all"])
-  }
-
-  function manageDaemon(install, includeWatch) {
-    if (!cliCompatible) return Store.setError(strings.t("service.requireCli"))
-    var args = [capsuleBin, "--json", "daemon", install ? "install" : "uninstall"]
-    if (install && includeWatch) args.push("--watch")
-    runAction(install ? "daemon-install" : "daemon-uninstall", "systemd", args)
   }
 
   function toggleFavorite(appId, appName, fav) {
@@ -438,6 +463,7 @@ Item {
     args.push("--keep-backup", s.keep_backup ? "true" : "false")
     args.push("--create-symlinks", s.create_symlinks ? "true" : "false")
     args.push("--watch-folder", s.watch_folder ? "true" : "false")
+    args.push("--auto-update-verified", s.auto_update_verified ? "true" : "false")
     var tokObj = {}
     var hasTok = false
     if (s.github_token !== undefined && s.github_token !== null) {
@@ -510,7 +536,7 @@ Item {
   function armCheckTimer(initialDelay) {
     checkTimer.stop()
     var s = Store.data.settings
-    if (!ready || !cliCompatible || !s || !s.auto_check_enabled) return
+    if (!ready || !cliCompatible || !s || !s.auto_check_enabled || Store.data.daemonInstalled) return
     var delayMs = typeof Store.nextCheckDelayMs === "function"
       ? Store.nextCheckDelayMs(Store.data.lastCheckedAt, s.check_interval_minutes, !!initialDelay)
       : (initialDelay ? 2 : Math.max(5, Number(s.check_interval_minutes || 360))) * 60000
@@ -701,6 +727,8 @@ Item {
     }
     onExited: function(code) {
       Store.setChecking(false)
+      var wasAuto = root.checkWasAuto
+      root.checkWasAuto = false
       var env = Store.parseEnvelope(root.checkStdout)
       root.checkStdout = ""
       if (env.ok && Array.isArray(env.data)) {
@@ -712,6 +740,26 @@ Item {
           .arg(String(updates.length)).arg(String(errors.length))
         var manual = updates.filter(function(r) { return r.version_differs })
         if (manual.length) summary += " · " + strings.t("service.manual").arg(String(manual.length))
+        if (wasAuto && Store.data.settings && Store.data.settings.auto_update_verified && updates.length > 0) {
+          var runningMap = {}
+          var itemsArr = Store.data.items || []
+          for (var ri = 0; ri < itemsArr.length; ri++) {
+            if (itemsArr[ri] && itemsArr[ri].running) runningMap[itemsArr[ri].id] = true
+          }
+          var autoQueued = 0
+          for (var ui = 0; ui < updates.length; ui++) {
+            var u = updates[ui]
+            if (!u.version_differs && !runningMap[u.app_id] &&
+                typeof Store.isStrongVerification === "function" &&
+                Store.isStrongVerification(u.verification)) {
+              root.queueUpdate(u.app_id, false, "", true, true)
+              autoQueued += 1
+            }
+          }
+          if (autoQueued > 0) {
+            summary += " · " + strings.t("service.autoUpdating").arg(String(autoQueued))
+          }
+        }
         if (errors.length) Store.setError(summary + " · " + errors[0].app_id + " — " + errors[0].error)
         else Store.setNotice(checked.length ? summary : strings.t("service.noSources"))
       } else Store.setError(env.error || strings.t("service.failed"))
@@ -752,8 +800,12 @@ Item {
               root.updateBatchError = ev.message
               Store.setError(ev.message)
             }
-          } else if (ev.ok && ev.data && ev.data.updated && ev.data.updated.length) {
-            root.noBackup = ev.data.updated[0].backup_saved === false
+          } else if (ev.ok && ev.data) {
+            if (ev.data.updated && ev.data.updated.length) {
+              root.noBackup = ev.data.updated[0].backup_saved === false
+            } else if (ev.data.skipped && ev.data.skipped.length) {
+              root.updateSkipped = true
+            }
           } else if (ev.ok === false && ev.error) {
             if (!root.updateCancelled) {
               root.updateErrorSeen = true
@@ -767,14 +819,19 @@ Item {
     onExited: function(code) {
       var doneId = root.currentUpdateId
       var wasCancelled = root.updateCancelled
+      var wasSkipped = root.updateSkipped
       root.currentUpdateId = ""
       root.updateCancelled = false
+      root.updateSkipped = false
       Store.setJobProgress(doneId, null)
       if (wasCancelled) {
         Store.setNotice(strings.t("service.cancelled").arg(doneId))
       } else if (code === 0) {
-        if (root.updateBatchError === "") {
-          Store.setNotice(strings.t(root.noBackup ? "service.noBackup" : "service.updated").arg(doneId))
+        if (!wasSkipped) {
+          if (typeof Store.setVerifySummary === "function") Store.setVerifySummary(null)
+          if (root.updateBatchError === "") {
+            Store.setNotice(strings.t(root.noBackup ? "service.noBackup" : "service.updated").arg(doneId))
+          }
         }
       } else if (!root.updateErrorSeen) {
         var uerr = root.updateStderrTail || strings.t("service.failed")
@@ -813,14 +870,13 @@ Item {
       root.actionStderrTail = ""
       if (code === 0 && env.ok) {
         var notice = ""
-        if (root.actionKind === "rollback") notice = strings.t("service.reverted").arg(root.actionLabel)
-        else if (root.actionKind === "remove") {
+        if (root.actionKind === "rollback") {
+          if (typeof Store.setVerifySummary === "function") Store.setVerifySummary(null)
+          notice = strings.t("service.reverted").arg(root.actionLabel)
+        } else if (root.actionKind === "remove") {
+          if (typeof Store.setVerifySummary === "function") Store.setVerifySummary(null)
           var cleaned = env.data && env.data.cleaned_data
           notice = strings.t(cleaned ? "service.cleaned" : "service.removed").arg(root.actionLabel)
-        } else if (root.actionKind === "extract") {
-          var outDir = env.data && env.data.output_dir ? String(env.data.output_dir) : ""
-          if (outDir) Quickshell.execDetached(["xdg-open", outDir])
-          notice = strings.t("service.extracted").arg(root.actionLabel)
         } else if (root.actionKind === "doctor") {
           var issCount = env.data ? (env.data.issues_count || 0) : 0
           var fixCount = env.data ? (env.data.fixed_count || 0) : 0
@@ -852,19 +908,10 @@ Item {
           }
           if (fails === 0) notice = strings.t("service.verifiedOk").arg(String(total))
           else Store.setError(strings.t("service.verifiedFail").arg(String(fails)).arg(String(total)))
-        } else if (root.actionKind === "daemon-install") {
-          if (env.data && typeof Store.setDaemonStatus === "function") {
-            Store.setDaemonStatus(!!env.data.check_timer_installed, !!env.data.watch_service_installed)
-            root.applySettings(Store.data.settings, false)
-          }
-          notice = strings.t("service.daemonInstalled")
-        } else if (root.actionKind === "daemon-uninstall") {
-          if (env.data && typeof Store.setDaemonStatus === "function") {
-            Store.setDaemonStatus(!!env.data.check_timer_installed, !!env.data.watch_service_installed)
-            root.applySettings(Store.data.settings, false)
-          }
-          notice = strings.t("service.daemonRemoved")
-        } else if (root.actionKind === "integrate") notice = strings.t("service.integrated").arg(env.data && env.data.name ? env.data.name : root.actionLabel)
+        } else if (root.actionKind === "integrate") {
+          if (typeof Store.setVerifySummary === "function") Store.setVerifySummary(null)
+          notice = strings.t("service.integrated").arg(env.data && env.data.name ? env.data.name : root.actionLabel)
+        }
         else if (root.actionKind === "save-source" || root.actionKind === "save-config") notice = strings.t("service.saved").arg(root.actionLabel)
         else if (root.actionKind === "detect-source") notice = strings.t("service.detected").arg(root.actionLabel)
         else if (root.actionKind === "save-settings") {
@@ -911,11 +958,71 @@ Item {
     }
   }
 
+  Process {
+    id: catalogInstallProc
+    stderr: SplitParser {
+      onRead: function(line) {
+        var t = String(line || "").trim()
+        if (t) root.catalogInstallStderrTail = t
+      }
+    }
+    stdout: SplitParser {
+      onRead: function(line) {
+        root.catalogInstallStdout += line + "\n"
+        var trimmed = line.trim()
+        if (!trimmed || trimmed[0] !== "{") return
+        try {
+          var ev = JSON.parse(trimmed)
+          if (ev.event === "stage" || ev.event === "progress") {
+            if (typeof Store.setCatalogInstall === "function") {
+              Store.setCatalogInstall({
+                spec: root.catalogInstallSpec,
+                name: root.catalogInstallName,
+                stage: ev.stage || "downloading",
+                percent: ev.percent !== undefined && ev.percent !== null ? ev.percent : 0,
+                speedBps: ev.speed_bps || 0,
+                etaSeconds: ev.eta_seconds !== undefined && ev.eta_seconds !== null ? ev.eta_seconds : -1,
+                message: ev.message || ""
+              })
+            }
+          }
+        } catch (e) {}
+      }
+    }
+    onExited: function(code) {
+      var spec = root.catalogInstallSpec
+      var appName = root.catalogInstallName
+      var wasCancelled = root.catalogInstallCancelled
+      var env = Store.parseEnvelope(root.catalogInstallStdout)
+      var stderrTail = root.catalogInstallStderrTail
+      root.catalogInstallSpec = ""
+      root.catalogInstallName = ""
+      root.catalogInstallCancelled = false
+      root.catalogInstallStdout = ""
+      root.catalogInstallStderrTail = ""
+      if (typeof Store.setCatalogInstall === "function") Store.setCatalogInstall(null)
+      if (wasCancelled) {
+        Store.setNotice(strings.t("service.installCancelled").arg(appName))
+      } else if (code === 0 && env.ok) {
+        if (typeof Store.setVerifySummary === "function") Store.setVerifySummary(null)
+        var installedName = env.data && env.data.name ? String(env.data.name) : appName
+        Store.setNotice(strings.t("service.integrated").arg(installedName))
+      } else {
+        var errMsg = env.error || stderrTail || strings.t("service.failed")
+        Store.setError(errMsg)
+        if (/unverified|checksum/i.test(errMsg) && spec && typeof Store.setUnverifiedInstallSpec === "function") {
+          Store.setUnverifiedInstallSpec(spec)
+        }
+      }
+      root.refreshList()
+    }
+  }
+
   Timer {
     id: watcherRetry
     interval: 3000
     onTriggered: {
-      if (root.ready && root.cliCompatible && Store.data.settings.watch_folder && !watchProc.running) {
+      if (root.ready && root.cliCompatible && Store.data.settings.watch_folder && !Store.data.daemonWatchInstalled && !watchProc.running) {
         interval = Math.min(interval * 2, 60000)
         root.startWatcher()
       }
@@ -928,7 +1035,7 @@ Item {
     command: [root.capsuleBin, "--json", "sync", "--watch"]
     onExited: function(code) {
       if (root.restartWatcher) root.startWatcher()
-      else if (root.ready && root.cliCompatible && Store.data.settings.watch_folder) {
+      else if (root.ready && root.cliCompatible && Store.data.settings.watch_folder && !Store.data.daemonWatchInstalled) {
         Store.setError(strings.t("service.watchFailed"))
         watcherRetry.restart()
       }
@@ -955,7 +1062,7 @@ Item {
   Timer {
     id: checkTimer
     repeat: false
-    onTriggered: root.checkUpdates("", true)
+    onTriggered: root.checkUpdates("", true, true)
   }
 
   Timer {
@@ -982,6 +1089,7 @@ Item {
     actionBatchError = ""
     updateBatchError = ""
     actionProc.running = false
+    catalogInstallProc.running = false
     resetTransient()
     Store.unregisterService(root)
   }

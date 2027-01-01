@@ -52,32 +52,58 @@ std::string strip_xml_comments(std::string_view input) {
   return out;
 }
 
+bool is_xml_tag_boundary(char c) {
+  return c == ' ' || c == '>' || c == '/' || c == '\t' || c == '\n' || c == '\r';
+}
+
+bool match_tag_name_at(std::string_view low, size_t start_after_lt, std::string_view tag, size_t& after_tag) {
+  size_t p = start_after_lt;
+  while (p < low.size() && (std::isalnum(static_cast<unsigned char>(low[p])) ||
+                            low[p] == '_' || low[p] == '-' || low[p] == '.')) {
+    ++p;
+  }
+  size_t name_start = start_after_lt;
+  if (p < low.size() && low[p] == ':' && p > start_after_lt) {
+    name_start = p + 1;
+  }
+  if (name_start + tag.size() > low.size()) return false;
+  if (low.substr(name_start, tag.size()) != tag) return false;
+  size_t end = name_start + tag.size();
+  if (end < low.size() && !is_xml_tag_boundary(low[end])) return false;
+  after_tag = end;
+  return true;
+}
+
+bool contains_xml_tag(std::string_view low, std::string_view tag) {
+  size_t pos = 0;
+  while ((pos = low.find('<', pos)) != std::string_view::npos) {
+    size_t after = 0;
+    if (match_tag_name_at(low, pos + 1, tag, after)) return true;
+    ++pos;
+  }
+  return false;
+}
+
 std::string strip_element_block(std::string_view input, std::string_view tag) {
-  std::string open_pat = "<" + std::string(tag);
-  std::string close_pat = "</" + std::string(tag);
   std::string low = to_lower_ascii(input);
   std::string out;
   out.reserve(input.size());
   size_t cursor = 0;
 
   while (cursor < input.size()) {
-    size_t abs_start = low.find(open_pat, cursor);
-    if (abs_start == std::string::npos) {
+    size_t lt = low.find('<', cursor);
+    if (lt == std::string::npos) {
       out.append(input.substr(cursor));
       break;
     }
-    size_t after_tag = abs_start + open_pat.size();
-    bool boundary = after_tag < input.size() &&
-                    (input[after_tag] == ' ' || input[after_tag] == '>' ||
-                     input[after_tag] == '/' || input[after_tag] == '\t' ||
-                     input[after_tag] == '\n' || input[after_tag] == '\r');
-    if (!boundary) {
-      out.append(input.substr(cursor, after_tag - cursor));
-      cursor = after_tag;
+    size_t after_tag = 0;
+    if (!match_tag_name_at(low, lt + 1, tag, after_tag)) {
+      out.append(input.substr(cursor, lt + 1 - cursor));
+      cursor = lt + 1;
       continue;
     }
 
-    out.append(input.substr(cursor, abs_start - cursor));
+    out.append(input.substr(cursor, lt - cursor));
     size_t gt_rel = input.substr(after_tag).find('>');
     if (gt_rel == std::string_view::npos) break;
     size_t open_end = after_tag + gt_rel + 1;
@@ -87,11 +113,21 @@ std::string strip_element_block(std::string_view input, std::string_view tag) {
       continue;
     }
 
-    size_t close_start = low.find(close_pat, open_end);
-    if (close_start == std::string::npos) break;
-    size_t close_gt = input.substr(close_start).find('>');
-    if (close_gt == std::string_view::npos) break;
-    cursor = close_start + close_gt + 1;
+    size_t scan = open_end;
+    size_t close_end = std::string::npos;
+    while ((scan = low.find("</", scan)) != std::string::npos) {
+      size_t close_after = 0;
+      if (match_tag_name_at(low, scan + 2, tag, close_after)) {
+        size_t close_gt = input.substr(close_after).find('>');
+        if (close_gt != std::string_view::npos) {
+          close_end = close_after + close_gt + 1;
+        }
+        break;
+      }
+      scan += 2;
+    }
+    if (close_end == std::string::npos) break;
+    cursor = close_end;
   }
   return out;
 }
@@ -431,19 +467,21 @@ std::expected<std::vector<uint8_t>, std::string> sanitize_svg(std::string_view r
       clean_low.find("vbscript:") != std::string::npos ||
       clean_low.find("data:text/html") != std::string::npos ||
       clean_low.find("data:image/svg") != std::string::npos ||
-      clean_low.find("<script") != std::string::npos ||
-      clean_low.find("<foreignobject") != std::string::npos ||
-      clean_low.find("<iframe") != std::string::npos ||
-      clean_low.find("<object") != std::string::npos ||
-      clean_low.find("<embed") != std::string::npos ||
-      clean_low.find("<handler") != std::string::npos ||
-      clean_low.find("<feimage") != std::string::npos ||
+      contains_xml_tag(clean_low, "script") ||
+      contains_xml_tag(clean_low, "foreignobject") ||
+      contains_xml_tag(clean_low, "iframe") ||
+      contains_xml_tag(clean_low, "object") ||
+      contains_xml_tag(clean_low, "embed") ||
+      contains_xml_tag(clean_low, "handler") ||
+      contains_xml_tag(clean_low, "feimage") ||
+      contains_xml_tag(clean_low, "animate") ||
+      contains_xml_tag(clean_low, "set") ||
       clean_low.find("@import") != std::string::npos ||
       clean_low.find("expression(") != std::string::npos ||
       clean_low.find("&#") != std::string::npos) {
     return std::unexpected("SVG still contains active script or external import content");
   }
-  if (clean_low.find("<style") != std::string::npos && clean_low.find('\\') != std::string::npos) {
+  if (contains_xml_tag(clean_low, "style") && clean_low.find('\\') != std::string::npos) {
     return std::unexpected("SVG style block contains forbidden CSS escapes");
   }
   return std::vector<uint8_t>(clean.begin(), clean.end());

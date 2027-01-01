@@ -24,6 +24,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern char** environ;
+
 namespace capsule {
 
 namespace {
@@ -48,6 +50,35 @@ bool run_cmd_checked(const std::vector<std::string>& argv,
                      int timeout_secs = 20,
                      const std::optional<std::pair<std::string, std::string>>& extra_env = std::nullopt) {
   if (argv.empty()) return false;
+  std::vector<char*> cargv;
+  cargv.reserve(argv.size() + 1);
+  for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
+  cargv.push_back(nullptr);
+
+  std::vector<std::string> env_storage;
+  std::vector<char*> cenvp;
+  if (extra_env) {
+    std::string prefix = extra_env->first + "=";
+    bool replaced = false;
+    if (environ) {
+      for (char** ep = environ; *ep != nullptr; ++ep) {
+        std::string_view entry(*ep);
+        if (entry.starts_with(prefix)) {
+          if (!replaced) {
+            env_storage.push_back(prefix + extra_env->second);
+            replaced = true;
+          }
+        } else {
+          env_storage.emplace_back(entry);
+        }
+      }
+    }
+    if (!replaced) env_storage.push_back(prefix + extra_env->second);
+    cenvp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) cenvp.push_back(s.data());
+    cenvp.push_back(nullptr);
+  }
+
   pid_t pid = ::fork();
   if (pid < 0) return false;
   if (pid == 0) {
@@ -59,12 +90,10 @@ bool run_cmd_checked(const std::vector<std::string>& argv,
       if (devnull > 2) ::close(devnull);
     }
     if (extra_env) {
-      ::setenv(extra_env->first.c_str(), extra_env->second.c_str(), 1);
+      ::execve(cargv[0], cargv.data(), cenvp.data());
+    } else {
+      ::execv(cargv[0], cargv.data());
     }
-    std::vector<char*> cargv;
-    for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
-    cargv.push_back(nullptr);
-    ::execv(cargv[0], cargv.data());
     ::_exit(127);
   }
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_secs);
@@ -74,10 +103,13 @@ bool run_cmd_checked(const std::vector<std::string>& argv,
     if (w == pid) {
       return WIFEXITED(status) && WEXITSTATUS(status) == 0;
     }
-    if (w < 0) return false;
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
       ::kill(pid, SIGKILL);
-      ::waitpid(pid, &status, 0);
+      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
       return false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -114,8 +146,10 @@ AppLock& AppLock::operator=(AppLock&& other) noexcept {
   return *this;
 }
 
-std::expected<AppLock, std::string> AppLock::acquire(const Paths& paths, std::string_view app_id) {
-  if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
+std::expected<AppLock, std::string> AppLock::acquire(const Paths& paths,
+                                                     std::string_view app_id,
+                                                     bool tighten_modes) {
+  if (auto ok = paths.ensure_dirs(tighten_modes); !ok) return std::unexpected(ok.error());
   // Maintenance takes the exclusive side of the same gate as all per-app operations.
   AppLock lock;
   lock.gate_ = ::open(paths.locks_dir().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1423,12 +1457,12 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
       state_dir_was_broad = true;
     }
   }
-  if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
+  if (auto ok = paths.ensure_dirs(fix); !ok) return std::unexpected(ok.error());
   auto settings_res = db.get_settings(paths);
   if (!settings_res) return std::unexpected(settings_res.error());
   const Settings& settings = *settings_res;
 
-  auto gate = AppLock::acquire(paths, {});
+  auto gate = AppLock::acquire(paths, {}, fix);
   if (!gate) return std::unexpected(gate.error());
   auto apps_res = db.list_apps(true);
   if (!apps_res) return std::unexpected(apps_res.error());
@@ -1630,7 +1664,8 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
     for (const auto& entry : fs::directory_iterator(appimages_dir, ec)) {
       if (!fs::is_regular_file(entry.symlink_status(ec))) continue;
       std::string fname = entry.path().filename().string();
-      if (fname.starts_with(".capsule-dl-") || fname.starts_with(".capsule-tmp-")) {
+      if (fname.starts_with(".capsule-dl-") || fname.starts_with(".capsule-tmp-") ||
+          fname.starts_with(".capsule-repo-") || fname.starts_with(".capsule-inst-")) {
         bool removed = false;
         if (fix) removed = fs::remove(entry.path(), ec);
         rep.issues.push_back({"_", "orphan_temp", "Orphaned temporary file: " + fname, removed});
@@ -1708,7 +1743,7 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
   };
   if (state_dir_was_broad) {
     struct stat st{};
-    bool tightened = (::lstat(paths.state_dir.c_str(), &st) == 0 && (st.st_mode & 0077) == 0);
+    bool tightened = fix && (::lstat(paths.state_dir.c_str(), &st) == 0 && (st.st_mode & 0077) == 0);
     rep.issues.push_back({"_", "permissions", "Capsule state directory has overly broad permissions", tightened});
     if (tightened) ++rep.fixed_count;
   } else {
@@ -1855,10 +1890,14 @@ std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::st
   std::vector<std::string> argv;
   bool is_icon = (kind == "icon");
   bool is_json = (kind == "json");
+  bool is_dir = (kind == "dir");
 
   if (auto zenity = which_in_path("zenity")) {
     argv = {zenity->string(), "--file-selection"};
-    if (is_icon) {
+    if (is_dir) {
+      argv.push_back("--directory");
+      argv.push_back("--title=Choose AppImages folder");
+    } else if (is_icon) {
       argv.push_back("--title=Choose custom icon");
       argv.push_back("--file-filter=Icons (PNG, SVG) | *.png *.svg *.PNG *.SVG");
     } else if (is_json) {
@@ -1870,12 +1909,17 @@ std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::st
       argv.push_back("--file-filter=All files | *");
     }
   } else if (auto kdialog = which_in_path("kdialog")) {
-    argv = {kdialog->string(), "--getopenfilename", "."};
-    if (is_icon) argv.push_back("*.png *.svg|Icons");
-    else if (is_json) argv.push_back("*.json|JSON files");
-    else argv.push_back("*.AppImage *.appimage|AppImages");
+    if (is_dir) {
+      argv = {kdialog->string(), "--getexistingdirectory", "."};
+    } else {
+      argv = {kdialog->string(), "--getopenfilename", "."};
+      if (is_icon) argv.push_back("*.png *.svg|Icons");
+      else if (is_json) argv.push_back("*.json|JSON files");
+      else argv.push_back("*.AppImage *.appimage|AppImages");
+    }
   } else if (auto qarma = which_in_path("qarma")) {
     argv = {qarma->string(), "--file-selection"};
+    if (is_dir) argv.push_back("--directory");
   } else {
     return std::unexpected("no file dialog helper installed (install zenity or kdialog)");
   }
@@ -2035,7 +2079,7 @@ std::expected<DaemonStatus, std::string> install_systemd_daemon(const Paths& pat
       "Wants=network-online.target\n\n"
       "[Service]\n"
       "Type=oneshot\n"
-      "ExecStart=" + quote_exec_arg(bin.string()) + " check --notify\n";
+      "ExecStart=" + quote_exec_arg(bin.string()) + " check --notify --auto-update\n";
   std::string check_tmr =
       "[Unit]\n"
       "Description=Periodic Capsule AppImage update check\n\n"

@@ -209,7 +209,10 @@ bool run_process_with_timeout(const std::vector<std::string>& argv, int timeout_
     if (res == pid) {
       return WIFEXITED(status) && WEXITSTATUS(status) == 0;
     }
-    if (res < 0) return false;
+    if (res < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
       ::kill(pid, SIGKILL);
       ::waitpid(pid, &status, 0);
@@ -567,7 +570,6 @@ extract_squashfs_via_unsquashfs(const fs::path& path, uint64_t offset, const Elf
       "-o", std::to_string(offset),
       "-d", dst_arg,
       in_arg,
-      "-wildcards",
       "*.desktop",
       "usr/share/applications/*.desktop",
       "share/applications/*.desktop",
@@ -582,8 +584,14 @@ extract_squashfs_via_unsquashfs(const fs::path& path, uint64_t offset, const Elf
       "usr/share/metainfo/*.xml",
       "share/metainfo/*.xml",
   });
-  run_process_with_timeout(argv, 15);
-  auto res = extract_from_temp_dir(path, out_dir, insp);
+  bool ok = run_process_with_timeout(argv, 15);
+  std::optional<ExtractedAppImage> res;
+  if (fs::is_directory(out_dir, ec)) {
+    auto extracted = extract_from_temp_dir(path, out_dir, insp);
+    if (extracted && (ok || !extracted->synthetic_fallback || extracted->icon.has_value())) {
+      res = std::move(extracted);
+    }
+  }
   fs::remove_all(tmp_dir, ec);
   return res;
 }
@@ -606,11 +614,15 @@ extract_dwarfs_sandboxed(const fs::path& path, uint64_t offset, const ElfInspect
   std::vector<std::string> argv = {
       bwrap->string(),
       "--unshare-all", "--die-with-parent", "--new-session",
+      "--cap-drop", "ALL",
       "--ro-bind", "/usr", "/usr",
       "--ro-bind", "/lib", "/lib",
   };
   if (fs::exists("/lib64", ec)) {
     argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
+  }
+  if (fs::exists("/bin", ec)) {
+    argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
   }
   argv.insert(argv.end(), {
       "--ro-bind", canon.string(), "/in.AppImage",

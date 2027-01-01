@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace capsule {
 
@@ -54,18 +55,24 @@ std::optional<std::string> sanitize_release_notes(std::optional<std::string> raw
   if (!raw) return std::nullopt;
   std::string out;
   out.reserve(std::min<size_t>(raw->size(), kMaxNotesBytes));
+  bool truncated = false;
   for (size_t i = 0; i < raw->size(); ++i) {
     unsigned char ch = static_cast<unsigned char>((*raw)[i]);
     if (ch == '\r') continue;
     if (ch < 0x20 && ch != '\n' && ch != '\t') continue;
-    if (out.size() >= kMaxNotesBytes) break;
+    if (out.size() >= kMaxNotesBytes) {
+      truncated = true;
+      break;
+    }
     out.push_back(static_cast<char>(ch));
   }
-  while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0u) == 0x80u) {
-    out.pop_back();
-  }
-  if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0x80u) != 0u) {
-    out.pop_back();
+  if (truncated) {
+    while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0u) == 0x80u) {
+      out.pop_back();
+    }
+    if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0x80u) != 0u) {
+      out.pop_back();
+    }
   }
   out = trim_ascii(out);
   if (out.empty()) return std::nullopt;
@@ -802,6 +809,48 @@ CheckItemResult check_single_app(const HttpClient& client,
   return item;
 }
 
+void send_auto_updated_notification(
+    const std::vector<std::tuple<std::string, std::string, std::string>>& items) {
+  auto ns = which_in_path("notify-send");
+  if (!ns || items.empty()) return;
+
+  std::string summary, body;
+  if (items.size() == 1) {
+    summary = escape_pango_markup(std::get<1>(items[0])) + " updated automatically";
+    body = "Verified update to " + escape_pango_markup(std::get<2>(items[0])) + " installed by Capsule.";
+  } else {
+    summary = std::to_string(items.size()) + " AppImages updated automatically";
+    size_t limit = std::min<size_t>(items.size(), 5);
+    for (size_t i = 0; i < limit; ++i) {
+      if (i > 0) body += ", ";
+      body += escape_pango_markup(std::get<1>(items[i])) + " (" + escape_pango_markup(std::get<2>(items[i])) + ")";
+    }
+    if (items.size() > 5) body += " +" + std::to_string(items.size() - 5) + " more";
+  }
+
+  pid_t pid = ::fork();
+  if (pid == 0) {
+    int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::dup2(devnull, STDOUT_FILENO);
+      ::dup2(devnull, STDERR_FILENO);
+      if (devnull > 2) ::close(devnull);
+    }
+    std::vector<std::string> argv = {
+        ns->string(), "--app-name=Capsule", "--icon=system-software-update", "--", summary, body};
+    std::vector<char*> cargv;
+    for (auto& s : argv) cargv.push_back(s.data());
+    cargv.push_back(nullptr);
+    ::execv(cargv[0], cargv.data());
+    ::_exit(127);
+  }
+  if (pid > 0) {
+    int st = 0;
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  }
+}
+
 void send_update_summary_notification(
     const std::vector<std::tuple<std::string, std::string, std::string>>& items) {
   auto ns = which_in_path("notify-send");
@@ -1020,11 +1069,18 @@ std::optional<std::string> parse_sha256sums_for_file(std::string_view content,
   return std::nullopt;
 }
 
+bool is_strong_verification(std::string_view verification) {
+  return verification == "sha256" || verification == "sha256sums" ||
+         verification == "sha512" || verification == "zsync-sha1" ||
+         verification == "zsync+sha256";
+}
+
 std::expected<std::vector<CheckItemResult>, std::string> check_updates(
     const Paths& paths,
     Database& db,
     std::optional<std::string_view> target_id,
-    bool send_notify) {
+    bool send_notify,
+    bool auto_update) {
   std::vector<AppRecord> apps;
   if (target_id) {
     auto f = db.find_app_by_target(*target_id);
@@ -1132,10 +1188,34 @@ std::expected<std::vector<CheckItemResult>, std::string> check_updates(
   });
 
   auto settings = db.get_settings(paths);
-  if (send_notify && settings && settings->notify_updates && !newly_notifiable.empty()) {
-    send_update_summary_notification(newly_notifiable);
-    for (const auto& [id, _, ver] : newly_notifiable) {
-      (void)db.mark_notified(id, ver);
+  std::vector<std::tuple<std::string, std::string, std::string>> auto_updated;
+  if (auto_update && settings && settings->auto_update_verified) {
+    auto running_map = find_running_for_apps(apps);
+    for (auto& item : results) {
+      if (item.status != "update_available" || item.version_differs) continue;
+      if (!item.verification || !is_strong_verification(*item.verification)) continue;
+      if (auto rit = running_map.find(item.app_id); rit != running_map.end() && !rit->second.empty()) continue;
+      auto upd = apply_update(paths, db, item.app_id, false, nullptr, std::nullopt, true, true);
+      if (upd) {
+        item.status = "auto_updated";
+        item.current_version = upd->new_version;
+        auto_updated.emplace_back(item.app_id, item.name, upd->new_version.value_or("latest"));
+        std::erase_if(newly_notifiable, [&](const auto& tup) {
+          return std::get<0>(tup) == item.app_id;
+        });
+      }
+    }
+  }
+
+  if (send_notify && settings && settings->notify_updates) {
+    if (!newly_notifiable.empty()) {
+      send_update_summary_notification(newly_notifiable);
+      for (const auto& [id, _, ver] : newly_notifiable) {
+        (void)db.mark_notified(id, ver);
+      }
+    }
+    if (!auto_updated.empty()) {
+      send_auto_updated_notification(auto_updated);
     }
   }
 
@@ -1148,7 +1228,9 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     std::string_view target,
     bool allow_unverified_override,
     const EventEmitter& emit,
-    std::optional<std::string_view> version_override) {
+    std::optional<std::string_view> version_override,
+    bool verified_only,
+    bool skip_running) {
   auto found = db.find_app_by_target(target);
   if (!found) return std::unexpected(found.error());
   if (!*found) return std::unexpected("AppImage '" + std::string(target) + "' not found");
@@ -1156,6 +1238,13 @@ std::expected<UpdateApplyResult, std::string> apply_update(
 
   auto lock = AppLock::acquire(paths, app.id);
   if (!lock) return std::unexpected(lock.error());
+
+  if (skip_running) {
+    auto running_map = find_running_for_apps({app});
+    if (auto it = running_map.find(app.id); it != running_map.end() && !it->second.empty()) {
+      return std::unexpected("skipped: '" + app.name + "' is currently running");
+    }
+  }
 
   if (auto ok = check_app_destination(db, app); !ok) return std::unexpected(ok.error());
   auto src_res = db.get_update_source(app.id);
@@ -1210,13 +1299,21 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     expected_size = src.available_size;
     verification = src.verification.value_or("none");
 
-    if (target_version &&
-        !evaluate_update_status(app.version, app.sha256, target_version, expected_digest, src.tag_prefix).available)
-      return std::unexpected("available version is not newer");
+    if (target_version) {
+      auto st = evaluate_update_status(app.version, app.sha256, target_version, expected_digest, src.tag_prefix);
+      if (!st.available) return std::unexpected("available version is not newer");
+      if (verified_only && st.version_differs) {
+        return std::unexpected("skipped: '" + app.name + "' requires manual version switch");
+      }
+    }
   }
   bool is_zsync_url = (verification == "zsync-sha1" || verification == "zsync+sha256");
   bool has_crypto = is_zsync_url || expected_digest.has_value();
-  if (!has_crypto && !(src.allow_unverified || allow_unverified_override)) {
+  if (verified_only) {
+    if (!has_crypto || !is_strong_verification(verification)) {
+      return std::unexpected("skipped: '" + app.name + "' has no cryptographic checksum or zsync digest");
+    }
+  } else if (!has_crypto && !(src.allow_unverified || allow_unverified_override)) {
     return std::unexpected(
         "refusing unverified update for '" + app.name +
         "': upstream provides no SHA-256/zsync digest (pass --allow-unverified or enable allow_unverified for this app)");
@@ -1356,7 +1453,14 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   auto settings = db.get_settings(paths);
   if (!settings) return std::unexpected(settings.error());
   if (auto ok = check_app_destination(db, app); !ok) return std::unexpected(ok.error());
+  if (skip_running) {
+    auto running_map = find_running_for_apps({app});
+    if (auto it = running_map.find(app.id); it != running_map.end() && !it->second.empty()) {
+      return std::unexpected("skipped: '" + app.name + "' is currently running");
+    }
+  }
   auto previous_backup = app.backup_path;
+  std::optional<fs::path> new_backup_path;
   bool backup_saved = false;
   ec.clear();
   if (settings->keep_backup && fs::is_regular_file(app_path, ec)) {
@@ -1368,6 +1472,7 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     if (!saved) return std::unexpected("cannot save rollback backup: " + saved.error());
     auto sha = sha256_file(*bp);
     if (!sha) return std::unexpected(sha.error());
+    new_backup_path = *bp;
     app.backup_path = bp->string();
     app.backup_version = app.version;
     app.backup_sha256 = *sha;
@@ -1389,10 +1494,21 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   }
 
   if (auto ok = atomic_install_file(tmp_path, app_path, 0755, [&]() -> std::expected<void, std::string> {
-        quit_app(app_path, std::chrono::seconds(5));
+        if (skip_running) {
+          auto running_map = find_running_for_apps({app});
+          if (auto it = running_map.find(app.id); it != running_map.end() && !it->second.empty()) {
+            return std::unexpected("skipped: '" + app.name + "' is currently running");
+          }
+        } else {
+          quit_app(app_path, std::chrono::seconds(5));
+        }
         return {};
       });
       !ok) {
+    if (new_backup_path) {
+      std::error_code rm_ec;
+      fs::remove(*new_backup_path, rm_ec);
+    }
     return std::unexpected(ok.error());
   }
 
@@ -1891,7 +2007,7 @@ std::expected<ElectronYmlRelease, std::string> parse_electron_latest_yml(
     if (in_notes) {
       if (trimmed.empty()) {
         if (notes_buf.size() < kMaxNotesBytes) notes_buf.push_back('\n');
-      } else if (indent > notes_indent || (notes_indent == 0 && indent > 0)) {
+      } else if ((notes_indent > 0 && indent >= notes_indent) || (notes_indent == 0 && indent > 0)) {
         if (notes_indent == 0) notes_indent = indent;
         std::string_view slice = (indent >= notes_indent) ? raw.substr(notes_indent) : trimmed;
         if (notes_buf.size() < kMaxNotesBytes) {
@@ -1965,11 +2081,22 @@ std::expected<ElectronYmlRelease, std::string> parse_electron_latest_yml(
   std::string chosen_rel;
   std::optional<std::string> chosen_b64;
   std::optional<uint64_t> chosen_size;
-  if (auto idx = pick_best_asset_index(cands, filename_glob, target_arch); idx) {
-    chosen_rel = refs[*idx]->url;
-    chosen_b64 = refs[*idx]->sha512;
-    chosen_size = refs[*idx]->size;
+  if (!cands.empty()) {
+    if (auto idx = pick_best_asset_index(cands, filename_glob, target_arch); idx) {
+      chosen_rel = refs[*idx]->url;
+      chosen_b64 = refs[*idx]->sha512;
+      chosen_size = refs[*idx]->size;
+    } else {
+      return std::unexpected("no matching AppImage entry in electron-yml manifest");
+    }
   } else if (top_path && to_lower_ascii(*top_path).ends_with(".appimage")) {
+    ReleaseAssetCandidate tc;
+    tc.name = fs::path(*top_path).filename().string();
+    tc.url = *top_path;
+    std::vector<ReleaseAssetCandidate> top_cands{std::move(tc)};
+    if (!pick_best_asset_index(top_cands, filename_glob, target_arch)) {
+      return std::unexpected("no matching AppImage entry in electron-yml manifest");
+    }
     chosen_rel = *top_path;
     chosen_b64 = top_sha512;
   } else {
@@ -2139,24 +2266,81 @@ std::vector<CatalogEntry> filter_catalog_json(
     const Json& feed,
     std::string_view query,
     size_t limit,
-    std::optional<std::string_view> category) {
+    std::optional<std::string_view> category,
+    size_t offset) {
   std::string q = to_lower_ascii(trim_ascii(query));
   std::string cat_filter = category ? to_lower_ascii(trim_ascii(*category)) : "";
   limit = std::clamp<size_t>(limit, 1, 100000);
   const Json* items = feed.is_object() ? feed.find("items") : nullptr;
   if (!items || !items->is_array()) return {};
 
+  auto quality_rank = [](const CatalogEntry& e) {
+    int r = 0;
+    if (e.kind == "github") r += 100;
+    if (!e.description.empty()) r += 20;
+    if (!e.name.empty() && std::isalpha(static_cast<unsigned char>(e.name[0]))) r += 10;
+    if (e.homepage && !e.homepage->empty()) r += 2;
+    return r;
+  };
+  auto clean_catalog_desc = [](std::string_view raw) {
+    std::string stripped;
+    stripped.reserve(raw.size());
+    bool in_tag = false;
+    for (char c : raw) {
+      if (c == '<') {
+        in_tag = true;
+        if (!stripped.empty() && stripped.back() != ' ') stripped.push_back(' ');
+      } else if (c == '>') {
+        in_tag = false;
+      } else if (!in_tag) {
+        stripped.push_back((c == '\n' || c == '\r' || c == '\t') ? ' ' : c);
+      }
+    }
+    std::string out;
+    out.reserve(stripped.size());
+    bool prev_space = true;
+    for (size_t i = 0; i < stripped.size(); ++i) {
+      if (stripped[i] == '&') {
+        std::string_view rest = std::string_view(stripped).substr(i);
+        if (rest.starts_with("&amp;")) { out.push_back('&'); i += 4; prev_space = false; continue; }
+        if (rest.starts_with("&lt;")) { out.push_back('<'); i += 3; prev_space = false; continue; }
+        if (rest.starts_with("&gt;")) { out.push_back('>'); i += 3; prev_space = false; continue; }
+        if (rest.starts_with("&quot;")) { out.push_back('"'); i += 5; prev_space = false; continue; }
+        if (rest.starts_with("&#39;") || rest.starts_with("&apos;")) {
+          out.push_back('\'');
+          i += rest.starts_with("&#39;") ? size_t{4} : size_t{5};
+          prev_space = false;
+          continue;
+        }
+      }
+      if (stripped[i] == ' ') {
+        if (!prev_space) { out.push_back(' '); prev_space = true; }
+      } else {
+        out.push_back(stripped[i]);
+        prev_space = false;
+      }
+    }
+    return trim_ascii(out);
+  };
+  auto count_underscores = [](std::string_view s) {
+    size_t n = 0;
+    for (char c : s) if (c == '_') ++n;
+    return n;
+  };
+
   struct Scored {
     int score = 0;
+    int quality = 0;
     CatalogEntry entry;
   };
   std::vector<Scored> matches;
+  std::unordered_map<std::string, size_t> seen_idx;
 
   for (const auto& it : items->as_array()) {
     auto name_opt = it.get_string("name");
     if (!name_opt || trim_ascii(*name_opt).empty()) continue;
     std::string name = trim_ascii(*name_opt);
-    std::string desc = trim_ascii(it.get_string("description").value_or(""));
+    std::string desc = clean_catalog_desc(it.get_string("description").value_or(""));
 
     std::string kind, repo;
     std::optional<std::string> homepage;
@@ -2168,6 +2352,14 @@ std::vector<CatalogEntry> filter_catalog_json(
         if (type == "github" && repo.empty()) {
           if (is_valid_repo_slug(url, false)) {
             kind = "github";
+            repo = url;
+          } else if (auto sp = parse_repo_input(url); sp) {
+            kind = sp->kind;
+            repo = sp->repo;
+          }
+        } else if ((type == "gitlab" || type == "codeberg") && repo.empty()) {
+          if (is_valid_repo_slug(url, type == "gitlab")) {
+            kind = type;
             repo = url;
           } else if (auto sp = parse_repo_input(url); sp) {
             kind = sp->kind;
@@ -2216,27 +2408,56 @@ std::vector<CatalogEntry> filter_catalog_json(
     }
     if (score == 0) continue;
 
+    CatalogEntry entry{
+        .name = std::move(name),
+        .description = std::move(desc),
+        .kind = std::move(kind),
+        .repo = std::move(repo),
+        .homepage = std::move(homepage),
+        .categories = std::move(cats),
+    };
+    int qrank = quality_rank(entry);
+    std::string dedup_key = to_lower_ascii(entry.kind + ":" + entry.repo);
+    auto dit = seen_idx.find(dedup_key);
+    if (dit != seen_idx.end()) {
+      Scored& cur = matches[dit->second];
+      bool better = false;
+      if (score != cur.score) better = score > cur.score;
+      else if (qrank != cur.quality) better = qrank > cur.quality;
+      else if (count_underscores(entry.name) != count_underscores(cur.entry.name))
+        better = count_underscores(entry.name) < count_underscores(cur.entry.name);
+      else if (entry.name.size() != cur.entry.name.size())
+        better = entry.name.size() < cur.entry.name.size();
+      else better = to_lower_ascii(entry.name) < to_lower_ascii(cur.entry.name);
+      if (better) {
+        cur.score = score;
+        cur.quality = qrank;
+        cur.entry = std::move(entry);
+      }
+      continue;
+    }
+
+    seen_idx.emplace(std::move(dedup_key), matches.size());
     matches.push_back(Scored{
         .score = score,
-        .entry = CatalogEntry{
-            .name = std::move(name),
-            .description = std::move(desc),
-            .kind = std::move(kind),
-            .repo = std::move(repo),
-            .homepage = std::move(homepage),
-            .categories = std::move(cats),
-        },
+        .quality = qrank,
+        .entry = std::move(entry),
     });
   }
 
-  std::stable_sort(matches.begin(), matches.end(), [](const Scored& a, const Scored& b) {
+  std::stable_sort(matches.begin(), matches.end(), [&](const Scored& a, const Scored& b) {
+    if (q.empty()) {
+      if (a.quality != b.quality) return a.quality > b.quality;
+      return to_lower_ascii(a.entry.name) < to_lower_ascii(b.entry.name);
+    }
     if (a.score != b.score) return a.score > b.score;
     return to_lower_ascii(a.entry.name) < to_lower_ascii(b.entry.name);
   });
 
   std::vector<CatalogEntry> out;
-  out.reserve(std::min(limit, matches.size()));
-  for (size_t i = 0; i < matches.size() && out.size() < limit; ++i) {
+  if (offset >= matches.size()) return out;
+  out.reserve(std::min(limit, matches.size() - offset));
+  for (size_t i = offset; i < matches.size() && out.size() < limit; ++i) {
     out.push_back(std::move(matches[i].entry));
   }
   return out;
@@ -2278,14 +2499,16 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
     size_t limit,
     bool force_refresh,
     Database* db,
-    std::optional<std::string_view> category) {
+    std::optional<std::string_view> category,
+    size_t offset) {
   if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
   fs::path cache_file = paths.catalog_cache_path();
   fs::path etag_file = paths.catalog_etag_path();
 
   std::error_code ec;
   bool has_cache = fs::is_regular_file(cache_file, ec);
-  int64_t age = has_cache ? (static_cast<int64_t>(std::time(nullptr)) - file_mtime_seconds(cache_file)) : kCatalogTtlSeconds + 1;
+  int64_t prev_cache_mtime = has_cache ? file_mtime_seconds(cache_file) : 0;
+  int64_t age = has_cache ? (static_cast<int64_t>(std::time(nullptr)) - prev_cache_mtime) : kCatalogTtlSeconds + 1;
   bool need_fetch = force_refresh || !has_cache || age > kCatalogTtlSeconds;
 
   std::string raw_json;
@@ -2309,6 +2532,12 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
     if (fetched) {
       if (fetched->not_modified) {
         fs::last_write_time(cache_file, fs::file_time_type::clock::now(), ec);
+        if (!force_refresh && db && prev_cache_mtime > 0 && db->catalog_synced_mtime() == prev_cache_mtime) {
+          int64_t touched_mtime = file_mtime_seconds(cache_file);
+          if (touched_mtime > 0) {
+            (void)db->set_setting("catalog_synced_mtime", std::to_string(touched_mtime));
+          }
+        }
       } else {
         raw_json.assign(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
         (void)atomic_write_bytes(cache_file, fetched->body, 0644);
@@ -2358,7 +2587,7 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
       }
       (void)db->replace_catalog_entries(rows, cache_mtime > 0 ? cache_mtime : static_cast<int64_t>(std::time(nullptr)));
     }
-    auto rows = db->search_catalog_index(query, limit, category);
+    auto rows = db->search_catalog_index(query, limit, category, offset);
     if (rows) {
       std::vector<CatalogEntry> out;
       out.reserve(rows->size());
@@ -2400,7 +2629,7 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
 
   auto parsed = Json::parse(raw_json);
   if (!parsed) return std::unexpected("failed parsing AppImageHub catalog JSON: " + parsed.error());
-  return filter_catalog_json(*parsed, query, limit, category);
+  return filter_catalog_json(*parsed, query, limit, category, offset);
 }
 
 } // namespace capsule

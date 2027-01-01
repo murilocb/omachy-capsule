@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +15,7 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace capsule {
@@ -118,22 +121,45 @@ std::optional<std::string> capture_cmd_bounded(const std::vector<std::string>& a
   ::close(pipefd[1]);
   std::string out;
   char buf[4096];
-  for (int i = 0; i < 40; ++i) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      deadline - std::chrono::steady_clock::now())
+                      .count();
+    if (rem_ms <= 0) break;
     pollfd pfd{pipefd[0], POLLIN, 0};
-    int pr = ::poll(&pfd, 1, 50);
-    if (pr < 0) break;
+    int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem_ms, 50)));
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
     if (pr == 0) continue;
     ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
-    if (n <= 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
     if (out.size() + static_cast<size_t>(n) > 2 * 1024 * 1024) break;
     out.append(buf, static_cast<size_t>(n));
   }
   ::close(pipefd[0]);
   int status = 0;
-  if (::waitpid(pid, &status, WNOHANG) == 0) {
-    ::kill(pid, SIGKILL);
-    ::waitpid(pid, &status, 0);
-    return std::nullopt;
+  auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+  pid_t w = 0;
+  while (true) {
+    w = ::waitpid(pid, &status, WNOHANG);
+    if (w == pid) break;
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      return std::nullopt;
+    }
+    if (std::chrono::steady_clock::now() >= wait_deadline) {
+      ::kill(pid, SIGKILL);
+      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      return std::nullopt;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return std::nullopt;
   return out;

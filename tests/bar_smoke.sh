@@ -244,12 +244,11 @@ ShellRoot {
     property bool setKeepBackup: true
     property bool setSymlinks: true
     property bool setWatchFolder: false
+    property bool setAutoUpdateVerified: false
     property string setGithubToken: ""
-    property string setGitlabToken: ""
     property bool setHasGithubToken: false
-    property bool setHasGitlabToken: false
     property bool setClearGithubToken: false
-    property bool setClearGitlabToken: false
+    property var verifySummary: null
     property real appsTotalBytes: 1000
     property int backupsCount: 2
     property real backupsTotalBytes: 500

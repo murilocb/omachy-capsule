@@ -36,7 +36,7 @@ struct Paths {
   fs::path catalog_cache_path() const { return state_dir / "appimagehub-feed.json"; }
   fs::path catalog_etag_path() const { return state_dir / "appimagehub-feed.etag"; }
 
-  std::expected<void, std::string> ensure_dirs() const;
+  std::expected<void, std::string> ensure_dirs(bool tighten_modes = true) const;
   std::expected<fs::path, std::string> desktop_file_for(std::string_view app_id) const;
   std::expected<fs::path, std::string> autostart_file_for(std::string_view app_id) const;
   std::expected<fs::path, std::string> symlink_path_for(std::string_view slug) const;

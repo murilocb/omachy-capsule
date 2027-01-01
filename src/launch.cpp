@@ -99,10 +99,37 @@ std::vector<SandboxPathBind> parse_sandbox_extra_paths(std::string_view raw, con
     }
     return true;
   };
+  auto overlaps = [&](const fs::path& a, const fs::path& b) {
+    return is_same_or_subpath(a, b) || is_same_or_subpath(b, a);
+  };
+  std::vector<fs::path> sensitive_paths;
+  auto add_sensitive = [&](const fs::path& candidate) {
+    std::error_code sec;
+    fs::path c = fs::weakly_canonical(candidate, sec);
+    sensitive_paths.push_back(sec ? candidate : std::move(c));
+  };
+  if (rtd_canon) sensitive_paths.push_back(*rtd_canon);
+  add_sensitive("/run/dbus");
+  if (!home_ec) {
+    for (const char* rel : {".ssh", ".gnupg", ".pki", ".config/capsule", ".config/autostart",
+                            ".local/state/capsule", ".local/bin"}) {
+      add_sensitive(home_canon / rel);
+    }
+  }
+  if (const char* xcfg = std::getenv("XDG_CONFIG_HOME"); xcfg && *xcfg) {
+    add_sensitive(fs::path(xcfg) / "capsule");
+    add_sensitive(fs::path(xcfg) / "autostart");
+  }
+  if (const char* xst = std::getenv("XDG_STATE_HOME"); xst && *xst) {
+    add_sensitive(fs::path(xst) / "capsule");
+  }
   auto is_denied = [&](const fs::path& p, bool rw) {
     std::string s = p.string();
     if (s.empty() || s == "/") return true;
-    if (!home_ec && p == home_canon) return true;
+    if (!home_ec && is_same_or_subpath(home_canon, p)) return true;
+    if (s == "/tmp" || (is_same_or_subpath(p, fs::path("/tmp")) && (home_ec || !is_same_or_subpath(p, home_canon)))) {
+      return true;
+    }
     for (const char* d : {"/proc", "/sys", "/dev", "/boot", "/root"}) {
       if (is_same_or_subpath(p, fs::path(d))) return true;
     }
@@ -113,11 +140,8 @@ std::vector<SandboxPathBind> parse_sandbox_extra_paths(std::string_view raw, con
     for (const char* sens : {"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d"}) {
       if (is_same_or_subpath(p, fs::path(sens))) return true;
     }
-    if (rtd_canon && is_same_or_subpath(p, *rtd_canon)) return true;
-    if (!home_ec) {
-      for (const char* rel : {".ssh", ".gnupg", ".pki", ".config/capsule", ".local/state/capsule"}) {
-        if (is_same_or_subpath(p, home_canon / rel)) return true;
-      }
+    for (const auto& sp : sensitive_paths) {
+      if (overlaps(p, sp)) return true;
     }
     return false;
   };
@@ -277,6 +301,11 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
     std::error_code res_ec;
     auto rst = fs::symlink_status("/etc/resolv.conf", res_ec);
     if (!res_ec && fs::is_symlink(rst)) {
+      fs::path raw_link = fs::read_symlink("/etc/resolv.conf", res_ec);
+      if (!res_ec && raw_link.string().starts_with("/var/run/")) {
+        argv.insert(argv.end(), {"--symlink", "/run", "/var/run"});
+      }
+      res_ec.clear();
       fs::path rcanon = fs::canonical("/etc/resolv.conf", res_ec);
       if (!res_ec && !rcanon.empty() && !rcanon.string().starts_with("/etc/")) {
         fs::path rparent = rcanon.parent_path();
@@ -744,6 +773,9 @@ std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
 
   std::vector<std::string> argv = {canon.string()};
   argv.insert(argv.end(), extra_args.begin(), extra_args.end());
+  ::unsetenv("APPIMAGE");
+  ::unsetenv("CAPSULE_APP_PATH");
+  ::unsetenv("CAPSULE_APP_ID");
   if (!has_fuse2()) ::setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 1);
   ::setenv("DESKTOPINTEGRATION", "1", 1);
 

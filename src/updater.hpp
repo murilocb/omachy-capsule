@@ -102,7 +102,8 @@ std::expected<std::vector<CheckItemResult>, std::string> check_updates(
     const Paths& paths,
     Database& db,
     std::optional<std::string_view> target_id,
-    bool send_notify);
+    bool send_notify,
+    bool auto_update = false);
 
 std::expected<UpdateApplyResult, std::string> apply_update(
     const Paths& paths,
@@ -110,7 +111,11 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     std::string_view target,
     bool allow_unverified_override,
     const EventEmitter& emit,
-    std::optional<std::string_view> version_override = std::nullopt);
+    std::optional<std::string_view> version_override = std::nullopt,
+    bool verified_only = false,
+    bool skip_running = false);
+
+bool is_strong_verification(std::string_view verification);
 
 std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
     const Paths& paths,
@@ -124,7 +129,8 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
     size_t limit = 20,
     bool force_refresh = false,
     Database* db = nullptr,
-    std::optional<std::string_view> category = std::nullopt);
+    std::optional<std::string_view> category = std::nullopt,
+    size_t offset = 0);
 
 std::expected<ElectronYmlRelease, std::string> probe_electron_yml_url(
     std::string_view base_url,
@@ -140,7 +146,8 @@ std::vector<CatalogEntry> filter_catalog_json(
     const Json& feed,
     std::string_view query,
     size_t limit,
-    std::optional<std::string_view> category = std::nullopt);
+    std::optional<std::string_view> category = std::nullopt,
+    size_t offset = 0);
 
 struct RepoSpec {
   std::string kind; // "github" | "gitlab" | "codeberg"

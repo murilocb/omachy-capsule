@@ -63,7 +63,7 @@ Paths Paths::in_dir(const fs::path& root) {
   return p;
 }
 
-std::expected<void, std::string> Paths::ensure_dirs() const {
+std::expected<void, std::string> Paths::ensure_dirs(bool tighten_modes) const {
   std::error_code ec;
   for (const auto& dir : {state_dir, icons_dir(), backups_dir(), locks_dir(), applications_dir, bin_dir}) {
     fs::create_directories(dir, ec);
@@ -71,9 +71,11 @@ std::expected<void, std::string> Paths::ensure_dirs() const {
       return std::unexpected("failed to create directory " + dir.string() + ": " + ec.message());
     }
   }
-  (void)set_file_mode(state_dir, 0700);
-  (void)set_file_mode(backups_dir(), 0700);
-  (void)set_file_mode(locks_dir(), 0700);
+  if (tighten_modes) {
+    (void)set_file_mode(state_dir, 0700);
+    (void)set_file_mode(backups_dir(), 0700);
+    (void)set_file_mode(locks_dir(), 0700);
+  }
   return {};
 }
 
