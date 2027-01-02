@@ -245,6 +245,18 @@ std::optional<fs::path> start_dbus_proxy(const Paths& paths,
 
   int pfd[2]{-1, -1};
   if (::pipe(pfd) != 0) return std::nullopt;
+  for (int& fd : pfd) {
+    if (fd <= 2) {
+      int nfd = ::fcntl(fd, F_DUPFD, 3);
+      if (nfd < 0) {
+        ::close(pfd[0]);
+        ::close(pfd[1]);
+        return std::nullopt;
+      }
+      ::close(fd);
+      fd = nfd;
+    }
+  }
 
   auto exec_proxy = [&]() {
     ::close(pfd[0]);

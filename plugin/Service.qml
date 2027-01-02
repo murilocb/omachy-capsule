@@ -128,7 +128,7 @@ Item {
     id: retryTimer
     onTriggered: {
       if (root.ready) root.refreshList()
-      else root.initialize()
+      else if (!buildProc.running) root.initialize()
     }
   }
 
@@ -141,6 +141,7 @@ Item {
 
   function buildAndInstallCli(isAuto) {
     if (buildProc.running) return
+    retryTimer.stop()
     buildOutputTail = ""
     Store.setCliBuilding(true)
     if (isAuto && Store.data.cliVersion && Store.data.expectedVersion) {
@@ -585,6 +586,10 @@ Item {
         root.initialize()
       } else {
         Store.setError(strings.t("service.buildFailed").arg(root.buildOutputTail || ("exit " + String(code))))
+        if (Store.data.cliMissing) {
+          retryTimer.interval = 15000
+          retryTimer.restart()
+        }
       }
     }
   }
@@ -959,11 +964,8 @@ Item {
               root.reportErrors(ev)
               root.refreshList()
             } else {
-              var hasErr = root.reportErrors(ev)
-              var changed = (ev.added && ev.added.length > 0) ||
-                            (ev.updated && ev.updated.length > 0) ||
-                            (ev.missing && ev.missing.length > 0)
-              if (changed || hasErr) root.refreshList()
+              root.reportErrors(ev)
+              root.refreshList()
             }
           }
         } catch (e) {}

@@ -317,6 +317,9 @@ ColumnLayout {
         Text {
           text: catalog.t("editor.wmClass")
           textFormat: Text.PlainText
+          elide: Text.ElideRight
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
           font.family: host.fontFam
           font.pixelSize: Style.font.caption
           color: host.fgDim

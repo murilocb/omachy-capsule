@@ -2476,6 +2476,146 @@ TEST_CASE(audit_pass1_security_svg_desktop_bwrap_gitlab_and_cli) {
   }
 }
 
+TEST_CASE(audit_pass2_svg_resume_and_doctor) {
+  {
+    auto bad_unquoted_event = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=0\"onload=\"alert(1)/></svg>");
+    EXPECT(!bad_unquoted_event.has_value());
+
+    auto bad_unquoted_href = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><image a=0\"href=\"https://evil.example/x.png/></svg>");
+    EXPECT(!bad_unquoted_href.has_value());
+
+    auto bad_quoted_lt = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"a<b\"/></svg>");
+    EXPECT(!bad_quoted_lt.has_value());
+
+    auto bad_css_escape_style = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect style=\"fill: \\75rl(https://evil.example/x.svg#g)\" width=\"10\" height=\"10\"/></svg>");
+    EXPECT(!bad_css_escape_style.has_value());
+
+    auto bad_css_escape_fill = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"u\\72 l(https://evil.example/x.svg#g)\" width=\"10\" height=\"10\"/></svg>");
+    EXPECT(!bad_css_escape_fill.has_value());
+
+    auto ok_inkscape = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" inkscape:export-filename=\"C:\\Users\\demo\\icon.png\"><rect width=\"10\" height=\"10\"/></svg>");
+    EXPECT(ok_inkscape.has_value());
+
+    auto bad_style_child = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:ur<a/>l(https://evil.example/x.svg#g);}</style></svg>");
+    EXPECT(!bad_style_child.has_value());
+
+    auto bad_style_pi = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:ur<?xml?>l(https://evil.example/x.svg#g);}</style></svg>");
+    EXPECT(!bad_style_pi.has_value());
+
+    auto swallow = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>a{content:\"url(#x\";fill:url(https://evil.example/x.svg#g);}</style></svg>");
+    EXPECT(swallow.has_value());
+    std::string sw_s(swallow->begin(), swallow->end());
+    EXPECT(sw_s.find("evil.example") == std::string::npos);
+
+    auto ok_style_frag = sanitize_svg(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:url(#grad_1);}</style><rect width=\"10\" height=\"10\"/></svg>");
+    EXPECT(ok_style_frag.has_value());
+    std::string ok_s(ok_style_frag->begin(), ok_style_frag->end());
+    EXPECT(ok_s.find("url(#grad_1)") != std::string::npos);
+  }
+
+  auto run_resume_case = [](int mode, bool& saw_unexpected_range) {
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT(srv_fd >= 0);
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    EXPECT(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    EXPECT(::listen(srv_fd, 4) == 0);
+    socklen_t alen = sizeof(addr);
+    EXPECT(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    uint16_t port = ntohs(addr.sin_port);
+
+    std::thread srv([&, mode]() {
+      int req_num = 0;
+      int max_reqs = (mode == 2) ? 2 : 3;
+      while (req_num < max_reqs) {
+        int cfd = ::accept(srv_fd, nullptr, nullptr);
+        if (cfd < 0) break;
+        char buf[4096];
+        ssize_t n = ::read(cfd, buf, sizeof(buf) - 1);
+        std::string req = (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
+        std::string resp;
+        if (req_num == 0) {
+          if (mode == 2) {
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nETag: W/\"weak-v1\"\r\n"
+                   "Last-Modified: Wed, 21 Oct 2026 07:28:00 GMT\r\nConnection: close\r\n\r\n" +
+                   std::string(500, 'A');
+          } else {
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nETag: \"strong-v1\"\r\n"
+                   "Connection: close\r\n\r\n" + std::string(500, 'A');
+          }
+        } else if (req_num == 1 && mode == 0) {
+          resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 500-749/1000\r\n"
+                 "Content-Length: 250\r\nConnection: close\r\n\r\n" + std::string(250, 'C');
+        } else if (req_num == 1 && mode == 1) {
+          resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 500-999/1000\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        } else {
+          if (mode == 2 && (req.find("Range:") != std::string::npos || req.find("If-Range:") != std::string::npos)) {
+            saw_unexpected_range = true;
+          }
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n" +
+                 std::string(1000, 'B');
+        }
+        [[maybe_unused]] ssize_t w = ::write(cfd, resp.data(), resp.size());
+        ::close(cfd);
+        ++req_num;
+      }
+      ::close(srv_fd);
+    });
+
+    TempDir tmp;
+    fs::path dst = tmp.path / "dl.bin";
+    HttpClient client(true);
+    auto dl = client.download_to_file("http://127.0.0.1:" + std::to_string(port) + "/bin",
+                                      dst, 4096, nullptr, kHashSha256);
+    srv.join();
+    EXPECT(dl.has_value());
+    EXPECT(dl->bytes == 1000);
+    EXPECT(fs::file_size(dst) == 1000);
+  };
+
+  bool unexpected_range = false;
+  run_resume_case(0, unexpected_range);
+  run_resume_case(1, unexpected_range);
+  run_resume_case(2, unexpected_range);
+  EXPECT(!unexpected_range);
+
+  {
+    TempDir tmp;
+    Paths paths = Paths::in_dir(tmp.path);
+    EXPECT(paths.ensure_dirs().has_value());
+    {
+      auto db = Database::open(paths.db_path()).value();
+    }
+    EXPECT(::chmod(paths.db_path().c_str(), 0644) == 0);
+    std::ostringstream oss;
+    auto* prev_buf = std::cout.rdbuf(oss.rdbuf());
+    bool jmode = false;
+    auto rc = run_cli({"--json", "doctor", "--fix"}, paths, jmode);
+    std::cout.rdbuf(prev_buf);
+    EXPECT(rc.has_value() && jmode);
+    std::string out = oss.str();
+    EXPECT(out.find("Capsule state database has overly broad permissions") != std::string::npos);
+    EXPECT(out.find("\"fixed\":true") != std::string::npos);
+    struct stat st{};
+    EXPECT(::lstat(paths.db_path().c_str(), &st) == 0 && (st.st_mode & 0077) == 0);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2512,6 +2652,7 @@ int main() {
   Reg_fast_io_schema_v7_launch_env_idempotent_actions_and_json_parser t29;
   Reg_audit_semver_gitlab_http_elf_zsync_and_zerocopy t30;
   Reg_audit_pass1_security_svg_desktop_bwrap_gitlab_and_cli t31;
+  Reg_audit_pass2_svg_resume_and_doctor t32;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

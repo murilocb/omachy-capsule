@@ -250,14 +250,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     return {};
   }
 
-  bool tighten_db_mode = true;
-  if (cmd == "doctor") {
-    bool has_fix = false;
-    for (size_t i = 1; i < args.size(); ++i) {
-      if (args[i] == "--fix") has_fix = true;
-    }
-    if (!has_fix) tighten_db_mode = false;
-  }
+  bool tighten_db_mode = (cmd != "doctor");
   auto db_res = Database::open(paths.db_path(), tighten_db_mode);
   if (!db_res) return std::unexpected(db_res.error());
   Database& db = *db_res;

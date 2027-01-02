@@ -936,7 +936,8 @@ std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& path
   }
 
   if (::renameat2(AT_FDCWD, canon.c_str(), AT_FDCWD, dest_file.c_str(), RENAME_NOREPLACE) != 0) {
-    if (errno == EXDEV && fs::is_regular_file(canon, ec)) {
+    const int rename_err = errno;
+    if (rename_err == EXDEV && fs::is_regular_file(canon, ec)) {
       if (auto ok = atomic_install_file(canon, dest_file, 0600, nullptr, false); !ok) {
         fs::remove(info_path, ec);
         return std::unexpected(ok.error());
@@ -946,7 +947,7 @@ std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& path
         fs::remove(info_path, ec);
         return std::unexpected("could not remove original: " + canon.string());
       }
-    } else if (errno == EXDEV && fs::is_directory(canon, ec)) {
+    } else if (rename_err == EXDEV && fs::is_directory(canon, ec)) {
       std::string stage_tmpl = (trash_files / ".capsule-trash-XXXXXX").string();
       char* stage_raw = ::mkdtemp(stage_tmpl.data());
       if (!stage_raw) {
@@ -962,9 +963,7 @@ std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& path
       }
       fs::remove_all(canon, ec);
       if (ec) {
-        fs::remove_all(dest_file, ec);
-        fs::remove(info_path, ec);
-        return std::unexpected("could not remove original directory: " + canon.string());
+        return std::unexpected("copied directory to trash, but could not fully remove original: " + canon.string());
       }
     } else {
       fs::remove(info_path, ec);
@@ -1677,7 +1676,7 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
               app.updated_at = now_iso();
               (void)db.upsert_app(app);
               // Update Icon= in .desktop safely without touching custom wrappers
-              if (fs::is_regular_file(app.desktop_path, ec)) {
+              if (owned_desktop(app.desktop_path, app.id)) {
                 std::ifstream din(app.desktop_path);
                 if (din) {
                   std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());

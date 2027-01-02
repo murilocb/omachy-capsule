@@ -783,7 +783,7 @@ Item {
 
           Rectangle {
             Layout.fillWidth: true
-            height: Style.space(5)
+            implicitHeight: Style.space(5)
             radius: height / 2
             color: Util.alpha(host.fg, 0.12)
 

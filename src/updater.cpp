@@ -656,7 +656,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_electron_yml(
           ? std::optional<std::string_view>(*src.filename_glob)
           : std::nullopt;
   std::optional<std::string_view> send_etag =
-      src.etag ? std::optional<std::string_view>(*src.etag) : std::nullopt;
+      (urls.size() == 1 && src.etag) ? std::optional<std::string_view>(*src.etag) : std::nullopt;
 
   std::string last_err = "failed fetching electron-builder manifest";
   for (size_t i = 0; i < urls.size(); ++i) {
@@ -680,7 +680,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_electron_yml(
         .size = parsed->size,
         .digest = parsed->sha512_hex ? std::optional<std::string>("sha512:" + *parsed->sha512_hex) : std::nullopt,
         .verification = parsed->sha512_hex ? "sha512" : "none",
-        .etag = std::move(fetched->etag),
+        .etag = (urls.size() == 1) ? std::move(fetched->etag) : std::nullopt,
         .notes = parsed->release_notes,
         .page_url = std::nullopt,
     };
@@ -1615,17 +1615,16 @@ std::expected<UpdateApplyResult, std::string> apply_update(
 
   std::string desktop_error;
   std::optional<std::string> prev_ver = app.version;
+  std::optional<std::string> old_icon_path = app.icon_path;
+  std::optional<fs::path> new_icon_written;
+  std::optional<DesktopFile> pending_desktop;
   auto prof_res = db.get_launch_profile(app.id);
   if (auto extracted = extract_metadata(app_path); extracted) {
     std::optional<fs::path> ic;
     if (extracted->icon) {
       fs::path ip = paths.icons_dir() / (app.id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
       if (atomic_write_bytes(ip, extracted->icon->bytes, 0644)) {
-        if (app.icon_path && *app.icon_path != ip.string()) {
-          if (auto old_c = ensure_contained(*app.icon_path, paths.icons_dir()); old_c) {
-            fs::remove(*old_c, ec);
-          }
-        }
+        new_icon_written = ip;
         app.icon_path = ip.string();
         ic = ip;
       }
@@ -1644,7 +1643,7 @@ std::expected<UpdateApplyResult, std::string> apply_update(
       df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof_res->custom_wm_class)));
     }
     if (app.hidden) df.set("NoDisplay", "true");
-    if (auto ok = write_desktop(app.desktop_path, df, app.id); !ok) desktop_error = ok.error();
+    pending_desktop = std::move(df);
     app.format = std::string(format_to_str(extracted->inspection.format));
     app.arch = std::string(arch_to_str(extracted->inspection.arch));
   }
@@ -1657,9 +1656,24 @@ std::expected<UpdateApplyResult, std::string> apply_update(
 
   if (auto ok = db.upsert_app(app); !ok) {
     if (new_backup_path && fs::is_regular_file(*new_backup_path, ec)) {
-      (void)atomic_install_file(*new_backup_path, app_path, 0755, nullptr, true);
+      if (atomic_install_file(*new_backup_path, app_path, 0755, nullptr, true)) {
+        fs::remove(*new_backup_path, ec);
+      }
+    }
+    if (new_icon_written && (!old_icon_path || *old_icon_path != new_icon_written->string())) {
+      fs::remove(*new_icon_written, ec);
     }
     return std::unexpected(ok.error());
+  }
+  if (old_icon_path && app.icon_path && *old_icon_path != *app.icon_path) {
+    if (auto old_c = ensure_contained(*old_icon_path, paths.icons_dir()); old_c) {
+      fs::remove(*old_c, ec);
+    }
+  }
+  if (pending_desktop) {
+    if (auto ok = write_desktop(app.desktop_path, *pending_desktop, app.id); !ok) {
+      desktop_error = ok.error();
+    }
   }
   if (prof_res && prof_res->autostart) {
     (void)set_app_autostart(paths, app, true, prof_res->autostart_delay);

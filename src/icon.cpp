@@ -75,6 +75,32 @@ bool is_event_handler_attr(std::string_view local) {
          std::isalpha(static_cast<unsigned char>(local[2])) != 0;
 }
 
+bool is_xml_name_char(unsigned char c) {
+  return std::isalnum(c) || c == '_' || c == '-' || c == '.' || c == ':';
+}
+
+bool is_safe_css_fragment_ref(std::string_view val) {
+  if (val.size() < 2 || val.front() != '#') return false;
+  for (size_t i = 1; i < val.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(val[i]);
+    if (!(is_xml_name_char(c) || c >= 0x80)) return false;
+  }
+  return true;
+}
+
+bool is_css_style_or_uri_attr(std::string_view local) {
+  static constexpr std::string_view kAttrs[] = {
+      "style", "fill", "stroke", "filter", "clip-path", "mask", "mask-image",
+      "cursor", "marker", "marker-start", "marker-mid", "marker-end",
+      "background", "background-image", "border-image", "border-image-source",
+      "list-style", "list-style-image", "content", "src", "shape-outside", "offset-path",
+  };
+  for (auto a : kAttrs) {
+    if (local == a) return true;
+  }
+  return false;
+}
+
 std::string sanitize_css_urls(std::string_view val) {
   std::string low = to_lower_ascii(val);
   std::string out;
@@ -93,9 +119,12 @@ std::string sanitize_css_urls(std::string_view val) {
       break;
     }
     std::string inner = trim_ascii(val.substr(pos + 4, close - (pos + 4)));
-    while (!inner.empty() && (inner.front() == '"' || inner.front() == '\'')) inner.erase(inner.begin());
-    while (!inner.empty() && (inner.back() == '"' || inner.back() == '\'')) inner.pop_back();
-    if (inner.starts_with("#")) {
+    if (inner.size() >= 2 &&
+        ((inner.front() == '"' && inner.back() == '"') ||
+         (inner.front() == '\'' && inner.back() == '\''))) {
+      inner = trim_ascii(std::string_view(inner).substr(1, inner.size() - 2));
+    }
+    if (is_safe_css_fragment_ref(inner)) {
       out.append(val.substr(cursor, (close + 1) - cursor));
     } else {
       out.append(val.substr(cursor, pos - cursor));
@@ -118,13 +147,10 @@ bool has_forbidden_active_uri(std::string_view low) {
 
 bool is_safe_href_value(std::string_view val) {
   std::string t = trim_ascii(val);
-  if (t.empty() || t.starts_with("#")) return true;
+  if (t.empty()) return true;
+  if (t.starts_with("#")) return is_safe_css_fragment_ref(t);
   std::string low = to_lower_ascii(t);
   return low.starts_with("data:image/png;base64,") || low.starts_with("data:image/jpeg;base64,");
-}
-
-bool is_xml_name_char(unsigned char c) {
-  return std::isalnum(c) || c == '_' || c == '-' || c == '.' || c == ':';
 }
 
 std::expected<std::string, std::string> sanitize_svg_xml_stream(std::string_view input) {
@@ -167,6 +193,7 @@ std::expected<std::string, std::string> sanitize_svg_xml_stream(std::string_view
     if (i >= input.size()) return std::unexpected("unterminated XML tag in SVG");
 
     if (input[i] == '?') {
+      if (style_depth > 0) return std::unexpected("SVG style block cannot contain processing instructions");
       size_t end_pi = input.find("?>", i + 1);
       if (end_pi == std::string_view::npos) return std::unexpected("unterminated processing instruction in SVG");
       std::string_view pi_body = input.substr(i + 1, end_pi - (i + 1));
@@ -197,6 +224,12 @@ std::expected<std::string, std::string> sanitize_svg_xml_stream(std::string_view
       if (skip_depth > 0) {
         --skip_depth;
       } else {
+        if (style_depth > 0 && local != "style") {
+          return std::unexpected("unexpected closing tag inside SVG style block");
+        }
+        if (is_disallowed_svg_tag(local)) {
+          return std::unexpected("unexpected closing tag for disallowed SVG element");
+        }
         if (local == "style" && style_depth > 0) --style_depth;
         if (local == "svg") saw_svg_close = true;
         out += "</";
@@ -204,6 +237,10 @@ std::expected<std::string, std::string> sanitize_svg_xml_stream(std::string_view
         out.push_back('>');
       }
       continue;
+    }
+
+    if (style_depth > 0) {
+      return std::unexpected("SVG style block cannot contain child elements");
     }
 
     size_t name_start = i;
@@ -252,6 +289,9 @@ std::expected<std::string, std::string> sanitize_svg_xml_stream(std::string_view
         while (i < input.size() && input[i] != q) ++i;
         if (i >= input.size()) return std::unexpected("unterminated attribute value in SVG");
         attr_val = input.substr(val_start, i - val_start);
+        if (attr_val.find('<') != std::string_view::npos) {
+          return std::unexpected("malformed quoted attribute in SVG");
+        }
         ++i;
       } else {
         size_t val_start = i;
@@ -261,11 +301,17 @@ std::expected<std::string, std::string> sanitize_svg_xml_stream(std::string_view
           ++i;
         }
         attr_val = input.substr(val_start, i - val_start);
+        if (attr_val.empty() || attr_val.find_first_of("\"'<=`") != std::string_view::npos) {
+          return std::unexpected("malformed unquoted attribute in SVG");
+        }
       }
 
       if (drop_tag) continue;
       std::string local_attr = local_xml_name(attr_name);
       if (is_event_handler_attr(local_attr)) continue;
+      if (is_css_style_or_uri_attr(local_attr) && attr_val.find('\\') != std::string_view::npos) {
+        return std::unexpected("SVG attribute contains forbidden CSS escape");
+      }
 
       std::string clean_val;
       if (local_attr == "href") {
@@ -298,7 +344,7 @@ std::expected<std::string, std::string> sanitize_svg_xml_stream(std::string_view
     }
   }
 
-  if (skip_depth != 0 || !saw_svg_open || !saw_svg_close) {
+  if (skip_depth != 0 || style_depth != 0 || !saw_svg_open || !saw_svg_close) {
     return std::unexpected("SVG structure invalid or incomplete");
   }
   return out;

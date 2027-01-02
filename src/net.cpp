@@ -188,16 +188,43 @@ bool is_strong_etag(std::string_view etag) {
   return !t.empty() && !t.starts_with("W/") && !t.starts_with("w/");
 }
 
-bool content_range_starts_at(std::string_view cr, uint64_t expected_start) {
+struct ParsedContentRange {
+  uint64_t start = 0;
+  uint64_t end = 0;
+  std::optional<uint64_t> total;
+};
+
+std::optional<ParsedContentRange> parse_content_range(std::string_view cr) {
   std::string low = to_lower_ascii(trim_ascii(cr));
-  if (!low.starts_with("bytes ")) return false;
+  if (!low.starts_with("bytes ")) return std::nullopt;
   std::string_view rest = std::string_view(low).substr(6);
   while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front()))) rest.remove_prefix(1);
   size_t dash = rest.find('-');
-  if (dash == std::string_view::npos || dash == 0) return false;
-  uint64_t start_val = 0;
-  auto r = std::from_chars(rest.data(), rest.data() + dash, start_val);
-  return r.ec == std::errc{} && r.ptr == rest.data() + dash && start_val == expected_start;
+  size_t slash = rest.find('/');
+  if (dash == std::string_view::npos || slash == std::string_view::npos || dash == 0 || slash <= dash + 1) {
+    return std::nullopt;
+  }
+  std::string_view s_sv = rest.substr(0, dash);
+  std::string_view e_sv = rest.substr(dash + 1, slash - (dash + 1));
+  std::string_view t_sv = rest.substr(slash + 1);
+  if (t_sv.empty()) return std::nullopt;
+  ParsedContentRange out;
+  auto r1 = std::from_chars(s_sv.data(), s_sv.data() + s_sv.size(), out.start);
+  auto r2 = std::from_chars(e_sv.data(), e_sv.data() + e_sv.size(), out.end);
+  if (r1.ec != std::errc{} || r1.ptr != s_sv.data() + s_sv.size() ||
+      r2.ec != std::errc{} || r2.ptr != e_sv.data() + e_sv.size() ||
+      out.end < out.start) {
+    return std::nullopt;
+  }
+  if (t_sv != "*") {
+    uint64_t tv = 0;
+    auto r3 = std::from_chars(t_sv.data(), t_sv.data() + t_sv.size(), tv);
+    if (r3.ec != std::errc{} || r3.ptr != t_sv.data() + t_sv.size() || tv == 0 || out.end >= tv) {
+      return std::nullopt;
+    }
+    out.total = tv;
+  }
+  return out;
 }
 
 bool is_retryable_http_status(long status, const HeaderState& headers) {
@@ -919,13 +946,26 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
             rc->wst->written = 0;
             rc->wst->total_expected = rc->headers->content_length.value_or(0);
           } else if (rc->resuming && code == 206) {
-            if (!rc->headers->content_range ||
-                !content_range_starts_at(*rc->headers->content_range, rc->wst->written)) {
+            auto cr = rc->headers->content_range ? parse_content_range(*rc->headers->content_range) : std::nullopt;
+            if (!cr || cr->start != rc->wst->written) {
               rc->wst->range_mismatch = true;
               return 0;
             }
-            if (rc->wst->total_expected == 0 && rc->headers->content_length) {
-              rc->wst->total_expected = rc->wst->written + *rc->headers->content_length;
+            if (cr->total) {
+              if ((rc->wst->total_expected > 0 && *cr->total != rc->wst->total_expected) ||
+                  cr->end + 1 != *cr->total) {
+                rc->wst->range_mismatch = true;
+                return 0;
+              }
+              rc->wst->total_expected = *cr->total;
+            } else {
+              if (rc->wst->total_expected > 0) {
+                rc->wst->range_mismatch = true;
+                return 0;
+              }
+              if (rc->headers->content_length) {
+                rc->wst->total_expected = rc->wst->written + *rc->headers->content_length;
+              }
             }
           } else if (!rc->resuming && code == 200 && rc->headers->content_length) {
             rc->wst->total_expected = *rc->headers->content_length;
@@ -969,6 +1009,11 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
         }
         wst.written = 0;
         wst.total_expected = headers.content_length.value_or(0);
+      } else if (resuming && status == 206) {
+        if (!rchk.checked ||
+            (res == CURLE_OK && wst.total_expected > 0 && wst.written != wst.total_expected)) {
+          wst.range_mismatch = true;
+        }
       }
 
       written_total = wst.written;
@@ -983,7 +1028,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
         }
         if (headers.last_modified) {
           final_last_modified = headers.last_modified;
-          if (!resume_validator) resume_validator = headers.last_modified;
+          if (!headers.etag && !resume_validator) resume_validator = headers.last_modified;
         }
       } else if (wst.total_expected > 0) {
         total_expected = wst.total_expected;
@@ -1015,6 +1060,9 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
         continue;
       }
 
+      if (wst.range_mismatch) {
+        return std::unexpected("server returned inconsistent partial content (HTTP 206) for " + current.normalized);
+      }
       if (res != CURLE_OK) {
         return std::unexpected("download failed for " + current.normalized + ": " + curl_easy_strerror(res));
       }

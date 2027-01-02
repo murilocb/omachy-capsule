@@ -532,6 +532,7 @@ Panel {
   }
 
   function open(payloadJson) {
+    syncFromStore(true)
     if (payloadJson && typeof payloadJson === "string" && payloadJson.length > 0) {
       try {
         var payload = JSON.parse(payloadJson)
