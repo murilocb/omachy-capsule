@@ -310,46 +310,99 @@ ColumnLayout {
     RowLayout {
       Layout.fillWidth: true
       spacing: Style.space(6)
-      TextField {
+      ColumnLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        placeholderText: catalog.t("editor.wmClass")
-        text: host.editWmClass
-        foreground: host.fg
-        accent: host.accentCol
-        onTextChanged: host.editWmClass = text
+        spacing: Style.space(2)
+        Text {
+          text: catalog.t("editor.wmClass")
+          textFormat: Text.PlainText
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        TextField {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          placeholderText: catalog.t("editor.wmClass")
+          text: host.editWmClass
+          foreground: host.fg
+          accent: host.accentCol
+          onTextChanged: host.editWmClass = text
+        }
       }
-      TextField {
-        Layout.preferredWidth: Style.space(110)
-        Layout.minimumWidth: Style.space(84)
-        placeholderText: catalog.t("editor.autostartDelay")
-        text: host.editAutostartDelay
-        foreground: host.fg
-        accent: host.accentCol
-        onTextChanged: host.editAutostartDelay = text
+      ColumnLayout {
+        Layout.preferredWidth: Style.space(125)
+        Layout.minimumWidth: Style.space(96)
+        spacing: Style.space(2)
+        Text {
+          text: catalog.t("editor.autostartDelay")
+          textFormat: Text.PlainText
+          elide: Text.ElideRight
+          Layout.fillWidth: true
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        TextField {
+          Layout.fillWidth: true
+          placeholderText: catalog.t("editor.autostartDelay")
+          text: host.editAutostartDelay
+          foreground: host.fg
+          accent: host.accentCol
+          onTextChanged: host.editAutostartDelay = text
+        }
       }
     }
 
     RowLayout {
       Layout.fillWidth: true
       spacing: Style.space(6)
-      TextField {
+      ColumnLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        placeholderText: catalog.t("editor.hidpi")
-        text: host.editHidpi
-        foreground: host.fg
-        accent: host.accentCol
-        onTextChanged: host.editHidpi = text
+        spacing: Style.space(2)
+        Text {
+          text: catalog.t("editor.hidpi")
+          textFormat: Text.PlainText
+          elide: Text.ElideRight
+          Layout.fillWidth: true
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        TextField {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          placeholderText: catalog.t("editor.hidpi")
+          text: host.editHidpi
+          foreground: host.fg
+          accent: host.accentCol
+          onTextChanged: host.editHidpi = text
+        }
       }
-      TextField {
+      ColumnLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        placeholderText: catalog.t("editor.wayland")
-        text: host.editWayland
-        foreground: host.fg
-        accent: host.accentCol
-        onTextChanged: host.editWayland = text
+        spacing: Style.space(2)
+        Text {
+          text: catalog.t("editor.wayland")
+          textFormat: Text.PlainText
+          elide: Text.ElideRight
+          Layout.fillWidth: true
+          font.family: host.fontFam
+          font.pixelSize: Style.font.caption
+          color: host.fgDim
+        }
+        TextField {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          placeholderText: catalog.t("editor.wayland")
+          text: host.editWayland
+          foreground: host.fg
+          accent: host.accentCol
+          onTextChanged: host.editWayland = text
+        }
       }
     }
 
@@ -508,11 +561,12 @@ ColumnLayout {
           foreground: host.fg
         }
         Button {
+          readonly property bool loadingHere: host.versionsLoading && !!host.selectedApp && host.versionsAppId === host.selectedApp.id
           iconText: "󰋚"
           iconSize: Style.font.caption
-          text: host.versionsLoading ? catalog.t("editor.loadingVersions") : catalog.t("editor.loadVersions")
+          text: loadingHere ? catalog.t("editor.loadingVersions") : catalog.t("editor.loadVersions")
           fontSize: Style.font.caption
-          enabled: !host.versionsLoading
+          enabled: !loadingHere
           bordered: true
           onClicked: {
             if (host.selectedApp) host.loadVersions(host.selectedApp.id)

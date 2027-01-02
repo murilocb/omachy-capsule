@@ -309,6 +309,13 @@ function setError(msg) {
   notify()
 }
 
+function clearNotice() {
+  if (data.notice !== "") {
+    data.notice = ""
+    notify()
+  }
+}
+
 function clearMessages() {
   if (data.notice !== "" || data.error !== "") {
     data.notice = ""
@@ -318,7 +325,7 @@ function clearMessages() {
 }
 
 function parseEnvelope(stdout) {
-  if (!stdout) return { ok: false, error: "Empty output" }
+  if (!stdout) return { ok: false, error: "" }
   var lines = String(stdout).trim().split(/\r?\n/)
   for (var i = lines.length - 1; i >= 0; i--) {
     var line = lines[i].trim()
@@ -330,7 +337,7 @@ function parseEnvelope(stdout) {
       }
     } catch (e) {}
   }
-  return { ok: false, error: "Invalid JSON output" }
+  return { ok: false, error: "" }
 }
 
 function parseDropUrls(urls) {

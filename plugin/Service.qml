@@ -90,7 +90,7 @@ Item {
   // Coalesce watcher, action and panel refreshes into one process and /proc scan.
   function refreshList() {
     if (!ready) {
-      if (!Store.data.cliMissing && !executableProbe.running && !statusProc.running && !buildProc.running) {
+      if (!executableProbe.running && !statusProc.running && !buildProc.running) {
         initialize()
       }
       return
@@ -187,7 +187,7 @@ Item {
       usedDelta: false,
       speedBps: 0,
       etaSeconds: -1,
-      message: "Queued..."
+      message: strings.t("service.queued")
     })
     if (!updateProc.running && updateQueue.length === 0 && currentUpdateId === "") {
       updateBatchError = ""
@@ -251,7 +251,7 @@ Item {
       usedDelta: false,
       speedBps: 0,
       etaSeconds: -1,
-      message: "Starting update..."
+      message: strings.t("service.startingUpdate")
     })
     updateProc.command = args
     updateProc.running = true
@@ -553,6 +553,9 @@ Item {
       if (code === 0) {
         root.statusStdout = ""
         statusProc.running = true
+      } else if (!buildProc.running) {
+        retryTimer.interval = 15000
+        retryTimer.restart()
       }
     }
   }

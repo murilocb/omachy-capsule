@@ -179,6 +179,24 @@ std::expected<AppLock, std::string> AppLock::acquire(const Paths& paths,
   return lock;
 }
 
+std::expected<AppLock, std::string> AppLock::acquire_shared_gate(const Paths& paths,
+                                                                 bool tighten_modes) {
+  if (auto ok = paths.ensure_dirs(tighten_modes); !ok) return std::unexpected(ok.error());
+  AppLock lock;
+  lock.gate_ = ::open(paths.locks_dir().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (lock.gate_ < 0)
+    return std::unexpected("Capsule library is busy, retry after current operations finish");
+  bool gate_ok = false;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    if (::flock(lock.gate_, LOCK_SH | LOCK_NB) == 0) { gate_ok = true; break; }
+    if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) break;
+    if (attempt < 4) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  if (!gate_ok)
+    return std::unexpected("Capsule library is busy, retry after current operations finish");
+  return lock;
+}
+
 Json SyncReport::to_json() const {
   Json j = Json::object();
   auto to_arr = [](const std::vector<std::string>& v) {
@@ -486,9 +504,27 @@ std::expected<void, std::string> write_desktop(const fs::path& path, const Deskt
   return ok;
 }
 
+struct FileStatIdentity {
+  dev_t dev = 0;
+  ino_t ino = 0;
+  off_t size = 0;
+  time_t mtime_sec = 0;
+  long mtime_nsec = 0;
+  bool valid = false;
+
+  bool operator==(const FileStatIdentity& other) const = default;
+};
+
+FileStatIdentity capture_file_identity(const fs::path& p) {
+  struct stat st{};
+  if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return {};
+  return FileStatIdentity{st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec, true};
+}
+
 struct PreparedAppImage {
   ExtractedAppImage extracted;
   std::string sha256;
+  FileStatIdentity identity;
 };
 
 std::expected<AppRecord, std::string> integrate_appimage_impl(
@@ -549,6 +585,20 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
 
   auto lock = AppLock::acquire(paths, app_id);
   if (!lock) return std::unexpected(lock.error());
+
+  if (prepared && prepared->identity.valid) {
+    auto cur_id = capture_file_identity(canon_src);
+    if (!cur_id.valid || !(cur_id == prepared->identity)) {
+      auto ex = extract_metadata(canon_src);
+      if (!ex) return std::unexpected(ex.error());
+      owned_extracted = std::move(*ex);
+      extracted = &*owned_extracted;
+      if (opts.download_name && extracted->synthetic_fallback)
+        extracted->desktop = DesktopFile::synthetic(friendly_name_from_filename(logical), slugify(logical.stem().string()));
+      preview = extracted->to_preview(logical);
+      prepared = nullptr;
+    }
+  }
 
   auto existing_res = db.get_app(app_id);
   if (!existing_res) return std::unexpected(existing_res.error());
@@ -633,9 +683,20 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
     if (auto ok = set_file_mode(dest_path, 0755); !ok) return std::unexpected(ok.error());
   }
 
-  auto restore_moved_src = [&]() {
-    if (moved_by_promote && !opts.download_name) {
-      (void)::renameat2(AT_FDCWD, dest_path.c_str(), AT_FDCWD, canon_src.c_str(), RENAME_NOREPLACE);
+  std::optional<fs::path> created_icon;
+  bool created_desktop = false;
+  auto cleanup_on_failure = [&]() {
+    std::error_code cec;
+    if (created_desktop && !existing) fs::remove(*desktop_path, cec);
+    if (created_icon && (!existing || !existing->icon_path || *existing->icon_path != created_icon->string())) {
+      fs::remove(*created_icon, cec);
+    }
+    if (publish) {
+      if (moved_by_promote && !opts.download_name) {
+        (void)::renameat2(AT_FDCWD, dest_path.c_str(), AT_FDCWD, canon_src.c_str(), RENAME_NOREPLACE);
+      } else {
+        fs::remove(dest_path, cec);
+      }
     }
   };
 
@@ -643,14 +704,10 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   if (extracted->icon) {
     fs::path ic = paths.icons_dir() / (app_id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
     if (auto ok = atomic_write_bytes(ic, extracted->icon->bytes, 0644); !ok) {
-      restore_moved_src();
+      cleanup_on_failure();
       return std::unexpected(ok.error());
     }
-    if (existing && existing->icon_path && *existing->icon_path != ic.string()) {
-      if (auto old_c = ensure_contained(*existing->icon_path, paths.icons_dir()); old_c) {
-        fs::remove(*old_c, ec);
-      }
-    }
+    created_icon = ic;
     icon_path = ic;
   } else if (existing && existing->icon_path && fs::is_regular_file(*existing->icon_path, ec)) {
     icon_path = fs::path(*existing->icon_path);
@@ -658,7 +715,7 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
 
   auto prof_res = db.get_launch_profile(app_id);
   if (!prof_res) {
-    restore_moved_src();
+    cleanup_on_failure();
     return std::unexpected(prof_res.error());
   }
 
@@ -669,9 +726,10 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   }
   if (keep_hidden) df.set("NoDisplay", "true");
   if (auto ok = write_desktop(*desktop_path, df, app_id); !ok) {
-    restore_moved_src();
+    cleanup_on_failure();
     return std::unexpected(ok.error());
   }
+  created_desktop = true;
 
   std::optional<std::string> symlink_path = existing ? existing->symlink_path : std::nullopt;
 
@@ -709,8 +767,13 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   rec.updated_at = now;
 
   if (auto ok = db.upsert_app(rec); !ok) {
-    restore_moved_src();
+    cleanup_on_failure();
     return std::unexpected(ok.error());
+  }
+  if (icon_path && existing && existing->icon_path && *existing->icon_path != icon_path->string()) {
+    if (auto old_c = ensure_contained(*existing->icon_path, paths.icons_dir()); old_c) {
+      fs::remove(*old_c, ec);
+    }
   }
   if (existing && existing->sha256 != rec.sha256) {
     if (auto ok = db.clear_available_update(app_id); !ok) return std::unexpected(ok.error());
@@ -848,7 +911,8 @@ std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& path
   if (base.empty()) base = "app.AppImage";
   std::string cand = base;
   uint32_t counter = 1;
-  while (fs::exists(trash_files / cand, ec) || fs::exists(trash_info / (cand + ".trashinfo"), ec)) {
+  while (fs::exists(fs::symlink_status(trash_files / cand, ec)) ||
+         fs::exists(fs::symlink_status(trash_info / (cand + ".trashinfo"), ec))) {
     cand = base + "." + std::to_string(counter++);
   }
 
@@ -872,15 +936,40 @@ std::expected<fs::path, std::string> move_to_freedesktop_trash(const Paths& path
   }
 
   if (::renameat2(AT_FDCWD, canon.c_str(), AT_FDCWD, dest_file.c_str(), RENAME_NOREPLACE) != 0) {
-    if (errno != EXDEV || !fs::is_regular_file(canon, ec)) {
+    if (errno == EXDEV && fs::is_regular_file(canon, ec)) {
+      if (auto ok = atomic_install_file(canon, dest_file, 0600, nullptr, false); !ok) {
+        fs::remove(info_path, ec);
+        return std::unexpected(ok.error());
+      }
+      if (!fs::remove(canon, ec)) {
+        fs::remove(dest_file, ec);
+        fs::remove(info_path, ec);
+        return std::unexpected("could not remove original: " + canon.string());
+      }
+    } else if (errno == EXDEV && fs::is_directory(canon, ec)) {
+      std::string stage_tmpl = (trash_files / ".capsule-trash-XXXXXX").string();
+      char* stage_raw = ::mkdtemp(stage_tmpl.data());
+      if (!stage_raw) {
+        fs::remove(info_path, ec);
+        return std::unexpected("cannot stage directory for trash: " + canon.string());
+      }
+      fs::path stage_dir(stage_raw);
+      fs::copy(canon, stage_dir, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+      if (ec || ::renameat2(AT_FDCWD, stage_dir.c_str(), AT_FDCWD, dest_file.c_str(), RENAME_NOREPLACE) != 0) {
+        fs::remove_all(stage_dir, ec);
+        fs::remove(info_path, ec);
+        return std::unexpected("cannot copy directory to trash: " + canon.string());
+      }
+      fs::remove_all(canon, ec);
+      if (ec) {
+        fs::remove_all(dest_file, ec);
+        fs::remove(info_path, ec);
+        return std::unexpected("could not remove original directory: " + canon.string());
+      }
+    } else {
       fs::remove(info_path, ec);
       return std::unexpected("cannot move to trash: " + canon.string());
     }
-    if (auto ok = atomic_install_file(canon, dest_file, 0600, nullptr, false); !ok) {
-      fs::remove(info_path, ec);
-      return std::unexpected(ok.error());
-    }
-    if (!fs::remove(canon, ec)) return std::unexpected("could not remove original: " + canon.string());
   }
   return dest_file;
 }
@@ -1010,6 +1099,11 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths, Database
   }
 
   auto prepare_one = [](SyncWork& w) {
+    auto id_before = capture_file_identity(w.path);
+    if (!id_before.valid) {
+      w.err = "file disappeared before sync: " + w.path.string();
+      return;
+    }
     if (!w.is_update) {
       auto insp = inspect_appimage(w.path);
       if (!insp || !format_is_valid(insp->format)) {
@@ -1027,7 +1121,11 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths, Database
       w.err = (w.is_update ? ("failed to refresh " + *w.id_override + ": ") : ("failed to integrate " + w.path.string() + ": ")) + sha.error();
       return;
     }
-    w.prepared = PreparedAppImage{.extracted = std::move(*ex), .sha256 = std::move(*sha)};
+    auto id_after = capture_file_identity(w.path);
+    if (!id_after.valid || !(id_before == id_after)) {
+      return;
+    }
+    w.prepared = PreparedAppImage{.extracted = std::move(*ex), .sha256 = std::move(*sha), .identity = id_after};
   };
 
   if (work.size() >= 2) {
@@ -1405,10 +1503,11 @@ uint64_t dir_size_bytes(const fs::path& dir) {
 bool is_protected_dir_name(std::string_view low) {
   if (low.size() < 4) return true;
   static constexpr std::string_view kDeny[] = {
-      "app", "apps", "bin", "cache", "config", "data", "desktop", "etc",
-      "fontconfig", "git", "glib", "gnome", "gtk", "hypr", "kde", "local",
-      "mesa", "mesa_shader_cache", "nvidia", "omarchy", "pipewire", "pulse",
-      "qt5ct", "qt6ct", "share", "state", "systemd", "tmp", "trash", "xdg",
+      "app", "apps", "autostart", "bin", "cache", "capsule", "config", "data",
+      "desktop", "etc", "fontconfig", "git", "glib", "gnome", "gtk", "hypr",
+      "kde", "local", "mesa", "mesa_shader_cache", "nvidia", "omarchy",
+      "pipewire", "pulse", "qt5ct", "qt6ct", "share", "state", "systemd",
+      "tmp", "trash", "xdg",
   };
   for (auto d : kDeny) {
     if (low == d) return true;
@@ -1455,6 +1554,15 @@ std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppReco
   fs::path xdg_cache = paths.cache_dir.empty() ? (paths.home_dir / ".cache") : paths.cache_dir.parent_path();
   std::vector<fs::path> seen;
 
+  std::vector<fs::path> protected_exact;
+  for (const auto& pp : {paths.config_dir, paths.cache_dir, paths.autostart_dir}) {
+    if (!pp.empty()) {
+      std::error_code pec;
+      fs::path pc = fs::weakly_canonical(pp, pec);
+      protected_exact.push_back(pec ? pp : std::move(pc));
+    }
+  }
+
   auto check_root = [&](const fs::path& root, std::string_view kind) {
     if (!fs::is_directory(root, ec)) return;
     for (const auto& n : names) {
@@ -1465,6 +1573,7 @@ std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppReco
         if (!fs::is_directory(fs::symlink_status(cand, ec))) continue;
         auto contained = ensure_contained(cand, root);
         if (!contained) continue;
+        if (std::find(protected_exact.begin(), protected_exact.end(), *contained) != protected_exact.end()) continue;
         if (std::find(seen.begin(), seen.end(), *contained) != seen.end()) continue;
         seen.push_back(*contained);
         out.push_back(AppDataDir{
@@ -1848,17 +1957,25 @@ std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::st
   ::close(pipefd[1]);
   std::string out;
   char buf[1024];
-  ssize_t n = 0;
-  while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0) {
+  while (true) {
+    ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
     if (out.size() + static_cast<size_t>(n) > 16384) break;
     out.append(buf, static_cast<size_t>(n));
   }
   ::close(pipefd[0]);
 
   int status = 0;
-  ::waitpid(pid, &status, 0);
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    return std::optional<std::string>{std::nullopt}; // user cancelled
+  pid_t wr = -1;
+  do {
+    wr = ::waitpid(pid, &status, 0);
+  } while (wr < 0 && errno == EINTR);
+  if (wr != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return std::optional<std::string>{std::nullopt};
   }
   std::string trimmed = trim_ascii(out);
   if (trimmed.empty()) return std::optional<std::string>{std::nullopt};
@@ -1945,7 +2062,7 @@ std::expected<std::vector<VerifyItemResult>, std::string> verify_installed_apps(
       }
       if (sig_file) {
         bool ok_gpg = run_cmd_checked({
-            gpg_bin->string(), "--batch", "--no-tty", "--verify",
+            gpg_bin->string(), "--batch", "--no-tty", "--no-autostart", "--verify",
             sig_file->string(), p.string(),
         }, 15);
         r.gpg_status = ok_gpg ? "valid" : "untrusted_or_failed";
@@ -1953,8 +2070,9 @@ std::expected<std::vector<VerifyItemResult>, std::string> verify_installed_apps(
         auto sig_txt = read_elf_section_trimmed(p, *elf_insp->sig_section, 16384);
         auto payload_sha = sha256_appimage_payload_for_sig(p, *elf_insp);
         if (sig_txt && payload_sha && !sig_txt->empty()) {
-          std::string tmpl = (fs::temp_directory_path() / "capsule-gpg-XXXXXX").string();
-          if (char* td = ::mkdtemp(tmpl.data()); td) {
+          fs::path tmp_root = fs::temp_directory_path(ec);
+          std::string tmpl = ec ? std::string() : (tmp_root / "capsule-gpg-XXXXXX").string();
+          if (char* td = tmpl.empty() ? nullptr : ::mkdtemp(tmpl.data()); td) {
             fs::path tmp_dir(td);
             (void)set_file_mode(tmp_dir, 0700);
             fs::path sf = tmp_dir / "sig.asc";
@@ -1967,7 +2085,7 @@ std::expected<std::vector<VerifyItemResult>, std::string> verify_installed_apps(
               std::ofstream od(df, std::ios::binary);
               od.write(payload_sha->data(), static_cast<std::streamsize>(payload_sha->size()));
             }
-            if (run_cmd_checked({gpg_bin->string(), "--batch", "--no-tty", "--verify", sf.string(), df.string()}, 15)) {
+            if (run_cmd_checked({gpg_bin->string(), "--batch", "--no-tty", "--no-autostart", "--verify", sf.string(), df.string()}, 15)) {
               r.gpg_status = "embedded_trusted";
             } else if (elf_insp->has_embedded_sig_key && elf_insp->sig_key_section) {
               auto key_txt = read_elf_section_trimmed(p, *elf_insp->sig_key_section, 32768);
@@ -1981,8 +2099,8 @@ std::expected<std::vector<VerifyItemResult>, std::string> verify_installed_apps(
                   ok.write(key_txt->data(), static_cast<std::streamsize>(key_txt->size()));
                 }
                 std::pair<std::string, std::string> env_pair{"GNUPGHOME", gnupg_dir.string()};
-                (void)run_cmd_checked({gpg_bin->string(), "--batch", "--no-tty", "--import", kf.string()}, 15, env_pair);
-                if (run_cmd_checked({gpg_bin->string(), "--batch", "--no-tty", "--verify", sf.string(), df.string()}, 15, env_pair)) {
+                (void)run_cmd_checked({gpg_bin->string(), "--batch", "--no-tty", "--no-autostart", "--import", kf.string()}, 15, env_pair);
+                if (run_cmd_checked({gpg_bin->string(), "--batch", "--no-tty", "--no-autostart", "--verify", sf.string(), df.string()}, 15, env_pair)) {
                   r.gpg_status = "embedded_self_signed";
                 } else {
                   r.gpg_status = "embedded_invalid";

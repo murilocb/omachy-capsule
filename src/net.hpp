@@ -33,6 +33,7 @@ struct DownloadSummary {
   std::string sha512;
   std::string final_url;
   std::optional<std::string> etag;
+  std::optional<std::string> last_modified;
 };
 
 enum HashFlags : uint32_t {
@@ -72,7 +73,8 @@ public:
       std::optional<std::string_view> accept,
       size_t max_bytes,
       bool metadata_only = false,
-      std::optional<std::string_view> gitlab_token = std::nullopt) const;
+      std::optional<std::string_view> gitlab_token = std::nullopt,
+      std::optional<std::string_view> gitlab_token_host = std::nullopt) const;
 
   /// Returns std::nullopt if server returned HTTP 200 (no Range support) instead of 206.
   std::expected<std::optional<std::vector<uint8_t>>, std::string> get_range(

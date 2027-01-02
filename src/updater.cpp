@@ -237,6 +237,41 @@ std::string normalize_asset_sep(std::string_view s) {
   return out;
 }
 
+std::string url_host_lower(std::string_view url) {
+  std::string s = trim_ascii(url);
+  size_t scheme = s.find("://");
+  if (scheme == std::string::npos) return {};
+  std::string_view rest = std::string_view(s).substr(scheme + 3);
+  size_t end = rest.find_first_of("/?#");
+  std::string_view auth = (end == std::string_view::npos) ? rest : rest.substr(0, end);
+  size_t at = auth.rfind('@');
+  if (at != std::string_view::npos) auth = auth.substr(at + 1);
+  if (!auth.empty() && auth.front() == '[') {
+    size_t rb = auth.find(']');
+    if (rb != std::string_view::npos) return to_lower_ascii(auth.substr(1, rb - 1));
+  }
+  size_t colon = auth.find(':');
+  if (colon != std::string_view::npos) auth = auth.substr(0, colon);
+  return to_lower_ascii(auth);
+}
+
+std::string strip_etag_quotes(std::string_view raw) {
+  std::string ver = trim_ascii(raw);
+  if (ver.size() >= 2 && (ver[0] == 'W' || ver[0] == 'w') && ver[1] == '/') {
+    ver.erase(0, 2);
+  }
+  while (!ver.empty() && ver.front() == '"') ver.erase(ver.begin());
+  while (!ver.empty() && ver.back() == '"') ver.pop_back();
+  return ver;
+}
+
+bool url_path_ends_with_yml(std::string_view url) {
+  size_t qf = url.find_first_of("?#");
+  std::string_view path = (qf == std::string_view::npos) ? url : url.substr(0, qf);
+  std::string low = to_lower_ascii(path);
+  return low.ends_with(".yml") || low.ends_with(".yaml");
+}
+
 struct VerifiedDownload {
   std::string download_url;
   std::optional<std::string> digest;
@@ -248,7 +283,8 @@ VerifiedDownload resolve_asset_verification(
     const ReleaseAssetCandidate& chosen,
     const std::vector<ReleaseAssetCandidate>& all_assets,
     AppImageArch arch,
-    std::optional<std::string_view> gitlab_token = std::nullopt) {
+    std::optional<std::string_view> gitlab_token = std::nullopt,
+    std::optional<std::string_view> gitlab_token_host = std::nullopt) {
   std::string chosen_low = to_lower_ascii(chosen.name);
   std::string zsync_name_low = chosen_low + ".zsync";
 
@@ -266,7 +302,7 @@ VerifiedDownload resolve_asset_verification(
     for (const auto* a : sum_assets) {
       if (tried++ >= 4) break;
       auto fetched = client.get_bytes(a->url, std::nullopt, std::nullopt, std::nullopt,
-                                      512 * 1024, false, gitlab_token);
+                                      512 * 1024, false, gitlab_token, gitlab_token_host);
       if (fetched && !fetched->not_modified) {
         std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
         if (auto found_sha = parse_sha256sums_for_file(sv, chosen.name); found_sha) {
@@ -325,7 +361,7 @@ VerifiedDownload resolve_asset_verification(
   std::string chosen_norm = normalize_asset_sep(chosen.name);
   for (const auto* ya : yml_assets) {
     auto fetched = client.get_bytes(ya->url, std::nullopt, std::nullopt, std::nullopt,
-                                    256 * 1024, false, gitlab_token);
+                                    256 * 1024, false, gitlab_token, gitlab_token_host);
     if (!fetched || fetched->not_modified) continue;
     std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
     auto parsed = parse_electron_latest_yml(sv, "https://example.invalid/", chosen.name, arch);
@@ -527,6 +563,9 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
   }
   std::string base = (src.url && !src.url->empty()) ? *src.url : "https://gitlab.com";
   while (!base.empty() && base.back() == '/') base.pop_back();
+  std::string gl_host = url_host_lower(base);
+  std::optional<std::string_view> scoped_gl_token =
+      (gl_host == "gitlab.com") ? gitlab_token : std::nullopt;
   std::string encoded;
   for (char c : *src.repo) {
     if (c == '/') encoded += "%2F";
@@ -539,7 +578,8 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
       (src.etag && !bypass_etag) ? std::optional<std::string_view>(*src.etag) : std::nullopt;
   auto fetched = client.get_bytes(api_url,
                                   send_etag,
-                                  std::nullopt, std::nullopt, kMaxMetadataBytes, false, gitlab_token);
+                                  std::nullopt, std::nullopt, kMaxMetadataBytes, false,
+                                  scoped_gl_token, std::optional<std::string_view>("gitlab.com"));
   if (!fetched) return std::unexpected(fetched.error());
   if (fetched->not_modified) return std::nullopt;
 
@@ -579,7 +619,8 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
       if (const Json* lks = rel.find("_links"); lks && lks->is_object()) {
         if (auto su = lks->get_string("self"); su && su->starts_with("https://")) page_url = *su;
       }
-      auto ver = resolve_asset_verification(client, cands[*idx], all_links, arch, gitlab_token);
+      auto ver = resolve_asset_verification(client, cands[*idx], all_links, arch,
+                                            scoped_gl_token, std::optional<std::string_view>("gitlab.com"));
       return ResolvedRelease{
           .version = *tag,
           .asset_name = cands[*idx].name,
@@ -600,14 +641,14 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_electron_yml(
     const HttpClient& client, const UpdateSource& src, AppImageArch arch) {
   if (!src.url || src.url->empty()) return std::unexpected("electron-yml source missing URL");
   std::string base = trim_ascii(*src.url);
-  std::string low = to_lower_ascii(base);
   std::vector<std::string> urls;
-  if (low.ends_with(".yml") || low.ends_with(".yaml")) {
+  if (url_path_ends_with_yml(base)) {
     urls.push_back(base);
   } else {
     while (!base.empty() && base.back() == '/') base.pop_back();
-    if (arch == AppImageArch::Aarch64) urls.push_back(base + "/latest-linux-arm64.yml");
-    urls.push_back(base + "/latest-linux.yml");
+    for (std::string_view name : electron_yml_names_for_arch(arch)) {
+      urls.push_back(base + "/" + std::string(name));
+    }
   }
 
   std::optional<std::string_view> glob =
@@ -619,7 +660,7 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_electron_yml(
 
   std::string last_err = "failed fetching electron-builder manifest";
   for (size_t i = 0; i < urls.size(); ++i) {
-    auto fetched = client.get_bytes(urls[i], i == 0 ? send_etag : std::nullopt,
+    auto fetched = client.get_bytes(urls[i], send_etag,
                                     std::nullopt, std::nullopt, kMaxMetadataBytes);
     if (!fetched) {
       last_err = fetched.error();
@@ -682,9 +723,8 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_static_src(
   if (fetched->not_modified) return std::nullopt;
   if (!fetched->etag && !fetched->last_modified)
     return std::unexpected("static source has no ETag or Last-Modified, cannot determine version");
-  std::string ver = fetched->etag.value_or(fetched->last_modified.value_or(""));
-  while (!ver.empty() && ver.front() == '"') ver.erase(ver.begin());
-  while (!ver.empty() && ver.back() == '"') ver.pop_back();
+  std::string ver = fetched->etag ? strip_etag_quotes(*fetched->etag)
+                                  : trim_ascii(fetched->last_modified.value_or(""));
   return ResolvedRelease{
       .version = ver.empty() ? "latest" : ver,
       .download_url = *src.url,
@@ -767,6 +807,9 @@ std::expected<ResolvedRelease, std::string> resolve_specific_tag(
     }
     std::string base = (src.url && !src.url->empty()) ? *src.url : "https://gitlab.com";
     while (!base.empty() && base.back() == '/') base.pop_back();
+    std::string gl_host = url_host_lower(base);
+    std::optional<std::string_view> scoped_gl_token =
+        (gl_host == "gitlab.com") ? gitlab_token : std::nullopt;
     std::string encoded;
     for (char c : *src.repo) {
       if (c == '/') encoded += "%2F";
@@ -774,7 +817,8 @@ std::expected<ResolvedRelease, std::string> resolve_specific_tag(
     }
     std::string api_url = base + "/api/v4/projects/" + encoded + "/releases/" + *enc_tag;
     auto fetched = client.get_bytes(api_url, std::nullopt, std::nullopt, std::nullopt,
-                                    kMaxMetadataBytes, false, gitlab_token);
+                                    kMaxMetadataBytes, false, scoped_gl_token,
+                                    std::optional<std::string_view>("gitlab.com"));
     if (!fetched) return std::unexpected(fetched.error());
     std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
     auto json = Json::parse(sv);
@@ -782,14 +826,17 @@ std::expected<ResolvedRelease, std::string> resolve_specific_tag(
     const Json* assets = json->find("assets");
     const Json* links = (assets && assets->is_object()) ? assets->find("links") : nullptr;
     if (!links || !links->is_array()) return std::unexpected("no release assets found for tag");
+    std::vector<ReleaseAssetCandidate> all_links;
     std::vector<ReleaseAssetCandidate> cands;
     for (const auto& l : links->as_array()) {
       auto name = l.get_string("name");
       auto direct = l.get_string("direct_asset_url");
       auto url = direct ? direct : l.get_string("url");
       if (!name || !url) continue;
+      ReleaseAssetCandidate cand{.name = *name, .url = *url};
+      all_links.push_back(cand);
       if (to_lower_ascii(*name).ends_with(".appimage") || to_lower_ascii(*url).ends_with(".appimage")) {
-        cands.push_back(ReleaseAssetCandidate{.name = *name, .url = *url});
+        cands.push_back(std::move(cand));
       }
     }
     std::optional<std::string_view> glob =
@@ -798,15 +845,18 @@ std::expected<ResolvedRelease, std::string> resolve_specific_tag(
             : std::nullopt;
     auto idx = pick_best_asset_index(cands, glob, arch);
     if (!idx) return std::unexpected("no matching AppImage asset found in GitLab release");
+    auto ver = resolve_asset_verification(client, cands[*idx], all_links, arch,
+                                          scoped_gl_token, std::optional<std::string_view>("gitlab.com"));
     return ResolvedRelease{
         .version = json->get_string("tag_name").value_or(std::string(tag)),
         .asset_name = cands[*idx].name,
-        .download_url = cands[*idx].url,
-        .verification = "none",
+        .download_url = std::move(ver.download_url),
+        .digest = std::move(ver.digest),
+        .verification = std::move(ver.verification),
     };
   }
 
-  return std::unexpected("selecting a specific version is only supported for GitHub, GitLab, and Codeberg sources");
+  return std::unexpected("selecting a specific version is only supported for GitHub, GitLab, Codeberg, and Forgejo sources");
 }
 
 CheckItemResult check_single_app(const HttpClient& client,
@@ -1171,7 +1221,12 @@ std::expected<std::vector<CheckItemResult>, std::string> check_updates(
   size_t next_idx = 0;
   std::mutex q_mtx;
   std::mutex r_mtx;
-  std::vector<std::pair<UpdateSource, CheckItemResult>> collected;
+  struct CollectedCheck {
+    UpdateSource src;
+    CheckItemResult item;
+    std::optional<std::string> orig_sha256;
+  };
+  std::vector<CollectedCheck> collected;
   collected.reserve(work.size());
 
   size_t workers = std::min(kMaxConcurrency, work.size());
@@ -1191,27 +1246,31 @@ std::expected<std::vector<CheckItemResult>, std::string> check_updates(
             idx = next_idx++;
           }
           auto [app, src] = work[idx];
+          std::optional<std::string> orig_sha = app.sha256;
           CheckItemResult item = check_single_app(client, app, src, ght, glt);
           std::lock_guard lk(r_mtx);
-          collected.emplace_back(std::move(src), std::move(item));
+          collected.push_back(CollectedCheck{std::move(src), std::move(item), std::move(orig_sha)});
         }
       });
     }
   }
 
   std::vector<std::tuple<std::string, std::string, std::string>> newly_notifiable;
-  for (auto& [src, item] : collected) {
+  for (auto& [src, item, orig_sha] : collected) {
     auto lock = AppLock::acquire(paths, src.app_id);
     auto current = db.get_update_source(src.app_id);
     auto app = db.get_app(src.app_id);
     if (!lock || !current || !*current || !src.same_origin(**current) || !app || !*app ||
-        (*app)->version != item.current_version) {
+        (*app)->version != item.current_version || (*app)->sha256 != orig_sha) {
       item.status = "error";
       item.error = "App or source changed during check, please retry";
     } else {
       src.allow_unverified = (*current)->allow_unverified;
       src.pinned = (*current)->pinned;
       src.notified_version = (*current)->notified_version;
+      if (src.pinned) {
+        item.status = "pinned";
+      }
       if (auto ok = db.upsert_update_source(src); !ok) {
         item.status = "error";
         item.error = ok.error();
@@ -1483,6 +1542,8 @@ std::expected<UpdateApplyResult, std::string> apply_update(
       if (to_lower_ascii(summary.sha1) != exp) {
         return std::unexpected("SHA-1 mismatch for '" + app.name + "'");
       }
+    } else {
+      return std::unexpected("unsupported digest algorithm for '" + app.name + "'");
     }
   }
 
@@ -1594,7 +1655,12 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   app.file_mtime = file_mtime_seconds(app_path);
   app.updated_at = now_iso();
 
-  if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+  if (auto ok = db.upsert_app(app); !ok) {
+    if (new_backup_path && fs::is_regular_file(*new_backup_path, ec)) {
+      (void)atomic_install_file(*new_backup_path, app_path, 0755, nullptr, true);
+    }
+    return std::unexpected(ok.error());
+  }
   if (prof_res && prof_res->autostart) {
     (void)set_app_autostart(paths, app, true, prof_res->autostart_delay);
   }
@@ -1802,7 +1868,9 @@ std::optional<UpdateSource> infer_source_from_download_url(std::string_view url,
        }) {
     if (!no_qf_low.starts_with(prefix)) continue;
     auto parts = split_path(no_qf.substr(prefix.size()));
-    if (parts.size() >= 6 && parts[2] == "releases" && parts[3] == "download") {
+    bool is_dl = (parts.size() >= 6 && parts[2] == "releases" && parts[3] == "download") ||
+                 (parts.size() >= 6 && parts[2] == "releases" && parts[3] == "latest" && parts[4] == "download");
+    if (is_dl) {
       std::string slug = std::string(parts[0]) + "/" + std::string(parts[1]);
       if (is_valid_repo_slug(slug, false)) {
         UpdateSource src;
@@ -1931,6 +1999,9 @@ std::expected<AppRecord, std::string> install_from_repo(
     return std::unexpected(sp.error());
   }
 
+  auto dl_gate = AppLock::acquire_shared_gate(paths);
+  if (!dl_gate) return std::unexpected(dl_gate.error());
+
   std::string tmp_tmpl = (appimages_dir / ".capsule-repo-XXXXXX").string();
   int tmp_fd = ::mkstemp(tmp_tmpl.data());
   if (tmp_fd < 0) return std::unexpected("failed to create temp file for download");
@@ -2006,6 +2077,8 @@ std::expected<AppRecord, std::string> install_from_repo(
       if (to_lower_ascii(summary.sha1) != exp) {
         return std::unexpected("SHA-1 mismatch downloading " + resolved->asset_name);
       }
+    } else {
+      return std::unexpected("unsupported digest algorithm downloading " + resolved->asset_name);
     }
   }
 
@@ -2268,6 +2341,9 @@ std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
     }
     std::string base = (src.url && !src.url->empty()) ? *src.url : "https://gitlab.com";
     while (!base.empty() && base.back() == '/') base.pop_back();
+    std::string gl_host = url_host_lower(base);
+    std::optional<std::string_view> scoped_gl_token =
+        (gl_host == "gitlab.com") ? glt : std::nullopt;
     std::string encoded;
     for (char c : *src.repo) {
       if (c == '/') encoded += "%2F";
@@ -2275,7 +2351,8 @@ std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
     }
     std::string api_url = base + "/api/v4/projects/" + encoded + "/releases?per_page=30";
     auto fetched = client.get_bytes(api_url, std::nullopt, std::nullopt, std::nullopt,
-                                    kMaxMetadataBytes, false, glt);
+                                    kMaxMetadataBytes, false, scoped_gl_token,
+                                    std::optional<std::string_view>("gitlab.com"));
     if (!fetched) return std::unexpected(fetched.error());
     std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
     auto json = Json::parse(sv);
@@ -2330,14 +2407,14 @@ std::expected<ElectronYmlRelease, std::string> probe_electron_yml_url(
     AppImageArch target_arch) {
   std::string base = trim_ascii(base_url);
   if (!base.starts_with("https://")) return std::unexpected("electron-yml URL must use https://");
-  std::string low = to_lower_ascii(base);
   std::vector<std::string> urls;
-  if (low.ends_with(".yml") || low.ends_with(".yaml")) {
+  if (url_path_ends_with_yml(base)) {
     urls.push_back(base);
   } else {
     while (!base.empty() && base.back() == '/') base.pop_back();
-    if (target_arch == AppImageArch::Aarch64) urls.push_back(base + "/latest-linux-arm64.yml");
-    urls.push_back(base + "/latest-linux.yml");
+    for (std::string_view name : electron_yml_names_for_arch(target_arch)) {
+      urls.push_back(base + "/" + std::string(name));
+    }
   }
   HttpClient client;
   std::string last_err = "no valid electron-yml manifest found";

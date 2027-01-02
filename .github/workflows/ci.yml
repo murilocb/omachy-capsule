@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [master]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -15,7 +18,7 @@ jobs:
       - name: Install build and runtime dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            git cmake ninja gcc pkgconf jq nodejs \
+            git cmake ninja gcc pkgconf jq nodejs diffutils \
             sqlite curl openssl zlib zstd xz lz4
 
       - name: Checkout repository
@@ -25,9 +28,9 @@ jobs:
         run: |
           jq -e '.schemaVersion == 1 and (.id | length > 0) and (.version | length > 0)' manifest.json >/dev/null
           ver=$(jq -r '.version' manifest.json)
-          grep -q "project(capsule VERSION ${ver} " CMakeLists.txt
-          grep -q "expectedVersion: \"${ver}\"" plugin/lib/Store.js
-          grep -q "expectedVersion: \"${ver}\"" plugin/Panel.qml
+          grep -Fq "project(capsule VERSION ${ver} " CMakeLists.txt
+          grep -Fq "expectedVersion: \"${ver}\"" plugin/lib/Store.js
+          grep -Fq "expectedVersion: \"${ver}\"" plugin/Panel.qml
           for f in plugin/i18n/*.json; do
             jq empty "$f"
           done

@@ -295,9 +295,13 @@ Flickable {
         enabled: host.addSourceInput.trim().length > 0 && (host.canPreviewInput(host.addSourceInput) || host.addAllowUnverified)
         onClicked: {
           var svc = host.service ? host.service() : Store.service()
-          if (svc) {
-            svc.integrateSource(host.addSourceInput.trim(), host.addInPlace, "", host.addAllowUnverified, false)
+          if (!svc) {
+            var msg = catalog.t("service.requireCli")
+            if (host.reportError) host.reportError(msg)
+            else Store.setError(msg)
+            return
           }
+          svc.integrateSource(host.addSourceInput.trim(), host.addInPlace, "", host.addAllowUnverified, false)
           host.addSourceInput = ""
           host.addAllowUnverified = false
           host.previewData = null

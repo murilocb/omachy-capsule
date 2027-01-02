@@ -56,7 +56,7 @@ private:
 
   struct MetaBlock {
     std::vector<uint8_t> data;
-    uint64_t next_block_rel = 0;
+    uint64_t raw_size = 0;
   };
 
   struct MetaCursor {
@@ -85,6 +85,7 @@ private:
   Superblock sb_{};
   std::unordered_map<uint64_t, MetaBlock> meta_cache_;
   std::unordered_map<uint64_t, std::vector<SquashfsDirEntry>> dir_cache_;
+  std::optional<std::pair<uint32_t, std::vector<uint8_t>>> last_frag_;
 };
 
 std::expected<std::string, std::string> resolve_internal_symlink(std::string_view link_path,

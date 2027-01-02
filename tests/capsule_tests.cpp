@@ -2294,7 +2294,7 @@ TEST_CASE(audit_semver_gitlab_http_elf_zsync_and_zerocopy) {
         } else if (req.find("GET /resume416 ") != std::string::npos) {
           if (hit_416 == 0) {
             ++hit_416;
-            resp = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(full_payload.size()) +
+            resp = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: " + std::to_string(full_payload.size()) +
                    "\r\nConnection: close\r\n\r\n" + full_payload.substr(0, 512);
             [[maybe_unused]] ssize_t w2 = ::write(cfd, resp.data(), resp.size());
           } else if (hit_416 == 1 && req.find("Range:") != std::string::npos) {
@@ -2326,6 +2326,153 @@ TEST_CASE(audit_semver_gitlab_http_elf_zsync_and_zerocopy) {
     EXPECT(r416->sha256 == expected_sha);
 
     server.join();
+  }
+}
+
+TEST_CASE(audit_pass1_security_svg_desktop_bwrap_gitlab_and_cli) {
+  {
+    std::string smuggled_href =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">"
+        "<image title=\"href='#\" xlink:href=\"https://evil.example/leak\" alt=\"'\"/></svg>";
+    auto s1 = sanitize_svg(smuggled_href).value();
+    std::string str1(s1.begin(), s1.end());
+    EXPECT(str1.find("evil.example") == std::string::npos);
+
+    std::string cdata_xss =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><desc><![CDATA[ \" ]]></desc><rect onload=\"alert(1)\"/></svg>";
+    EXPECT(!sanitize_svg(cdata_xss).has_value());
+
+    std::string pi_ssrf =
+        "<?xml-stylesheet type=\"text/css\" href=\"https://evil.example/x.css\"?>"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>";
+    EXPECT(!sanitize_svg(pi_ssrf).has_value());
+
+    std::string many_on = "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect id=\"a\"";
+    for (int k = 1; k <= 12; ++k) many_on += "on" + std::string(1, static_cast<char>('a' + k)) + "=\"bad()\"";
+    many_on += " width=\"10\"/></svg>";
+    auto s2 = sanitize_svg(many_on).value();
+    std::string str2(s2.begin(), s2.end());
+    EXPECT(str2.find("bad()") == std::string::npos);
+    EXPECT(str2.find("width=\"10\"") != std::string::npos);
+
+    std::string quoted_gt_script =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><script x=\"/>\">evil_payload()</script><rect width=\"2\"/></svg>";
+    auto s3 = sanitize_svg(quoted_gt_script).value();
+    std::string str3(s3.begin(), s3.end());
+    EXPECT(str3.find("evil_payload") == std::string::npos);
+    EXPECT(str3.find("<rect") != std::string::npos);
+  }
+
+  {
+    auto df_q = DesktopFile::parse(
+        "[Desktop Entry]\n"
+        "Name=QuotedField\n"
+        "Exec=AppRun --title \"Open %f now\" \"%U\"\n"
+        "Icon=/tmp/untrusted.svg\n").value();
+    df_q.rewrite_for_capsule("/usr/bin/capsule", "quoted", "/tmp/q.AppImage", std::nullopt, "QuotedField");
+    std::string rendered = df_q.render();
+    EXPECT(rendered.find("Exec=/usr/bin/capsule launch quoted -- %U") != std::string::npos);
+    EXPECT(rendered.find("Icon=application-x-executable") != std::string::npos);
+    EXPECT(rendered.find("/tmp/untrusted.svg") == std::string::npos);
+
+    std::string qarg = quote_exec_arg("a\"b\\c$d");
+    EXPECT(qarg == "\"a\\\\\"b\\\\\\\\c\\\\$d\"");
+  }
+
+  {
+    auto src = infer_source_from_download_url(
+        "https://github.com/owner/repo/releases/latest/download/Demo-x86_64.AppImage", false);
+    EXPECT(src.has_value() && src->kind == "github" && src->repo == "owner/repo");
+  }
+
+  {
+    BwrapLaunchOptions bopts{
+        .bwrap_bin = "/usr/bin/bwrap",
+        .app_path = "/tmp/a.AppImage",
+        .sandbox_home = "/tmp/sb",
+        .host_home = "/tmp/home",
+        .sync_fd = 9,
+        .die_with_parent = false,
+    };
+    auto argv = build_bwrap_argv(bopts);
+    bool has_dwp = std::find(argv.begin(), argv.end(), "--die-with-parent") != argv.end();
+    bool has_sync = false;
+    for (size_t i = 0; i + 1 < argv.size(); ++i) {
+      if (argv[i] == "--sync-fd" && argv[i + 1] == "9") has_sync = true;
+    }
+    EXPECT(!has_dwp && has_sync);
+    bopts.die_with_parent = true;
+    auto argv2 = build_bwrap_argv(bopts);
+    EXPECT(std::find(argv2.begin(), argv2.end(), "--die-with-parent") != argv2.end());
+  }
+
+  {
+    TempDir tmp;
+    Paths paths = Paths::in_dir(tmp.path);
+    EXPECT(paths.ensure_dirs().has_value());
+    fs::create_directories(paths.config_dir);
+    fs::create_directories(paths.autostart_dir);
+    AppRecord rec;
+    rec.id = "safeapp";
+    rec.file_path = (paths.default_appimages_dir / "safe.AppImage").string();
+    rec.wm_class = "capsule";
+    auto dirs1 = discover_app_data_dirs(paths, rec);
+    EXPECT(dirs1.empty());
+    rec.wm_class = "autostart";
+    auto dirs2 = discover_app_data_dirs(paths, rec);
+    EXPECT(dirs2.empty());
+
+    auto db = Database::open(paths.db_path()).value();
+    fs::path af = paths.default_appimages_dir / "SrcSwitch.AppImage";
+    fs::create_directories(paths.default_appimages_dir);
+    write_synthetic_elf64(af, {65, 73, 2}, "DWARFS01switch", std::nullopt);
+    IntegrateOptions iopts;
+    iopts.in_place = true;
+    auto irec = integrate_appimage(paths, db, af, iopts).value();
+    bool jmode = false;
+    EXPECT(run_cli({"source", irec.id, "--kind", "gitlab", "--repo", "grp/sub/proj"}, paths, jmode).has_value());
+    EXPECT(run_cli({"source", irec.id, "--kind", "zsync", "--url", "https://example.org/a.zsync"}, paths, jmode).has_value());
+    auto sw = db.get_update_source(irec.id).value().value();
+    EXPECT(sw.kind == "zsync" && !sw.repo.has_value() && sw.url == "https://example.org/a.zsync");
+  }
+
+  {
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT(srv_fd >= 0);
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    EXPECT(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    EXPECT(::listen(srv_fd, 4) == 0);
+    socklen_t alen = sizeof(addr);
+    EXPECT(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    uint16_t port = ntohs(addr.sin_port);
+
+    std::string seen_req;
+    std::thread srv([&]() {
+      int cfd = ::accept(srv_fd, nullptr, nullptr);
+      if (cfd >= 0) {
+        char buf[4096];
+        ssize_t n = ::read(cfd, buf, sizeof(buf) - 1);
+        if (n > 0) seen_req.assign(buf, static_cast<size_t>(n));
+        std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        [[maybe_unused]] ssize_t w = ::write(cfd, resp.data(), resp.size());
+        ::close(cfd);
+      }
+      ::close(srv_fd);
+    });
+
+    HttpClient client(true);
+    auto r = client.get_bytes("http://127.0.0.1:" + std::to_string(port) + "/check",
+                              std::nullopt, std::nullopt, std::nullopt, 1024, false,
+                              "glpat_secret_do_not_leak", "gitlab.com");
+    srv.join();
+    EXPECT(r.has_value());
+    EXPECT(seen_req.find("glpat_secret_do_not_leak") == std::string::npos);
+    EXPECT(seen_req.find("PRIVATE-TOKEN") == std::string::npos);
   }
 }
 
@@ -2364,6 +2511,7 @@ int main() {
   Reg_v093_hardening_and_auto_update_verified t28;
   Reg_fast_io_schema_v7_launch_env_idempotent_actions_and_json_parser t29;
   Reg_audit_semver_gitlab_http_elf_zsync_and_zerocopy t30;
+  Reg_audit_pass1_security_svg_desktop_bwrap_gitlab_and_cli t31;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

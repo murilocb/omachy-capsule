@@ -56,30 +56,61 @@ ColumnLayout {
         RowLayout {
           Layout.fillWidth: true
           spacing: Style.space(6)
-          TextField {
+          ColumnLayout {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            placeholderText: catalog.t("settings.dir")
-            text: host.setDir
-            foreground: host.fg
-            accent: host.accentCol
-            onTextChanged: host.setDir = text
+            spacing: Style.space(2)
+            Text {
+              text: catalog.t("settings.dir")
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              Layout.fillWidth: true
+              font.family: host.fontFam
+              font.pixelSize: Style.font.caption
+              color: host.fgDim
+            }
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(6)
+              TextField {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                placeholderText: catalog.t("settings.dir")
+                text: host.setDir
+                foreground: host.fg
+                accent: host.accentCol
+                onTextChanged: host.setDir = text
+              }
+              PanelActionButton {
+                iconText: "󰉋"
+                tooltipText: catalog.t("settings.chooseDir")
+                foreground: host.fg
+                hoverColor: host.accentCol
+                onClicked: host.startFilePick("dir", "", "")
+              }
+            }
           }
-          PanelActionButton {
-            iconText: "󰉋"
-            tooltipText: catalog.t("settings.chooseDir")
-            foreground: host.fg
-            hoverColor: host.accentCol
-            onClicked: host.startFilePick("dir", "", "")
-          }
-          TextField {
-            Layout.preferredWidth: Style.space(120)
-            Layout.minimumWidth: Style.space(90)
-            placeholderText: catalog.t("settings.interval")
-            text: host.setInterval
-            foreground: host.fg
-            accent: host.accentCol
-            onTextChanged: host.setInterval = text
+          ColumnLayout {
+            Layout.preferredWidth: Style.space(145)
+            Layout.minimumWidth: Style.space(110)
+            spacing: Style.space(2)
+            Text {
+              text: catalog.t("settings.interval")
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              Layout.fillWidth: true
+              font.family: host.fontFam
+              font.pixelSize: Style.font.caption
+              color: host.fgDim
+            }
+            TextField {
+              Layout.fillWidth: true
+              placeholderText: catalog.t("settings.interval")
+              text: host.setInterval
+              foreground: host.fg
+              accent: host.accentCol
+              onTextChanged: host.setInterval = text
+            }
           }
         }
 

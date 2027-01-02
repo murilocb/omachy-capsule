@@ -5,6 +5,7 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -175,11 +176,29 @@ struct HeaderState {
   std::optional<std::string> etag;
   std::optional<std::string> location;
   std::optional<std::string> last_modified;
+  std::optional<std::string> content_range;
   std::optional<uint64_t> content_length;
   std::optional<std::string> ratelimit_remaining;
   std::optional<int64_t> ratelimit_reset;
   std::optional<int64_t> retry_after_sec;
 };
+
+bool is_strong_etag(std::string_view etag) {
+  std::string t = trim_ascii(etag);
+  return !t.empty() && !t.starts_with("W/") && !t.starts_with("w/");
+}
+
+bool content_range_starts_at(std::string_view cr, uint64_t expected_start) {
+  std::string low = to_lower_ascii(trim_ascii(cr));
+  if (!low.starts_with("bytes ")) return false;
+  std::string_view rest = std::string_view(low).substr(6);
+  while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front()))) rest.remove_prefix(1);
+  size_t dash = rest.find('-');
+  if (dash == std::string_view::npos || dash == 0) return false;
+  uint64_t start_val = 0;
+  auto r = std::from_chars(rest.data(), rest.data() + dash, start_val);
+  return r.ec == std::errc{} && r.ptr == rest.data() + dash && start_val == expected_start;
+}
 
 bool is_retryable_http_status(long status, const HeaderState& headers) {
   if (is_transient_http_status(status)) return true;
@@ -209,6 +228,7 @@ size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
     std::string val = trim_ascii(line.substr(colon + 1));
     if (key == "etag" && !val.empty()) st->etag = val;
     else if (key == "last-modified" && !val.empty()) st->last_modified = val;
+    else if (key == "content-range" && !val.empty()) st->content_range = val;
     else if (key == "location" && !val.empty()) st->location = val;
     else if (key == "content-length" && !val.empty()) {
       try {
@@ -259,6 +279,7 @@ struct FileWriteState {
   bool exceeded = false;
   bool io_err = false;
   bool discard_body = false;
+  bool range_mismatch = false;
   const HeaderState* headers = nullptr;
   const ProgressCallback* on_progress = nullptr;
 };
@@ -547,7 +568,8 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
     std::optional<std::string_view> accept,
     size_t max_bytes,
     bool metadata_only,
-    std::optional<std::string_view> gitlab_token) const {
+    std::optional<std::string_view> gitlab_token,
+    std::optional<std::string_view> gitlab_token_host) const {
   auto lookup_dns = [&](const std::string& key) -> std::optional<std::string> {
     auto it = dns_cache_.find(key);
     if (it != dns_cache_.end() && std::chrono::steady_clock::now() < it->second.expires_at) {
@@ -562,7 +584,7 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
   auto valid = validate_and_resolve_url(raw_url, allow_local_http_, lookup_dns, store_dns);
   if (!valid) return std::unexpected(valid.error());
   ValidatedUrl current = std::move(*valid);
-  std::string initial_host = to_lower_ascii(get_url_host(current.normalized));
+  std::string allowed_gl_host = to_lower_ascii(gitlab_token_host.value_or("gitlab.com"));
   bool head = metadata_only;
 
   for (int hop = 0; hop <= kMaxRedirects; ++hop) {
@@ -580,7 +602,7 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
     if (github_token && !github_token->empty() && cur_host == "api.github.com") {
       slist.append("Authorization: Bearer " + std::string(*github_token));
     }
-    if (gitlab_token && !gitlab_token->empty() && !initial_host.empty() && cur_host == initial_host) {
+    if (gitlab_token && !gitlab_token->empty() && !allowed_gl_host.empty() && cur_host == allowed_gl_host) {
       slist.append("PRIVATE-TOKEN: " + std::string(*gitlab_token));
     }
 
@@ -626,7 +648,7 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
       return std::unexpected("network error fetching " + current.normalized + ": " + curl_easy_strerror(res));
     }
 
-    if (head && (status == 405 || status == 501 ||
+    if (head && (status == 400 || status == 403 || status == 405 || status == 501 ||
                  (status == 200 && !headers.etag && !headers.last_modified))) {
       head = false;
       --hop;
@@ -832,13 +854,21 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
     uint64_t total_expected = 0;
     std::optional<std::string> resume_validator;
     std::optional<std::string> final_etag;
+    std::optional<std::string> final_last_modified;
     bool redirected = false;
     bool restarted_from_416 = false;
     std::optional<std::string> redirect_loc;
 
     for (int attempt = 0; attempt < 4; ++attempt) {
       if (is_net_cancelled()) return std::unexpected("cancelled by user");
-      bool resuming = (attempt > 0 && written_total > 0);
+      bool resuming = (attempt > 0 && written_total > 0 && resume_validator.has_value());
+      if (!resuming && written_total > 0) {
+        written_total = 0;
+        total_expected = 0;
+        if (!ctx.reset(need_256, need_1, need_512)) {
+          return std::unexpected("failed to reset download digest state");
+        }
+      }
       std::ofstream out;
       if (resuming) {
         out.open(dest_path, std::ios::binary | std::ios::in | std::ios::out);
@@ -856,7 +886,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
       }
 
       FileWriteState wst{&out, ctx.s256, ctx.s1, ctx.s512, written_total, max_bytes,
-                         total_expected, false, false, false, &headers, &on_progress};
+                         total_expected, false, false, false, false, &headers, &on_progress};
       struct ResumeCheckState {
         FileWriteState* wst = nullptr;
         HeaderState* headers = nullptr;
@@ -889,6 +919,11 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
             rc->wst->written = 0;
             rc->wst->total_expected = rc->headers->content_length.value_or(0);
           } else if (rc->resuming && code == 206) {
+            if (!rc->headers->content_range ||
+                !content_range_starts_at(*rc->headers->content_range, rc->wst->written)) {
+              rc->wst->range_mismatch = true;
+              return 0;
+            }
             if (rc->wst->total_expected == 0 && rc->headers->content_length) {
               rc->wst->total_expected = rc->wst->written + *rc->headers->content_length;
             }
@@ -926,16 +961,29 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
         break;
       }
 
+      if (resuming && status == 200 && !rchk.checked) {
+        std::ofstream trunc_out(dest_path, std::ios::binary | std::ios::trunc);
+        if (!trunc_out) return std::unexpected("disk write error truncating download");
+        if (!ctx.reset(need_256, need_1, need_512)) {
+          return std::unexpected("failed to reset download digest state");
+        }
+        wst.written = 0;
+        wst.total_expected = headers.content_length.value_or(0);
+      }
+
       written_total = wst.written;
       if (!resuming || status == 200) {
         total_expected = wst.total_expected;
         final_etag.reset();
+        final_last_modified.reset();
         resume_validator.reset();
         if (headers.etag) {
           final_etag = headers.etag;
-          resume_validator = headers.etag;
-        } else if (headers.last_modified) {
-          resume_validator = headers.last_modified;
+          if (is_strong_etag(*headers.etag)) resume_validator = headers.etag;
+        }
+        if (headers.last_modified) {
+          final_last_modified = headers.last_modified;
+          if (!resume_validator) resume_validator = headers.last_modified;
         }
       } else if (wst.total_expected > 0) {
         total_expected = wst.total_expected;
@@ -944,12 +992,14 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
       if (wst.exceeded) return std::unexpected("download exceeded maximum byte limit");
       if (wst.io_err || !out) return std::unexpected("disk write error during download");
 
-      if (res == CURLE_OK && resuming && status == 416 && !restarted_from_416 && attempt < 3) {
+      if (((res == CURLE_OK && resuming && status == 416) || (resuming && wst.range_mismatch)) &&
+          !restarted_from_416 && attempt < 3) {
         restarted_from_416 = true;
         written_total = 0;
         total_expected = 0;
         resume_validator.reset();
         final_etag.reset();
+        final_last_modified.reset();
         if (!ctx.reset(need_256, need_1, need_512)) {
           return std::unexpected("failed to reset download digest state");
         }
@@ -976,6 +1026,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
       out_sum.bytes = written_total;
       out_sum.final_url = current.normalized;
       out_sum.etag = std::move(final_etag);
+      out_sum.last_modified = std::move(final_last_modified);
       if (ctx.s256) {
         uint8_t d[EVP_MAX_MD_SIZE];
         unsigned int l = 0;

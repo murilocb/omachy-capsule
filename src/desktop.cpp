@@ -8,24 +8,30 @@ namespace capsule {
 
 namespace {
 
-std::optional<std::string_view> extract_field_code(std::string_view exec) {
-  size_t i = 0;
-  while (i < exec.size()) {
-    while (i < exec.size() && std::isspace(static_cast<unsigned char>(exec[i]))) ++i;
-    size_t start = i;
-    while (i < exec.size() && !std::isspace(static_cast<unsigned char>(exec[i]))) ++i;
-    std::string_view tok = exec.substr(start, i - start);
-    if (tok == "%U" || tok == "%u" || tok == "%F" || tok == "%f") return tok;
+std::string unescape_desktop_string(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\\' && i + 1 < s.size()) {
+      char next = s[i + 1];
+      if (next == 's') { out.push_back(' '); ++i; continue; }
+      if (next == 'n') { out.push_back('\n'); ++i; continue; }
+      if (next == 't') { out.push_back('\t'); ++i; continue; }
+      if (next == 'r') { out.push_back('\r'); ++i; continue; }
+      if (next == '\\') { out.push_back('\\'); ++i; continue; }
+    }
+    out.push_back(s[i]);
   }
-  return std::nullopt;
+  return out;
 }
 
 std::vector<std::string> split_exec_tokens(std::string_view exec) {
+  std::string decoded = unescape_desktop_string(exec);
   std::vector<std::string> tokens;
   std::string cur;
   bool in_quotes = false;
   bool escaped = false;
-  for (char ch : exec) {
+  for (char ch : decoded) {
     if (escaped) {
       cur.push_back(ch);
       escaped = false;
@@ -46,6 +52,24 @@ std::vector<std::string> split_exec_tokens(std::string_view exec) {
   }
   if (!cur.empty()) tokens.push_back(std::move(cur));
   return tokens;
+}
+
+std::optional<std::string> extract_field_code(std::string_view exec) {
+  for (const auto& tok : split_exec_tokens(exec)) {
+    if (tok == "%U" || tok == "%u" || tok == "%F" || tok == "%f") return tok;
+  }
+  return std::nullopt;
+}
+
+bool is_safe_theme_icon_name(std::string_view icon) {
+  std::string t = trim_ascii(icon);
+  if (t.empty() || t.size() > 128) return false;
+  if (t == "." || t == ".." || t.find("..") != std::string::npos) return false;
+  for (char raw : t) {
+    unsigned char c = static_cast<unsigned char>(raw);
+    if (c == '/' || c == '\\' || c <= 0x20 || c >= 0x7F) return false;
+  }
+  return true;
 }
 
 bool is_desktop_field_code(std::string_view tok) {
@@ -149,7 +173,7 @@ std::string quote_exec_arg(std::string_view arg) {
   if (!needs_quote) {
     for (char c : arg) {
       switch (c) {
-        case ' ': case '\t': case '\n': case '"': case '\'': case '\\':
+        case ' ': case '\t': case '\n': case '\r': case '"': case '\'': case '\\':
         case '>': case '<': case '~': case '|': case '&': case ';':
         case '$': case '*': case '?': case '#': case '(': case ')': case '`': case '%':
           needs_quote = true;
@@ -162,15 +186,23 @@ std::string quote_exec_arg(std::string_view arg) {
   if (!needs_quote) return std::string(arg);
 
   std::string out;
-  out.reserve(arg.size() + 4);
+  out.reserve(arg.size() + 6);
   out.push_back('"');
   for (char c : arg) {
-    if (c == '"' || c == '`' || c == '$' || c == '\\') {
-      out.push_back('\\');
+    if (c == '\\') {
+      out += "\\\\\\\\";
+    } else if (c == '"' || c == '`' || c == '$') {
+      out += "\\\\";
       out.push_back(c);
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\t') {
+      out += "\\t";
+    } else if (c == '\r') {
+      out += "\\r";
     } else if (c == '%') {
       out += "%%";
-    } else {
+    } else if (c != '\0') {
       out.push_back(c);
     }
   }
@@ -359,7 +391,9 @@ void DesktopFile::rewrite_for_capsule(const fs::path& capsule_bin,
   set("TryExec", appimage_path.string());
 
   if (icon_path) set("Icon", icon_path->string());
-  else if (!get("Icon")) set("Icon", "application-x-executable");
+  else if (auto existing_icon = get("Icon"); !existing_icon || !is_safe_theme_icon_name(*existing_icon)) {
+    set("Icon", "application-x-executable");
+  }
 
   remove_key("Path");
   remove_key("DBusActivatable");

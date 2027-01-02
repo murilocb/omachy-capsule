@@ -149,6 +149,7 @@ std::optional<SectionHdr> read_section_hdr(std::ifstream& file, uint64_t off, co
   std::array<uint8_t, 64> buf{};
   file.seekg(static_cast<std::streamoff>(off));
   if (!file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(len))) {
+    file.clear();
     return std::nullopt;
   }
   SectionHdr s;
@@ -171,7 +172,8 @@ struct ElfSectionInfo {
   std::optional<ElfSectionSpan> sig_key_section;
 };
 
-ElfSectionInfo read_appimage_sections(std::ifstream& file, const ElfHeader& h, uint64_t file_size) {
+ElfSectionInfo read_appimage_sections(std::ifstream& file, const ElfHeader& h, uint64_t file_size,
+                                      std::optional<uint64_t> payload_offset) {
   ElfSectionInfo out;
   if (h.e_shoff == 0 || h.e_shnum == 0 || h.e_shstrndx >= h.e_shnum) return out;
   if (h.e_shentsize < (h.is_64 ? 64u : 40u) || h.e_shnum > 4096) return out;
@@ -188,6 +190,7 @@ ElfSectionInfo read_appimage_sections(std::ifstream& file, const ElfHeader& h, u
   std::vector<char> shstrtab(static_cast<size_t>(shstr->sh_size));
   file.seekg(static_cast<std::streamoff>(shstr->sh_offset));
   if (!file.read(shstrtab.data(), static_cast<std::streamsize>(shstrtab.size()))) {
+    file.clear();
     return out;
   }
 
@@ -196,13 +199,17 @@ ElfSectionInfo read_appimage_sections(std::ifstream& file, const ElfHeader& h, u
     uint64_t to_read = std::min({sec.sh_size, limit, file_size - sec.sh_offset});
     std::vector<uint8_t> buf(static_cast<size_t>(to_read));
     file.seekg(static_cast<std::streamoff>(sec.sh_offset));
-    if (!file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(to_read))) return false;
+    if (!file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(to_read))) {
+      file.clear();
+      return false;
+    }
     for (uint8_t b : buf) {
       if (b != 0) return true;
     }
     return false;
   };
 
+  uint64_t runtime_bound = payload_offset.value_or(file_size);
   for (uint16_t idx = 0; idx < h.e_shnum; ++idx) {
     uint64_t sec_hdr_off = h.e_shoff + static_cast<uint64_t>(idx) * h.e_shentsize;
     auto sec = read_section_hdr(file, sec_hdr_off, h, file_size);
@@ -217,20 +224,25 @@ ElfSectionInfo read_appimage_sections(std::ifstream& file, const ElfHeader& h, u
       uint64_t to_read = std::min({sec->sh_size, kMaxUpdInfoBytes, file_size - sec->sh_offset});
       std::string raw(static_cast<size_t>(to_read), '\0');
       file.seekg(static_cast<std::streamoff>(sec->sh_offset));
-      if (!file.read(raw.data(), static_cast<std::streamsize>(to_read))) continue;
+      if (!file.read(raw.data(), static_cast<std::streamsize>(to_read))) {
+        file.clear();
+        continue;
+      }
       size_t zero = raw.find('\0');
       if (zero != std::string::npos) raw.resize(zero);
       std::string trimmed = trim_ascii(raw);
       if (!trimmed.empty()) out.upd_info = std::move(trimmed);
     } else if (name == ".sha256_sig") {
-      if (sec->sh_size > 0 && sec->sh_offset < file_size && sec->sh_size <= file_size - sec->sh_offset) {
+      if (sec->sh_size > 0 && sec->sh_size <= 16384u &&
+          sec->sh_offset < runtime_bound && sec->sh_size <= runtime_bound - sec->sh_offset) {
         out.sig_section = ElfSectionSpan{.offset = sec->sh_offset, .size = sec->sh_size};
-        out.has_embedded_signature = section_has_nonzero(*sec, 8192);
+        out.has_embedded_signature = section_has_nonzero(*sec, 16384u);
       }
     } else if (name == ".sig_key") {
-      if (sec->sh_size > 0 && sec->sh_offset < file_size && sec->sh_size <= file_size - sec->sh_offset) {
+      if (sec->sh_size > 0 && sec->sh_size <= 32768u &&
+          sec->sh_offset < runtime_bound && sec->sh_size <= runtime_bound - sec->sh_offset) {
         out.sig_key_section = ElfSectionSpan{.offset = sec->sh_offset, .size = sec->sh_size};
-        out.has_embedded_sig_key = section_has_nonzero(*sec, 32768);
+        out.has_embedded_sig_key = section_has_nonzero(*sec, 32768u);
       }
     }
   }
@@ -403,7 +415,7 @@ std::expected<ElfInspection, std::string> inspect_appimage(const fs::path& path)
       probe_exact_magic(*ph_end, has_squashfs, has_dwarfs);
       if (has_squashfs || has_dwarfs) res.payload_offset = *ph_end;
     }
-    if (!has_squashfs && !has_dwarfs && (hdr->ai_magic == kType2 || !res.payload_offset)) {
+    if (!has_squashfs && !has_dwarfs && (hdr->ai_magic == kType2 || hdr->e_shoff == 0 || res.payload_offset.has_value())) {
       uint64_t scan_start = res.payload_offset.value_or(ph_end.value_or(64ULL));
       if (scan_start < 64ULL) scan_start = 64ULL;
       uint64_t scan_limit = std::min<uint64_t>(fsize, 2ULL * 1024ULL * 1024ULL);
@@ -450,7 +462,7 @@ std::expected<ElfInspection, std::string> inspect_appimage(const fs::path& path)
     res.format = AppImageFormat::MagiclessSquashfs;
   }
 
-  auto secs = read_appimage_sections(file, *hdr, fsize);
+  auto secs = read_appimage_sections(file, *hdr, fsize, res.payload_offset);
   res.upd_info = std::move(secs.upd_info);
   res.has_embedded_signature = secs.has_embedded_signature;
   res.has_embedded_sig_key = secs.has_embedded_sig_key;
@@ -522,6 +534,7 @@ std::expected<std::string, std::string> sha256_appimage_payload_for_sig(const fs
     uint64_t chunk_len = static_cast<uint64_t>(n);
     uint64_t chunk_end = file_off + chunk_len;
     for (const auto& sp : zero_spans) {
+      if (sp.offset > std::numeric_limits<uint64_t>::max() - sp.size) continue;
       uint64_t sp_end = sp.offset + sp.size;
       uint64_t ov_start = std::max(file_off, sp.offset);
       uint64_t ov_end = std::min(chunk_end, sp_end);

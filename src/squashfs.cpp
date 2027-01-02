@@ -106,7 +106,8 @@ SquashfsReader::SquashfsReader(SquashfsReader&& other) noexcept
       base_offset_(other.base_offset_),
       sb_(other.sb_),
       meta_cache_(std::move(other.meta_cache_)),
-      dir_cache_(std::move(other.dir_cache_)) {
+      dir_cache_(std::move(other.dir_cache_)),
+      last_frag_(std::move(other.last_frag_)) {
   other.fd_ = -1;
   other.zstd_dctx_ = nullptr;
 }
@@ -122,6 +123,7 @@ SquashfsReader& SquashfsReader::operator=(SquashfsReader&& other) noexcept {
     sb_ = other.sb_;
     meta_cache_ = std::move(other.meta_cache_);
     dir_cache_ = std::move(other.dir_cache_);
+    last_frag_ = std::move(other.last_frag_);
     other.fd_ = -1;
     other.zstd_dctx_ = nullptr;
   }
@@ -282,8 +284,7 @@ SquashfsReader::load_meta_block(uint64_t table_base, uint64_t block_rel) {
   }
 
   auto data_off = checked_add_u64(abs_block, 2);
-  auto next_rel = checked_add_u64(block_rel, 2 + disk_size);
-  if (!data_off || !next_rel) return std::unexpected("SquashFS metadata block overflow");
+  if (!data_off) return std::unexpected("SquashFS metadata block overflow");
 
   std::vector<uint8_t> raw(disk_size);
   if (auto ok = read_raw_at(*data_off, raw.data(), disk_size); !ok) {
@@ -291,7 +292,7 @@ SquashfsReader::load_meta_block(uint64_t table_base, uint64_t block_rel) {
   }
 
   MetaBlock mb;
-  mb.next_block_rel = *next_rel;
+  mb.raw_size = 2 + disk_size;
   if (uncompressed) {
     mb.data = std::move(raw);
   } else {
@@ -316,7 +317,9 @@ std::expected<void, std::string> SquashfsReader::read_meta(MetaCursor& cur,
       return std::unexpected("SquashFS metadata cursor offset out of block");
     }
     if (cur.offset == (*blk)->data.size()) {
-      cur.block_rel = (*blk)->next_block_rel;
+      auto next_rel = checked_add_u64(cur.block_rel, (*blk)->raw_size);
+      if (!next_rel) return std::unexpected("SquashFS metadata block overflow");
+      cur.block_rel = *next_rel;
       cur.offset = 0;
       continue;
     }
@@ -326,7 +329,9 @@ std::expected<void, std::string> SquashfsReader::read_meta(MetaCursor& cur,
     cur.offset += take;
     done += take;
     if (cur.offset == (*blk)->data.size()) {
-      cur.block_rel = (*blk)->next_block_rel;
+      auto next_rel = checked_add_u64(cur.block_rel, (*blk)->raw_size);
+      if (!next_rel) return std::unexpected("SquashFS metadata block overflow");
+      cur.block_rel = *next_rel;
       cur.offset = 0;
     }
   }
@@ -578,48 +583,55 @@ SquashfsReader::read_file_inode(uint64_t inode_ref, size_t max_bytes) {
 
   if (frag_size > 0 && frag_idx != kNoFragment) {
     if (frag_idx >= sb_.fragments) return std::unexpected("SquashFS fragment index out of range");
-    uint64_t index_block_num = frag_idx / 512;
-    uint64_t index_in_block = frag_idx % 512;
-
-    std::array<uint8_t, 8> ptr_buf{};
-    auto ft_abs = checked_add_u64(base_offset_, sb_.fragment_table_start);
-    auto ptr_off = ft_abs ? checked_add_u64(*ft_abs, index_block_num * 8) : std::nullopt;
-    if (!ptr_off) return std::unexpected("SquashFS fragment table offset overflow");
-    if (auto ok = read_raw_at(*ptr_off, ptr_buf.data(), 8); !ok) return std::unexpected(ok.error());
-    uint64_t frag_meta_rel = le64(ptr_buf.data());
-
-    MetaCursor fcur{0, frag_meta_rel, static_cast<size_t>(index_in_block * 16)};
-    std::array<uint8_t, 16> fentry{};
-    if (auto ok = read_meta(fcur, fentry.data(), 16); !ok) return std::unexpected(ok.error());
-
-    uint64_t f_start = le64(fentry.data());
-    uint32_t f_word = le32(fentry.data() + 8);
-    uint32_t f_disk_sz = f_word & kBlockSizeMask;
-    bool f_uncomp = (f_word & kUncompressedBit) != 0;
-
-    if (f_disk_sz == 0 || f_disk_sz > sb_.block_size) {
-      return std::unexpected("invalid SquashFS fragment size");
-    }
-    auto frag_abs = checked_add_u64(base_offset_, f_start);
-    if (!frag_abs) return std::unexpected("SquashFS fragment offset overflow");
-    std::vector<uint8_t> raw(f_disk_sz);
-    if (auto ok = read_raw_at(*frag_abs, raw.data(), f_disk_sz); !ok) {
-      return std::unexpected(ok.error());
-    }
-    std::vector<uint8_t> frag_data;
-    if (f_uncomp) {
-      frag_data = std::move(raw);
+    const std::vector<uint8_t>* frag_ptr = nullptr;
+    if (last_frag_ && last_frag_->first == frag_idx) {
+      frag_ptr = &last_frag_->second;
     } else {
-      auto dec = decompress(raw.data(), raw.size(), sb_.block_size);
-      if (!dec) return std::unexpected(dec.error());
-      frag_data = std::move(*dec);
+      uint64_t index_block_num = frag_idx / 512;
+      uint64_t index_in_block = frag_idx % 512;
+
+      std::array<uint8_t, 8> ptr_buf{};
+      auto ft_abs = checked_add_u64(base_offset_, sb_.fragment_table_start);
+      auto ptr_off = ft_abs ? checked_add_u64(*ft_abs, index_block_num * 8) : std::nullopt;
+      if (!ptr_off) return std::unexpected("SquashFS fragment table offset overflow");
+      if (auto ok = read_raw_at(*ptr_off, ptr_buf.data(), 8); !ok) return std::unexpected(ok.error());
+      uint64_t frag_meta_rel = le64(ptr_buf.data());
+
+      MetaCursor fcur{0, frag_meta_rel, static_cast<size_t>(index_in_block * 16)};
+      std::array<uint8_t, 16> fentry{};
+      if (auto ok = read_meta(fcur, fentry.data(), 16); !ok) return std::unexpected(ok.error());
+
+      uint64_t f_start = le64(fentry.data());
+      uint32_t f_word = le32(fentry.data() + 8);
+      uint32_t f_disk_sz = f_word & kBlockSizeMask;
+      bool f_uncomp = (f_word & kUncompressedBit) != 0;
+
+      if (f_disk_sz == 0 || f_disk_sz > sb_.block_size) {
+        return std::unexpected("invalid SquashFS fragment size");
+      }
+      auto frag_abs = checked_add_u64(base_offset_, f_start);
+      if (!frag_abs) return std::unexpected("SquashFS fragment offset overflow");
+      std::vector<uint8_t> raw(f_disk_sz);
+      if (auto ok = read_raw_at(*frag_abs, raw.data(), f_disk_sz); !ok) {
+        return std::unexpected(ok.error());
+      }
+      std::vector<uint8_t> frag_data;
+      if (f_uncomp) {
+        frag_data = std::move(raw);
+      } else {
+        auto dec = decompress(raw.data(), raw.size(), sb_.block_size);
+        if (!dec) return std::unexpected(dec.error());
+        frag_data = std::move(*dec);
+      }
+      last_frag_ = std::make_pair(frag_idx, std::move(frag_data));
+      frag_ptr = &last_frag_->second;
     }
-    if (frag_off > frag_data.size() || frag_size > frag_data.size() - frag_off) {
+    if (frag_off > frag_ptr->size() || frag_size > frag_ptr->size() - frag_off) {
       return std::unexpected("SquashFS fragment slice out of bounds");
     }
     out.insert(out.end(),
-               frag_data.begin() + static_cast<ptrdiff_t>(frag_off),
-               frag_data.begin() + static_cast<ptrdiff_t>(frag_off + frag_size));
+               frag_ptr->begin() + static_cast<ptrdiff_t>(frag_off),
+               frag_ptr->begin() + static_cast<ptrdiff_t>(frag_off + frag_size));
   }
 
   return out;

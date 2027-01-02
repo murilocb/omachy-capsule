@@ -20,7 +20,7 @@ struct StmtGuard {
 };
 
 void bind_text(sqlite3_stmt* st, int idx, std::string_view s) {
-  sqlite3_bind_text(st, idx, s.data(), static_cast<int>(s.size()), SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, idx, s.empty() ? "" : s.data(), static_cast<int>(s.size()), SQLITE_TRANSIENT);
 }
 
 void bind_opt_text(sqlite3_stmt* st, int idx, const std::optional<std::string>& opt) {
@@ -278,7 +278,10 @@ std::expected<Database, std::string> Database::open(const fs::path& path, bool t
     int fd;
     ~InitLock() { if (fd >= 0) ::close(fd); }
   } init{::open((path.string() + ".init.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)};
-  if (init.fd < 0 || ::flock(init.fd, LOCK_EX) != 0) return std::unexpected("cannot lock database initialization");
+  if (init.fd < 0) return std::unexpected("cannot lock database initialization");
+  while (::flock(init.fd, LOCK_EX) != 0) {
+    if (errno != EINTR) return std::unexpected("cannot lock database initialization");
+  }
   Database db;
   if (sqlite3_open(path.c_str(), &db.conn_) != SQLITE_OK) {
     std::string msg = db.conn_ ? sqlite3_errmsg(db.conn_) : "out of memory";
@@ -512,7 +515,7 @@ std::expected<void, std::string> Database::upsert_app(const AppRecord& app) {
       favorite = excluded.favorite,
       custom_name = excluded.custom_name,
       file_mtime = excluded.file_mtime,
-      last_launched_at = COALESCE(excluded.last_launched_at, apps.last_launched_at),
+      last_launched_at = NULLIF(MAX(COALESCE(excluded.last_launched_at, ''), COALESCE(apps.last_launched_at, '')), ''),
       launch_count = MAX(excluded.launch_count, apps.launch_count)
   )SQL";
   StmtGuard g;
@@ -1098,7 +1101,12 @@ std::expected<void, std::string> Database::save_settings(const Settings& s) {
       return ok;
     }
   }
-  return exec_sql("COMMIT");
+  auto ok = exec_sql("COMMIT");
+  if (!ok) {
+    (void)exec_sql("ROLLBACK");
+    return ok;
+  }
+  return {};
 }
 
 AppView Database::build_app_view(AppRecord app,

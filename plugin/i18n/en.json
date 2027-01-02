@@ -4,9 +4,9 @@
     "one": "Capsule — %1 AppImage",
     "other": "Capsule — %1 AppImages"
   },
-  "bar.tooltipUpdates": {
-    "one": "Capsule — %1 AppImage (%2 update available)",
-    "other": "Capsule — %1 AppImages (%2 updates available)"
+  "bar.updatesSuffix": {
+    "one": "(%1 update available)",
+    "other": "(%1 updates available)"
   },
   "bar.dropHint": "Drop AppImage to inspect",
   "bar.loading": "Loading AppImages…",
@@ -236,5 +236,7 @@
   "service.hidden": "Hidden %1 from launcher",
   "service.shown": "Shown %1 in launcher",
   "service.stopped": "Stopped %1",
+  "service.queued": "Queued…",
+  "service.startingUpdate": "Starting update…",
   "service.trying": "Launching temporary sandboxed preview..."
 }

@@ -140,7 +140,12 @@ install_plugin_dir() {
   echo "Installing Omarchy plugin to ${PLUGIN_DIR}..."
 
   # Stage the full copy before touching any existing installation.
-  if [ "${SYMLINK_PLUGIN}" = false ]; then
+  if [ "${SYMLINK_PLUGIN}" = true ]; then
+    if [ ! -f "${REPO_DIR}/manifest.json" ] || [ ! -d "${REPO_DIR}/plugin" ]; then
+      echo "Error: plugin files missing in ${REPO_DIR}" >&2
+      return 1
+    fi
+  else
     _PLUGIN_STAGE="$(mktemp -d "${plugins_parent}/.capsule-stage-XXXXXX")"
     cp "${REPO_DIR}/manifest.json" "${_PLUGIN_STAGE}/manifest.json"
     cp "${REPO_DIR}/LICENSE" "${_PLUGIN_STAGE}/LICENSE"
@@ -165,6 +170,7 @@ install_plugin_dir() {
   if [ "${SYMLINK_PLUGIN}" = true ]; then
     ln -s -T "${REPO_DIR}" "${PLUGIN_DIR}"
     if [ ! -L "${PLUGIN_DIR}" ] || [ ! -f "${PLUGIN_DIR}/manifest.json" ] || [ ! -d "${PLUGIN_DIR}/plugin" ]; then
+      rm -f "${PLUGIN_DIR}"
       echo "Error: symlink verification failed at ${PLUGIN_DIR}" >&2
       return 1
     fi

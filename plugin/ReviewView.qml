@@ -17,6 +17,20 @@ ColumnLayout {
   property var report: null
   property var selected: []
   property bool includeLaunch: false
+  property int requestSeq: 0
+  property int activeSeq: 0
+  property var pendingReq: null
+
+  Connections {
+    target: page.host
+    function onActiveViewChanged() {
+      if (page.host.activeView !== "review") {
+        page.requestSeq += 1
+        page.pendingReq = null
+        if (inspect.running) inspect.running = false
+      }
+    }
+  }
 
   Layout.fillWidth: true
   Layout.fillHeight: true
@@ -42,8 +56,8 @@ ColumnLayout {
   }
 
   function begin(mode, value, name) {
-    if (inspect.running) return
     if (host.cliMissing || host.cliOutdated) return reportErr(catalog.t("service.requireCli"))
+    requestSeq += 1
     importing = mode === "import"
     target = value
     displayName = name
@@ -55,7 +69,15 @@ ColumnLayout {
     scroll.contentY = 0
     host.openView("review")
     forceActiveFocus()
-    inspect.command = [host.capsuleBin, "--json", importing ? "preview-import" : "inspect-data", target]
+    var cmd = [host.capsuleBin, "--json", importing ? "preview-import" : "inspect-data", target]
+    if (inspect.running) {
+      pendingReq = { seq: requestSeq, cmd: cmd }
+      inspect.running = false
+      return
+    }
+    pendingReq = null
+    activeSeq = requestSeq
+    inspect.command = cmd
     inspect.running = true
   }
 
@@ -148,8 +170,20 @@ ColumnLayout {
     onExited: function(code) {
       var env = Store.parseEnvelope(page.output)
       var stderrTail = page.errTail
+      var stale = page.activeSeq !== page.requestSeq || page.host.activeView !== "review"
       page.output = ""
       page.errTail = ""
+      if (page.pendingReq) {
+        var next = page.pendingReq
+        page.pendingReq = null
+        if (page.host.activeView === "review" && next.seq === page.requestSeq) {
+          page.activeSeq = next.seq
+          inspect.command = next.cmd
+          inspect.running = true
+        }
+        return
+      }
+      if (stale) return
       if (code === 0 && env.ok && env.data &&
           (page.importing ? !!env.data.sha256 : env.data.app_id === page.target)) {
         page.report = env.data

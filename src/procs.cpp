@@ -276,9 +276,26 @@ bool quit_app(const fs::path& appimage_path, std::chrono::milliseconds grace) {
 
   {
     auto mounts = build_mounts();
+    auto is_bwrap_pid = [](uint32_t pid) {
+      std::error_code lec;
+      fs::path exe = fs::read_symlink(fs::path("/proc") / std::to_string(pid) / "exe", lec);
+      if (lec) return false;
+      std::string fn = to_lower_ascii(exe.filename().string());
+      if (fn.ends_with(" (deleted)")) fn.resize(fn.size() - 10);
+      return fn == "bwrap";
+    };
+    bool sent_inner = false;
     for (uint32_t pid : initial) {
-      if (pid_still_matches_app(pid, by_canonical, mounts, env_buf)) {
+      if (!is_bwrap_pid(pid) && pid_still_matches_app(pid, by_canonical, mounts, env_buf)) {
         ::kill(static_cast<pid_t>(pid), SIGTERM);
+        sent_inner = true;
+      }
+    }
+    if (!sent_inner) {
+      for (uint32_t pid : initial) {
+        if (pid_still_matches_app(pid, by_canonical, mounts, env_buf)) {
+          ::kill(static_cast<pid_t>(pid), SIGTERM);
+        }
       }
     }
   }

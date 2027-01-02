@@ -4,9 +4,9 @@
     "one": "Capsule — %1 AppImage",
     "other": "Capsule — %1 AppImages"
   },
-  "bar.tooltipUpdates": {
-    "one": "Capsule — %1 AppImage (%2 atualização disponível)",
-    "other": "Capsule — %1 AppImages (%2 atualizações disponíveis)"
+  "bar.updatesSuffix": {
+    "one": "(%1 atualização disponível)",
+    "other": "(%1 atualizações disponíveis)"
   },
   "bar.dropHint": "Solte o AppImage para inspecionar",
   "bar.loading": "Carregando AppImages…",
@@ -236,5 +236,7 @@
   "service.hidden": "%1 oculto no menu",
   "service.shown": "%1 visível no menu",
   "service.stopped": "%1 encerrado",
+  "service.queued": "Na fila…",
+  "service.startingUpdate": "Iniciando atualização…",
   "service.trying": "Abrindo teste temporário em sandbox..."
 }

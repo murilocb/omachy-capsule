@@ -34,7 +34,7 @@ uint32_t png_crc32(const uint8_t* chunk_type_and_data, size_t len) {
   return static_cast<uint32_t>(crc);
 }
 
-std::string strip_xml_comments(std::string_view input) {
+std::optional<std::string> strip_xml_comments_strict(std::string_view input) {
   std::string out;
   out.reserve(input.size());
   size_t cursor = 0;
@@ -46,301 +46,260 @@ std::string strip_xml_comments(std::string_view input) {
     }
     out.append(input.substr(cursor, st - cursor));
     size_t en = input.find("-->", st + 4);
-    if (en == std::string_view::npos) break;
+    if (en == std::string_view::npos) return std::nullopt;
     cursor = en + 3;
   }
   return out;
 }
 
-bool is_xml_tag_boundary(char c) {
-  return c == ' ' || c == '>' || c == '/' || c == '\t' || c == '\n' || c == '\r';
+std::string local_xml_name(std::string_view name) {
+  size_t colon = name.rfind(':');
+  std::string_view local = (colon == std::string_view::npos) ? name : name.substr(colon + 1);
+  return to_lower_ascii(local);
 }
 
-bool match_tag_name_at(std::string_view low, size_t start_after_lt, std::string_view tag, size_t& after_tag) {
-  size_t p = start_after_lt;
-  while (p < low.size() && (std::isalnum(static_cast<unsigned char>(low[p])) ||
-                            low[p] == '_' || low[p] == '-' || low[p] == '.')) {
-    ++p;
-  }
-  size_t name_start = start_after_lt;
-  if (p < low.size() && low[p] == ':' && p > start_after_lt) {
-    name_start = p + 1;
-  }
-  if (name_start + tag.size() > low.size()) return false;
-  if (low.substr(name_start, tag.size()) != tag) return false;
-  size_t end = name_start + tag.size();
-  if (end < low.size() && !is_xml_tag_boundary(low[end])) return false;
-  after_tag = end;
-  return true;
-}
-
-bool contains_xml_tag(std::string_view low, std::string_view tag) {
-  size_t pos = 0;
-  while ((pos = low.find('<', pos)) != std::string_view::npos) {
-    size_t after = 0;
-    if (match_tag_name_at(low, pos + 1, tag, after)) return true;
-    ++pos;
+bool is_disallowed_svg_tag(std::string_view local) {
+  static constexpr std::string_view kBlocked[] = {
+      "script", "foreignobject", "iframe", "object", "embed",
+      "audio", "video", "animate", "animatemotion", "animatetransform",
+      "set", "handler", "listener", "feimage", "a", "metadata",
+  };
+  for (auto t : kBlocked) {
+    if (local == t) return true;
   }
   return false;
 }
 
-std::string strip_element_block(std::string_view input, std::string_view tag) {
-  std::string low = to_lower_ascii(input);
-  std::string out;
-  out.reserve(input.size());
-  size_t cursor = 0;
+bool is_event_handler_attr(std::string_view local) {
+  return local.size() >= 3 && local[0] == 'o' && local[1] == 'n' &&
+         std::isalpha(static_cast<unsigned char>(local[2])) != 0;
+}
 
-  while (cursor < input.size()) {
-    size_t lt = low.find('<', cursor);
-    if (lt == std::string::npos) {
-      out.append(input.substr(cursor));
+std::string sanitize_css_urls(std::string_view val) {
+  std::string low = to_lower_ascii(val);
+  std::string out;
+  out.reserve(val.size());
+  size_t cursor = 0;
+  while (cursor < val.size()) {
+    size_t pos = low.find("url(", cursor);
+    if (pos == std::string::npos) {
+      out.append(val.substr(cursor));
       break;
     }
-    size_t after_tag = 0;
-    if (!match_tag_name_at(low, lt + 1, tag, after_tag)) {
-      out.append(input.substr(cursor, lt + 1 - cursor));
-      cursor = lt + 1;
-      continue;
+    size_t close = val.find(')', pos + 4);
+    if (close == std::string_view::npos) {
+      out.append(val.substr(cursor, pos - cursor));
+      out += "none";
+      break;
     }
-
-    out.append(input.substr(cursor, lt - cursor));
-    size_t gt_rel = input.substr(after_tag).find('>');
-    if (gt_rel == std::string_view::npos) break;
-    size_t open_end = after_tag + gt_rel + 1;
-    std::string open_inner = trim_ascii(input.substr(after_tag, gt_rel));
-    if (!open_inner.empty() && open_inner.back() == '/') {
-      cursor = open_end;
-      continue;
+    std::string inner = trim_ascii(val.substr(pos + 4, close - (pos + 4)));
+    while (!inner.empty() && (inner.front() == '"' || inner.front() == '\'')) inner.erase(inner.begin());
+    while (!inner.empty() && (inner.back() == '"' || inner.back() == '\'')) inner.pop_back();
+    if (inner.starts_with("#")) {
+      out.append(val.substr(cursor, (close + 1) - cursor));
+    } else {
+      out.append(val.substr(cursor, pos - cursor));
+      out += "none";
     }
-
-    size_t scan = open_end;
-    size_t close_end = std::string::npos;
-    while ((scan = low.find("</", scan)) != std::string::npos) {
-      size_t close_after = 0;
-      if (match_tag_name_at(low, scan + 2, tag, close_after)) {
-        size_t close_gt = input.substr(close_after).find('>');
-        if (close_gt != std::string_view::npos) {
-          close_end = close_after + close_gt + 1;
-        }
-        break;
-      }
-      scan += 2;
-    }
-    if (close_end == std::string::npos) break;
-    cursor = close_end;
+    cursor = close + 1;
   }
   return out;
 }
 
-std::string strip_event_handlers(std::string_view input) {
+bool has_forbidden_active_uri(std::string_view low) {
+  return low.find("javascript:") != std::string_view::npos ||
+         low.find("vbscript:") != std::string_view::npos ||
+         low.find("data:text/html") != std::string_view::npos ||
+         low.find("data:image/svg") != std::string_view::npos ||
+         low.find("@import") != std::string_view::npos ||
+         low.find("expression(") != std::string_view::npos ||
+         low.find("&#") != std::string_view::npos;
+}
+
+bool is_safe_href_value(std::string_view val) {
+  std::string t = trim_ascii(val);
+  if (t.empty() || t.starts_with("#")) return true;
+  std::string low = to_lower_ascii(t);
+  return low.starts_with("data:image/png;base64,") || low.starts_with("data:image/jpeg;base64,");
+}
+
+bool is_xml_name_char(unsigned char c) {
+  return std::isalnum(c) || c == '_' || c == '-' || c == '.' || c == ':';
+}
+
+std::expected<std::string, std::string> sanitize_svg_xml_stream(std::string_view input) {
   std::string out;
   out.reserve(input.size());
   size_t i = 0;
-  bool in_tag = false;
-  char in_quote = 0;
+  int skip_depth = 0;
+  int style_depth = 0;
+  bool saw_svg_open = false;
+  bool saw_svg_close = false;
 
   while (i < input.size()) {
-    unsigned char b = static_cast<unsigned char>(input[i]);
-    if (!in_tag) {
-      if (b == '<') in_tag = true;
-      out.push_back(static_cast<char>(b));
-      ++i;
-      continue;
-    }
-    if (in_quote != 0) {
-      if (input[i] == in_quote) {
-        in_quote = 0;
-        out.push_back(static_cast<char>(b));
-        ++i;
-        if (i + 3 < input.size() && (input[i] == 'o' || input[i] == 'O') &&
-            (input[i + 1] == 'n' || input[i + 1] == 'N') &&
-            std::isalpha(static_cast<unsigned char>(input[i + 2]))) {
-          size_t probe = i;
-          while (probe < input.size() && (std::isalnum(static_cast<unsigned char>(input[probe])) ||
-                                          input[probe] == '-' || input[probe] == '_')) {
-            ++probe;
+    size_t lt = input.find('<', i);
+    if (lt == std::string_view::npos) {
+      if (skip_depth == 0) {
+        std::string_view txt = input.substr(i);
+        if (style_depth > 0) {
+          if (txt.find('\\') != std::string_view::npos) {
+            return std::unexpected("SVG style block contains forbidden CSS escapes");
           }
-          size_t eq_pos = probe;
-          while (eq_pos < input.size() && std::isspace(static_cast<unsigned char>(input[eq_pos]))) ++eq_pos;
-          if (eq_pos < input.size() && input[eq_pos] == '=') {
-            size_t v = eq_pos + 1;
-            while (v < input.size() && std::isspace(static_cast<unsigned char>(input[v]))) ++v;
-            if (v < input.size() && (input[v] == '"' || input[v] == '\'')) {
-              char q = input[v++];
-              while (v < input.size() && input[v] != q) ++v;
-              if (v < input.size()) ++v;
-            } else {
-              while (v < input.size() && !std::isspace(static_cast<unsigned char>(input[v])) &&
-                     input[v] != '>' && input[v] != '/') {
-                ++v;
-              }
-            }
-            i = v;
-          }
+          out += sanitize_css_urls(txt);
+        } else {
+          out.append(txt);
         }
-        continue;
       }
-      out.push_back(static_cast<char>(b));
-      ++i;
-      continue;
-    }
-    if (b == '"' || b == '\'') {
-      in_quote = static_cast<char>(b);
-      out.push_back(static_cast<char>(b));
-      ++i;
-      continue;
-    }
-    if (b == '>') {
-      in_tag = false;
-      out.push_back('>');
-      ++i;
-      continue;
-    }
-    if (std::isspace(b) || b == '/') {
-      size_t sep_start = i;
-      if (b == '/') {
-        if (i + 1 < input.size() && input[i + 1] == '>') {
-          out.push_back('/');
-          ++i;
-          continue;
-        }
-        ++i;
-      }
-      while (i < input.size() && std::isspace(static_cast<unsigned char>(input[i]))) ++i;
-      if (i + 3 < input.size() && (input[i] == 'o' || input[i] == 'O') &&
-          (input[i + 1] == 'n' || input[i + 1] == 'N') &&
-          std::isalpha(static_cast<unsigned char>(input[i + 2]))) {
-        size_t attr_start = i;
-        while (i < input.size() && (std::isalnum(static_cast<unsigned char>(input[i])) ||
-                                    input[i] == '-' || input[i] == '_')) {
-          ++i;
-        }
-        size_t eq_pos = i;
-        while (eq_pos < input.size() && std::isspace(static_cast<unsigned char>(input[eq_pos]))) {
-          ++eq_pos;
-        }
-        if (eq_pos < input.size() && input[eq_pos] == '=') {
-          size_t v = eq_pos + 1;
-          while (v < input.size() && std::isspace(static_cast<unsigned char>(input[v]))) ++v;
-          if (v < input.size() && (input[v] == '"' || input[v] == '\'')) {
-            char q = input[v++];
-            while (v < input.size() && input[v] != q) ++v;
-            if (v < input.size()) ++v;
-          } else {
-            while (v < input.size() && !std::isspace(static_cast<unsigned char>(input[v])) &&
-                   input[v] != '>' && input[v] != '/') {
-              ++v;
-            }
-          }
-          out.push_back(' ');
-          i = v;
-          continue;
-        }
-        out.append(input.substr(sep_start, attr_start - sep_start));
-        i = attr_start;
-        continue;
-      }
-      out.append(input.substr(sep_start, i - sep_start));
-      continue;
-    }
-    out.push_back(static_cast<char>(b));
-    ++i;
-  }
-  return out;
-}
-
-std::string strip_external_refs(std::string_view input) {
-  std::string low = to_lower_ascii(input);
-  std::string out;
-  out.reserve(input.size());
-  size_t cursor = 0;
-
-  while (cursor < input.size()) {
-    size_t next_href = low.find("href", cursor);
-    while (next_href != std::string::npos) {
-      size_t eq = next_href + 4;
-      while (eq < input.size() && std::isspace(static_cast<unsigned char>(input[eq]))) ++eq;
-      if (eq < input.size() && input[eq] == '=') break;
-      next_href = low.find("href", next_href + 4);
-    }
-    size_t next_url = low.find("url(", cursor);
-
-    bool is_href = false;
-    size_t abs = std::string::npos;
-    if (next_href != std::string::npos && (next_url == std::string::npos || next_href < next_url)) {
-      abs = next_href;
-      is_href = true;
-    } else if (next_url != std::string::npos) {
-      abs = next_url;
-      is_href = false;
-    } else {
-      out.append(input.substr(cursor));
       break;
     }
-
-    if (is_href) {
-      size_t val_start = abs + 4;
-      while (val_start < input.size() && std::isspace(static_cast<unsigned char>(input[val_start]))) ++val_start;
-      if (val_start < input.size() && input[val_start] == '=') ++val_start;
-      while (val_start < input.size() && std::isspace(static_cast<unsigned char>(input[val_start]))) ++val_start;
-      if (val_start < input.size() && (input[val_start] == '"' || input[val_start] == '\'')) {
-        char q = input[val_start];
-        size_t inner_start = val_start + 1;
-        size_t end_rel = input.substr(inner_start).find(q);
-        if (end_rel != std::string_view::npos) {
-          std::string inner = trim_ascii(input.substr(inner_start, end_rel));
-          std::string inner_low = to_lower_ascii(inner);
-          bool safe = inner.starts_with("#") ||
-                      inner_low.starts_with("data:image/png;base64,") ||
-                      inner_low.starts_with("data:image/jpeg;base64,");
-          if (safe) {
-            out.append(input.substr(cursor, (inner_start + end_rel + 1) - cursor));
-          } else {
-            out.append(input.substr(cursor, val_start - cursor));
-            out.push_back(q);
-            out.push_back(q);
-          }
-          cursor = inner_start + end_rel + 1;
-          continue;
+    if (lt > i && skip_depth == 0) {
+      std::string_view txt = input.substr(i, lt - i);
+      if (style_depth > 0) {
+        if (txt.find('\\') != std::string_view::npos) {
+          return std::unexpected("SVG style block contains forbidden CSS escapes");
         }
-      } else if (val_start < input.size()) {
-        size_t end_v = val_start;
-        while (end_v < input.size() && !std::isspace(static_cast<unsigned char>(input[end_v])) &&
-               input[end_v] != '>' &&
-               !(input[end_v] == '/' && end_v + 1 < input.size() && input[end_v + 1] == '>')) {
-          ++end_v;
-        }
-        std::string inner = trim_ascii(input.substr(val_start, end_v - val_start));
-        if (inner.starts_with("#")) {
-          out.append(input.substr(cursor, end_v - cursor));
-        } else {
-          out.append(input.substr(cursor, val_start - cursor));
-          out += "\"\"";
-        }
-        cursor = end_v;
-        continue;
+        out += sanitize_css_urls(txt);
+      } else {
+        out.append(txt);
       }
-      out.append(input.substr(cursor, val_start - cursor));
-      cursor = val_start;
-    } else {
-      size_t inner_start = abs + 4;
-      size_t end_rel = input.substr(inner_start).find(')');
-      if (end_rel != std::string_view::npos) {
-        std::string inner = trim_ascii(input.substr(inner_start, end_rel));
-        while (!inner.empty() && (inner.front() == '"' || inner.front() == '\'')) inner.erase(inner.begin());
-        while (!inner.empty() && (inner.back() == '"' || inner.back() == '\'')) inner.pop_back();
-        if (inner.starts_with("#")) {
-          out.append(input.substr(cursor, (inner_start + end_rel + 1) - cursor));
-        } else {
-          out.append(input.substr(cursor, abs - cursor));
-          out += "none";
-        }
-        cursor = inner_start + end_rel + 1;
-        continue;
-      }
-      out.append(input.substr(cursor, inner_start - cursor));
-      cursor = inner_start;
     }
+    i = lt + 1;
+    if (i >= input.size()) return std::unexpected("unterminated XML tag in SVG");
+
+    if (input[i] == '?') {
+      size_t end_pi = input.find("?>", i + 1);
+      if (end_pi == std::string_view::npos) return std::unexpected("unterminated processing instruction in SVG");
+      std::string_view pi_body = input.substr(i + 1, end_pi - (i + 1));
+      size_t tlen = 0;
+      while (tlen < pi_body.size() && is_xml_name_char(static_cast<unsigned char>(pi_body[tlen]))) ++tlen;
+      std::string target = to_lower_ascii(pi_body.substr(0, tlen));
+      if (target != "xml") return std::unexpected("SVG contains forbidden processing instruction");
+      if (skip_depth == 0) out.append(input.substr(lt, (end_pi + 2) - lt));
+      i = end_pi + 2;
+      continue;
+    }
+
+    if (input[i] == '!') {
+      return std::unexpected("SVG contains forbidden XML declaration or CDATA");
+    }
+
+    if (input[i] == '/') {
+      ++i;
+      while (i < input.size() && std::isspace(static_cast<unsigned char>(input[i]))) ++i;
+      size_t name_start = i;
+      while (i < input.size() && is_xml_name_char(static_cast<unsigned char>(input[i]))) ++i;
+      if (i == name_start) return std::unexpected("malformed closing tag in SVG");
+      std::string_view raw_name = input.substr(name_start, i - name_start);
+      while (i < input.size() && std::isspace(static_cast<unsigned char>(input[i]))) ++i;
+      if (i >= input.size() || input[i] != '>') return std::unexpected("unterminated closing tag in SVG");
+      ++i;
+      std::string local = local_xml_name(raw_name);
+      if (skip_depth > 0) {
+        --skip_depth;
+      } else {
+        if (local == "style" && style_depth > 0) --style_depth;
+        if (local == "svg") saw_svg_close = true;
+        out += "</";
+        out.append(raw_name);
+        out.push_back('>');
+      }
+      continue;
+    }
+
+    size_t name_start = i;
+    while (i < input.size() && is_xml_name_char(static_cast<unsigned char>(input[i]))) ++i;
+    if (i == name_start) return std::unexpected("malformed opening tag in SVG");
+    std::string_view raw_name = input.substr(name_start, i - name_start);
+    std::string local_tag = local_xml_name(raw_name);
+    bool drop_tag = (skip_depth > 0) || is_disallowed_svg_tag(local_tag);
+
+    std::string tag_out;
+    if (!drop_tag) {
+      tag_out.push_back('<');
+      tag_out.append(raw_name);
+    }
+    bool self_closing = false;
+
+    while (true) {
+      while (i < input.size() && (std::isspace(static_cast<unsigned char>(input[i])) ||
+                                  (input[i] == '/' && (i + 1 >= input.size() || input[i + 1] != '>')))) {
+        ++i;
+      }
+      if (i >= input.size()) return std::unexpected("unterminated opening tag in SVG");
+      if (input[i] == '>') {
+        ++i;
+        break;
+      }
+      if (input[i] == '/' && i + 1 < input.size() && input[i + 1] == '>') {
+        self_closing = true;
+        i += 2;
+        break;
+      }
+      size_t attr_start = i;
+      while (i < input.size() && is_xml_name_char(static_cast<unsigned char>(input[i]))) ++i;
+      if (i == attr_start) return std::unexpected("malformed attribute in SVG");
+      std::string_view attr_name = input.substr(attr_start, i - attr_start);
+      while (i < input.size() && std::isspace(static_cast<unsigned char>(input[i]))) ++i;
+      if (i >= input.size() || input[i] != '=') return std::unexpected("missing '=' in SVG attribute");
+      ++i;
+      while (i < input.size() && std::isspace(static_cast<unsigned char>(input[i]))) ++i;
+      if (i >= input.size()) return std::unexpected("unterminated attribute value in SVG");
+      char q = '"';
+      std::string_view attr_val;
+      if (input[i] == '"' || input[i] == '\'') {
+        q = input[i++];
+        size_t val_start = i;
+        while (i < input.size() && input[i] != q) ++i;
+        if (i >= input.size()) return std::unexpected("unterminated attribute value in SVG");
+        attr_val = input.substr(val_start, i - val_start);
+        ++i;
+      } else {
+        size_t val_start = i;
+        while (i < input.size() && !std::isspace(static_cast<unsigned char>(input[i])) &&
+               input[i] != '>' &&
+               !(input[i] == '/' && i + 1 < input.size() && input[i + 1] == '>')) {
+          ++i;
+        }
+        attr_val = input.substr(val_start, i - val_start);
+      }
+
+      if (drop_tag) continue;
+      std::string local_attr = local_xml_name(attr_name);
+      if (is_event_handler_attr(local_attr)) continue;
+
+      std::string clean_val;
+      if (local_attr == "href") {
+        clean_val = is_safe_href_value(attr_val) ? std::string(attr_val) : std::string();
+      } else {
+        clean_val = sanitize_css_urls(attr_val);
+      }
+      if (has_forbidden_active_uri(to_lower_ascii(clean_val))) {
+        return std::unexpected("SVG attribute contains forbidden active URI or CSS");
+      }
+      tag_out.push_back(' ');
+      tag_out.append(attr_name);
+      tag_out.push_back('=');
+      tag_out.push_back(q);
+      tag_out += clean_val;
+      tag_out.push_back(q);
+    }
+
+    if (drop_tag) {
+      if (!self_closing) ++skip_depth;
+    } else {
+      if (local_tag == "svg") {
+        saw_svg_open = true;
+        if (self_closing) saw_svg_close = true;
+      } else if (local_tag == "style" && !self_closing) {
+        ++style_depth;
+      }
+      tag_out += self_closing ? "/>" : ">";
+      out += tag_out;
+    }
+  }
+
+  if (skip_depth != 0 || !saw_svg_open || !saw_svg_close) {
+    return std::unexpected("SVG structure invalid or incomplete");
   }
   return out;
 }
@@ -441,50 +400,24 @@ std::expected<std::vector<uint8_t>, std::string> sanitize_png(std::span<const ui
 
 std::expected<std::vector<uint8_t>, std::string> sanitize_svg(std::string_view raw) {
   if (raw.size() > kMaxSvgBytes) return std::unexpected("SVG exceeds size limit");
+  if (raw.find('\0') != std::string_view::npos) return std::unexpected("SVG contains NUL byte");
   std::string low = to_lower_ascii(raw);
-  if (low.find("<!doctype") != std::string::npos || low.find("<!entity") != std::string::npos) {
-    return std::unexpected("SVG contains forbidden DOCTYPE or ENTITY declaration");
+  if (low.find("<!doctype") != std::string::npos ||
+      low.find("<!entity") != std::string::npos ||
+      low.find("<![cdata[") != std::string::npos ||
+      low.find("<?xml-stylesheet") != std::string::npos) {
+    return std::unexpected("SVG contains forbidden XML declaration");
   }
-  if (low.find("<svg") == std::string::npos || low.find("</svg") == std::string::npos) {
-    return std::unexpected("SVG missing root <svg>...</svg>");
-  }
+  auto no_comments = strip_xml_comments_strict(raw);
+  if (!no_comments) return std::unexpected("SVG contains unterminated comment");
+  auto sanitized = sanitize_svg_xml_stream(*no_comments);
+  if (!sanitized) return std::unexpected(sanitized.error());
 
-  std::string clean = strip_xml_comments(raw);
-  for (int pass = 0; pass < 8; ++pass) {
-    std::string prev = clean;
-    for (std::string_view tag : {"script", "foreignobject", "iframe", "object", "embed",
-                                 "audio", "video", "animate", "animatemotion", "animatetransform",
-                                 "set", "handler", "listener", "feimage", "a", "metadata"}) {
-      clean = strip_element_block(clean, tag);
-    }
-    clean = strip_event_handlers(clean);
-    clean = strip_external_refs(clean);
-    if (clean == prev) break;
-  }
-
-  std::string clean_low = to_lower_ascii(clean);
-  if (clean_low.find("javascript:") != std::string::npos ||
-      clean_low.find("vbscript:") != std::string::npos ||
-      clean_low.find("data:text/html") != std::string::npos ||
-      clean_low.find("data:image/svg") != std::string::npos ||
-      contains_xml_tag(clean_low, "script") ||
-      contains_xml_tag(clean_low, "foreignobject") ||
-      contains_xml_tag(clean_low, "iframe") ||
-      contains_xml_tag(clean_low, "object") ||
-      contains_xml_tag(clean_low, "embed") ||
-      contains_xml_tag(clean_low, "handler") ||
-      contains_xml_tag(clean_low, "feimage") ||
-      contains_xml_tag(clean_low, "animate") ||
-      contains_xml_tag(clean_low, "set") ||
-      clean_low.find("@import") != std::string::npos ||
-      clean_low.find("expression(") != std::string::npos ||
-      clean_low.find("&#") != std::string::npos) {
+  std::string clean_low = to_lower_ascii(*sanitized);
+  if (has_forbidden_active_uri(clean_low)) {
     return std::unexpected("SVG still contains active script or external import content");
   }
-  if (contains_xml_tag(clean_low, "style") && clean_low.find('\\') != std::string::npos) {
-    return std::unexpected("SVG style block contains forbidden CSS escapes");
-  }
-  return std::vector<uint8_t>(clean.begin(), clean.end());
+  return std::vector<uint8_t>(sanitized->begin(), sanitized->end());
 }
 
 std::pair<uint32_t, uint32_t> png_dimensions(std::span<const uint8_t> png_bytes) {

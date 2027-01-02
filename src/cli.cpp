@@ -98,11 +98,13 @@ std::expected<UpdateSource, std::string> parse_source_spec(std::string_view app_
 }
 
 std::string filename_from_url(std::string_view url) {
-  size_t q = url.find('?');
+  size_t q = url.find_first_of("?#");
   std::string_view path = (q == std::string_view::npos) ? url : url.substr(0, q);
   size_t slash = path.rfind('/');
   std::string_view base = (slash == std::string_view::npos) ? path : path.substr(slash + 1);
-  if (!base.empty() && to_lower_ascii(base).ends_with(".appimage")) return std::string(base);
+  if (base.size() > 9 && base.front() != '.' && to_lower_ascii(base).ends_with(".appimage")) {
+    return std::string(base);
+  }
   return "downloaded.AppImage";
 }
 
@@ -432,6 +434,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     fs::path local_path;
     std::optional<std::string> downloaded_url;
     std::optional<std::string> downloaded_etag;
+    std::optional<std::string> downloaded_last_modified;
+    std::optional<AppLock> dl_gate;
     if (source.starts_with("https://") || source.starts_with("http://")) {
       if (!allow_unverified)
         return std::unexpected("direct links lack a trusted checksum (enable 'Allow unverified downloads' only if you trust the source)");
@@ -442,13 +446,16 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       std::error_code ec;
       fs::create_directories(target_dir, ec);
 
+      auto gate = AppLock::acquire_shared_gate(paths);
+      if (!gate) return std::unexpected(gate.error());
+      dl_gate = std::move(*gate);
+
       HttpClient client;
       auto valid = client.validate_url(source);
       if (!valid) return std::unexpected(valid.error());
       if (auto sp = check_free_disk_space(target_dir, 256ULL * 1024ULL * 1024ULL); !sp) {
         return std::unexpected(sp.error());
       }
-      std::string fname = filename_from_url(*valid);
 
       std::string tmpl = (target_dir / ".capsule-dl-XXXXXX").string();
       int fd = ::mkstemp(tmpl.data());
@@ -461,8 +468,11 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
         fs::remove(tmp_path, ec);
         return std::unexpected(dl.error());
       }
+      std::string fname = filename_from_url(dl->final_url);
+      if (fname == "downloaded.AppImage") fname = filename_from_url(*valid);
       downloaded_url = *valid;
       downloaded_etag = dl->etag;
+      downloaded_last_modified = dl->last_modified;
       opts.download_name = fname;
       opts.precomputed_sha256 = dl->sha256;
       local_path = tmp_path;
@@ -471,6 +481,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     }
 
     auto rec = integrate_appimage(paths, db, local_path, opts);
+    dl_gate.reset();
     if (opts.download_name) {
       std::error_code ec;
       fs::remove(local_path, ec);
@@ -482,12 +493,18 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (cur_src && !cur_src->has_value()) {
         if (auto inferred = infer_source_from_download_url(*downloaded_url, allow_unverified); inferred) {
           inferred->app_id = rec->id;
-          if (inferred->kind == "static" && downloaded_etag) {
-            inferred->etag = downloaded_etag;
-            std::string ver = trim_ascii(*downloaded_etag);
-            while (!ver.empty() && ver.front() == '"') ver.erase(ver.begin());
-            while (!ver.empty() && ver.back() == '"') ver.pop_back();
-            if (!rec->version && !ver.empty()) {
+          if (inferred->kind == "static") {
+            if (downloaded_etag) inferred->etag = downloaded_etag;
+            std::string ver;
+            if (downloaded_etag) {
+              ver = trim_ascii(*downloaded_etag);
+              if (ver.size() >= 2 && (ver[0] == 'W' || ver[0] == 'w') && ver[1] == '/') ver.erase(0, 2);
+              while (!ver.empty() && ver.front() == '"') ver.erase(ver.begin());
+              while (!ver.empty() && ver.back() == '"') ver.pop_back();
+            } else if (downloaded_last_modified) {
+              ver = trim_ascii(*downloaded_last_modified);
+            }
+            if (!ver.empty() && !rec->version) {
               rec->version = ver;
               (void)db.upsert_app(*rec);
             }
@@ -996,11 +1013,18 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       auto cur = db.get_update_source((*app)->id);
       if (!cur) return std::unexpected(cur.error());
       UpdateSource src = cur->value_or(UpdateSource{.app_id = (*app)->id, .kind = "github"});
+      std::string prev_kind = src.kind;
       if (kind) src.kind = to_lower_ascii(*kind);
       if (src.kind != "github" && src.kind != "gitlab" && src.kind != "codeberg" &&
           src.kind != "forgejo" && src.kind != "zsync" && src.kind != "static" &&
           src.kind != "electron-yml") {
         return std::unexpected("unsupported update source kind '" + src.kind + "'");
+      }
+      if (src.kind != prev_kind) {
+        if (!repo && (src.kind == "zsync" || src.kind == "static" || src.kind == "electron-yml")) {
+          src.repo.reset();
+        }
+        if (!url) src.url.reset();
       }
       if (repo) src.repo = repo->empty() ? std::nullopt : repo;
       if (url) src.url = url->empty() ? std::nullopt : url;
@@ -1436,7 +1460,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
                 RepoSpec spec{.kind = kind, .repo = *repo, .base_url = base_url};
               IntegrateOptions iopts;
               iopts.id_override = id;
-              iopts.name_override = item.get_string("name");
+              iopts.name_override = item.get_string("custom_name");
               auto glob_opt = us->get_string("filename_glob");
               auto tp_opt = us->get_string("tag_prefix");
               bool pre = us->get_bool("allow_prereleases").value_or(false);

@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -222,6 +223,9 @@ Panel {
       if (selectedAppId !== selectedApp.id) {
         versionsAppId = ""
         versionsList = []
+        pendingVersionsAppId = ""
+        if (versionsProc.running) versionsProc.running = false
+        versionsLoading = false
       }
       selectedAppId = selectedApp.id
       if (inspectorTab === "config" && editAppId !== selectedApp.id) {
@@ -543,7 +547,6 @@ Panel {
   }
 
   function requestRefresh() {
-    if (cliMissing) return
     var svc = Store.service()
     if (svc) {
       svc.refreshList()
@@ -616,12 +619,14 @@ Panel {
     if (opened) {
       pickingFile = false
       syncFromStore(true)
+      if (noticeText) noticeClearTimer.restart()
       requestRefresh()
       confirmRemoveId = ""
       restoreViewFocus(activeView)
     } else {
       pickingFile = false
       confirmRemoveId = ""
+      noticeClearTimer.stop()
     }
   }
 
@@ -771,7 +776,10 @@ Panel {
     id: noticeClearTimer
     interval: 4500
     repeat: false
-    onTriggered: Store.clearMessages()
+    onTriggered: {
+      if (typeof Store.clearNotice === "function") Store.clearNotice()
+      else if (!Store.data.error) Store.clearMessages()
+    }
   }
 
   Timer {
@@ -790,6 +798,9 @@ Panel {
     bar: root.bar
     open: root.opened && !root.pickingFile
     yielding: root.pinned
+    WlrLayershell.keyboardFocus: open
+      ? ((root.pinned || focusPrimed) ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.Exclusive)
+      : WlrKeyboardFocus.None
     centerOnBar: false
     padding: Style.spacing.panelPadding
     focusTarget: root.cliMissing

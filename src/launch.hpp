@@ -27,6 +27,8 @@ struct BwrapLaunchOptions {
   std::optional<std::string> hidpi_scale;
   std::optional<std::string> wayland_hint;
   std::optional<fs::path> dbus_proxy_socket;
+  std::optional<int> sync_fd;
+  bool die_with_parent = false;
   const std::map<std::string, std::string>* host_env_override = nullptr;
   std::optional<std::string> app_id;
   bool gamemode = false;

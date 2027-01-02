@@ -29,6 +29,8 @@ public:
   static std::expected<AppLock, std::string> acquire(const Paths& paths,
                                                      std::string_view app_id,
                                                      bool tighten_modes = true);
+  static std::expected<AppLock, std::string> acquire_shared_gate(const Paths& paths,
+                                                                 bool tighten_modes = true);
 
 private:
   int fd_ = -1;

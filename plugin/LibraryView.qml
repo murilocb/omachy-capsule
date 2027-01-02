@@ -155,6 +155,13 @@ Item {
             host.dismissIfUnpinned()
           }
         }
+        Keys.onEnterPressed: function(ev) {
+          if (libraryPage.canLaunch) {
+            var svc = host.service ? host.service() : Store.service()
+            if (svc) svc.launchApp(host.selectedApp.id, (ev.modifiers & Qt.ShiftModifier) !== 0)
+            host.dismissIfUnpinned()
+          }
+        }
       }
 
       Flow {
@@ -799,8 +806,9 @@ Item {
         RowLayout {
           Layout.fillWidth: true
           spacing: Style.space(6)
-          readonly property bool compact: width < Style.space(380) ||
-            (host.selectedApp && host.selectedApp.running && host.selectedApp.update_available)
+          readonly property bool compact: width < Style.space(440) ||
+            (host.selectedApp && host.selectedApp.update_available &&
+             (host.selectedApp.running || host.selectedApp.version_differs))
           id: primaryActions
 
           Button {

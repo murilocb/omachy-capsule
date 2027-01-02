@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -191,6 +193,8 @@ bool run_process_with_timeout(const std::vector<std::string>& argv, int timeout_
   pid_t pid = ::fork();
   if (pid < 0) return false;
   if (pid == 0) {
+    rlimit fsize_lim{16ULL * 1024ULL * 1024ULL, 16ULL * 1024ULL * 1024ULL};
+    (void)::setrlimit(RLIMIT_FSIZE, &fsize_lim);
     int devnull = ::open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       ::dup2(devnull, STDIN_FILENO);
@@ -215,11 +219,42 @@ bool run_process_with_timeout(const std::vector<std::string>& argv, int timeout_
     }
     if (std::chrono::steady_clock::now() >= deadline) {
       ::kill(pid, SIGKILL);
-      ::waitpid(pid, &status, 0);
+      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
       return false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
   }
+}
+
+std::string strip_icon_ext(std::string_view name) {
+  std::string fname = fs::path(name).filename().string();
+  std::string low = to_lower_ascii(fname);
+  for (std::string_view ext : {".png", ".svg", ".xpm", ".ico"}) {
+    if (low.size() > ext.size() && low.ends_with(ext)) {
+      fname.resize(fname.size() - ext.size());
+      break;
+    }
+  }
+  return fname;
+}
+
+void remove_extracted_temp_dir(const fs::path& dir) {
+  std::error_code ec;
+  auto chmod_dirs = [](auto&& self, const fs::path& cur, int depth) -> void {
+    if (depth > 16) return;
+    std::error_code lec;
+    auto st = fs::symlink_status(cur, lec);
+    if (lec || fs::is_symlink(st) || !fs::is_directory(st)) return;
+    (void)::chmod(cur.c_str(), 0700);
+    for (const auto& e : fs::directory_iterator(cur, lec)) {
+      auto est = fs::symlink_status(e.path(), lec);
+      if (!lec && !fs::is_symlink(est) && fs::is_directory(est)) {
+        self(self, e.path(), depth + 1);
+      }
+    }
+  };
+  chmod_dirs(chmod_dirs, dir, 0);
+  fs::remove_all(dir, ec);
 }
 
 ExtractedAppImage make_synthetic_fallback(const fs::path& path,
@@ -309,11 +344,16 @@ extract_squashfs_in_process(const fs::path& path, uint64_t offset, const ElfInsp
   if (has_diricon) icon_cands.push_back("/.DirIcon");
   if (auto icon_key = chosen_df->get("Icon"); icon_key && !trim_ascii(*icon_key).empty()) {
     std::string key = trim_ascii(*icon_key);
-    std::string base = fs::path(key).stem().string();
+    if (key.find('/') != std::string::npos) {
+      icon_cands.push_back(key.front() == '/' ? key : ("/" + key));
+    }
+    std::string base = strip_icon_ext(key);
     if (base.empty()) base = key;
     for (std::string_view ext : {"svg", "png"}) {
       icon_cands.push_back("/" + base + "." + std::string(ext));
-      icon_cands.push_back("/" + key + "." + std::string(ext));
+      if (key.find('/') == std::string::npos) {
+        icon_cands.push_back("/" + key + "." + std::string(ext));
+      }
     }
     static constexpr std::string_view kIconDirs[] = {
         "/usr/share/icons/hicolor/scalable/apps",
@@ -398,10 +438,15 @@ extract_squashfs_in_process(const fs::path& path, uint64_t offset, const ElfInsp
   return out;
 }
 
+struct ExtractedEntry {
+  fs::path entry_path;
+  fs::path canonical_path;
+};
+
 void collect_extracted_dir(const fs::path& root,
                            const fs::path& dir,
-                           std::vector<fs::path>& desktops,
-                           std::vector<fs::path>& icons,
+                           std::vector<ExtractedEntry>& desktops,
+                           std::vector<ExtractedEntry>& icons,
                            int depth) {
   if (depth > 8) return;
   std::error_code ec;
@@ -416,9 +461,9 @@ void collect_extracted_dir(const fs::path& root,
     auto contained = ensure_contained(p, root);
     if (!contained || !fs::is_regular_file(*contained, ec)) continue;
     std::string fname = to_lower_ascii(p.filename().string());
-    if (fname.ends_with(".desktop")) desktops.push_back(*contained);
+    if (fname.ends_with(".desktop")) desktops.push_back({p, *contained});
     else if (fname == ".diricon" || fname.ends_with(".png") || fname.ends_with(".svg")) {
-      icons.push_back(*contained);
+      icons.push_back({p, *contained});
     }
   }
 }
@@ -431,23 +476,23 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
   fs::path canon_root = fs::canonical(out_dir, ec);
   if (ec) return std::nullopt;
 
-  std::vector<fs::path> desktops, icons;
+  std::vector<ExtractedEntry> desktops, icons;
   collect_extracted_dir(canon_root, canon_root, desktops, icons, 0);
-  std::sort(desktops.begin(), desktops.end(), [&](const fs::path& a, const fs::path& b) {
-    bool a_root = a.parent_path() == canon_root;
-    bool b_root = b.parent_path() == canon_root;
+  std::sort(desktops.begin(), desktops.end(), [&](const ExtractedEntry& a, const ExtractedEntry& b) {
+    bool a_root = a.entry_path.parent_path() == canon_root;
+    bool b_root = b.entry_path.parent_path() == canon_root;
     if (a_root != b_root) return a_root;
-    return a.string() < b.string();
+    return a.entry_path.string() < b.entry_path.string();
   });
 
   std::optional<DesktopFile> df;
   std::optional<std::string> fname;
   for (const auto& d : desktops) {
-    if (auto bytes = read_bounded_file(d, kMaxDesktopBytes); bytes) {
+    if (auto bytes = read_bounded_file(d.canonical_path, kMaxDesktopBytes); bytes) {
       std::string_view sv(reinterpret_cast<const char*>(bytes->data()), bytes->size());
       if (auto parsed = DesktopFile::parse(sv); parsed) {
         df = std::move(*parsed);
-        fname = d.filename().string();
+        fname = d.entry_path.filename().string();
         break;
       }
     }
@@ -457,28 +502,28 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
   if (df) {
     if (auto icon_key = df->get("Icon"); icon_key && !trim_ascii(*icon_key).empty()) {
       std::string key = trim_ascii(*icon_key);
-      icon_base = to_lower_ascii(fs::path(key).stem().string());
+      icon_base = to_lower_ascii(strip_icon_ext(key));
       if (icon_base.empty()) icon_base = to_lower_ascii(key);
     }
   }
-  auto icon_tier = [&](const fs::path& p) -> int {
-    std::string fn = to_lower_ascii(p.filename().string());
-    if (fn == ".diricon" && p.parent_path() == canon_root) return 0;
+  auto icon_tier = [&](const ExtractedEntry& e) -> int {
+    std::string fn = to_lower_ascii(e.entry_path.filename().string());
+    if (fn == ".diricon" && e.entry_path.parent_path() == canon_root) return 0;
     if (!icon_base.empty()) {
-      std::string st = to_lower_ascii(p.stem().string());
+      std::string st = to_lower_ascii(strip_icon_ext(e.entry_path.filename().string()));
       if (st == icon_base) return 1;
     }
-    if (p.parent_path() == canon_root) return 2;
+    if (e.entry_path.parent_path() == canon_root) return 2;
     return 3;
   };
-  std::sort(icons.begin(), icons.end(), [&](const fs::path& a, const fs::path& b) {
+  std::sort(icons.begin(), icons.end(), [&](const ExtractedEntry& a, const ExtractedEntry& b) {
     int ta = icon_tier(a);
     int tb = icon_tier(b);
     if (ta != tb) return ta < tb;
-    bool a_svg = to_lower_ascii(a.filename().string()).ends_with(".svg");
-    bool b_svg = to_lower_ascii(b.filename().string()).ends_with(".svg");
+    bool a_svg = to_lower_ascii(a.canonical_path.filename().string()).ends_with(".svg");
+    bool b_svg = to_lower_ascii(b.canonical_path.filename().string()).ends_with(".svg");
     if (a_svg != b_svg) return a_svg;
-    return a.string() < b.string();
+    return a.entry_path.string() < b.entry_path.string();
   });
 
   std::optional<SanitizedIcon> icon;
@@ -487,7 +532,7 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
   for (const auto& ic : icons) {
     int tier = icon_tier(ic);
     if (icon && tier > best_tier && best_tier <= 1 && best_score >= 64ULL * 64ULL) break;
-    if (auto bytes = read_bounded_file(ic, kMaxPngBytes); bytes) {
+    if (auto bytes = read_bounded_file(ic.canonical_path, kMaxPngBytes); bytes) {
       if (auto san = sanitize_icon(*bytes); san) {
         uint64_t score = icon_quality_score(*san);
         bool preferred = !icon || (tier < best_tier) || (tier == best_tier && score > best_score) ||
@@ -513,9 +558,9 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
 
   std::vector<std::string> metainfo_cands;
   for (std::string_view rel_dir : {"usr/share/metainfo", "share/metainfo"}) {
-    fs::path md = canon_root / rel_dir;
-    if (!fs::is_directory(md, ec)) continue;
-    for (const auto& entry : fs::directory_iterator(md, ec)) {
+    auto md_contained = ensure_contained(canon_root / rel_dir, canon_root);
+    if (!md_contained || !fs::is_directory(*md_contained, ec)) continue;
+    for (const auto& entry : fs::directory_iterator(*md_contained, ec)) {
       auto contained = ensure_contained(entry.path(), canon_root);
       if (!contained || !fs::is_regular_file(*contained, ec)) continue;
       if (is_appstream_filename(contained->filename().string())) {
@@ -558,51 +603,43 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
 
 std::optional<ExtractedAppImage>
 extract_squashfs_via_unsquashfs(const fs::path& path, uint64_t offset, const ElfInspection& insp) {
+  auto bwrap = which_in_path("bwrap");
   auto bin = which_in_path("unsquashfs");
-  if (!bin) return std::nullopt;
+  if (!bwrap || !bin) return std::nullopt;
 
   std::error_code ec;
   fs::path canon = fs::canonical(path, ec);
   if (ec) return std::nullopt;
 
-  std::string tmpl = (fs::temp_directory_path() / "capsule-sq-XXXXXX").string();
+  fs::path tmp_root = fs::temp_directory_path(ec);
+  if (ec) return std::nullopt;
+  std::string tmpl = (tmp_root / "capsule-sq-XXXXXX").string();
   char* created = ::mkdtemp(tmpl.data());
   if (!created) return std::nullopt;
   fs::path tmp_dir(created);
   fs::path out_dir = tmp_dir / "sq";
 
-  std::vector<std::string> argv;
-  auto bwrap = which_in_path("bwrap");
-  std::string in_arg = canon.string();
-  std::string dst_arg = out_dir.string();
-  if (bwrap) {
-    argv = {
-        bwrap->string(),
-        "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
-        "--ro-bind", "/usr", "/usr",
-        "--ro-bind", "/lib", "/lib",
-    };
-    if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
-    if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
-    argv.insert(argv.end(), {
-        "--ro-bind", canon.string(), "/in.AppImage",
-        "--bind", tmp_dir.string(), "/out",
-        "--tmpfs", "/tmp",
-        "--proc", "/proc",
-        "--dev", "/dev",
-        "--chdir", "/out",
-        "--",
-    });
-    in_arg = "/in.AppImage";
-    dst_arg = "/out/sq";
-  }
-
+  std::vector<std::string> argv = {
+      bwrap->string(),
+      "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+      "--ro-bind", "/usr", "/usr",
+      "--ro-bind", "/lib", "/lib",
+  };
+  if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
+  if (fs::exists("/bin", ec)) argv.insert(argv.end(), {"--ro-bind", "/bin", "/bin"});
   argv.insert(argv.end(), {
+      "--ro-bind", canon.string(), "/in.AppImage",
+      "--bind", tmp_dir.string(), "/out",
+      "--tmpfs", "/tmp",
+      "--proc", "/proc",
+      "--dev", "/dev",
+      "--chdir", "/out",
+      "--",
       bin->string(),
       "-f", "-n", "-q", "-no-xattrs",
       "-o", std::to_string(offset),
-      "-d", dst_arg,
-      in_arg,
+      "-d", "/out/sq",
+      "/in.AppImage",
       "*.desktop",
       "usr/share/applications/*.desktop",
       "share/applications/*.desktop",
@@ -625,7 +662,7 @@ extract_squashfs_via_unsquashfs(const fs::path& path, uint64_t offset, const Elf
       res = std::move(extracted);
     }
   }
-  fs::remove_all(tmp_dir, ec);
+  remove_extracted_temp_dir(tmp_dir);
   return res;
 }
 
@@ -639,7 +676,9 @@ extract_dwarfs_sandboxed(const fs::path& path, uint64_t offset, const ElfInspect
   fs::path canon = fs::canonical(path, ec);
   if (ec) return std::nullopt;
 
-  std::string tmpl = (fs::temp_directory_path() / "capsule-dw-XXXXXX").string();
+  fs::path tmp_root = fs::temp_directory_path(ec);
+  if (ec) return std::nullopt;
+  std::string tmpl = (tmp_root / "capsule-dw-XXXXXX").string();
   char* created = ::mkdtemp(tmpl.data());
   if (!created) return std::nullopt;
   fs::path tmp_dir(created);
@@ -689,7 +728,7 @@ extract_dwarfs_sandboxed(const fs::path& path, uint64_t offset, const ElfInspect
   bool ok = run_process_with_timeout(argv, 15);
   std::optional<ExtractedAppImage> res;
   if (ok) res = extract_from_temp_dir(path, tmp_dir, insp);
-  fs::remove_all(tmp_dir, ec);
+  remove_extracted_temp_dir(tmp_dir);
   return res;
 }
 

@@ -93,13 +93,13 @@ BarWidget {
     if (dropHover) return strings.t("bar.dropHint")
     if (cliMissing) return strings.t("panel.missingBinaryTitle")
     if (!countReady) return strings.t("bar.loading")
+    var base = strings.tn("bar.tooltip", installedCount)
+      .arg(Commons.I18n.formatNumber(installedCount))
     if (updateCount > 0) {
-      return strings.tn("bar.tooltipUpdates", updateCount)
-        .arg(Commons.I18n.formatNumber(installedCount))
+      return base + " " + strings.tn("bar.updatesSuffix", updateCount)
         .arg(Commons.I18n.formatNumber(updateCount))
     }
-    return strings.tn("bar.tooltip", installedCount)
-      .arg(Commons.I18n.formatNumber(installedCount))
+    return base
   }
 
   implicitWidth: button.implicitWidth
@@ -178,7 +178,8 @@ BarWidget {
 
       Text {
         text: {
-          if (!root.countReady) return root.cliMissing ? "!" : "…"
+          if (root.cliMissing) return "!"
+          if (!root.countReady) return "…"
           var total = String(root.installedCount)
           if (root.updateCount === 0) return total
           return total + (root.vertical ? "\n" : "·") + String(root.updateCount)

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <poll.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -207,10 +208,11 @@ std::optional<std::string> parse_x11_display_num(std::string_view disp) {
 
 std::optional<fs::path> start_dbus_proxy(const Paths& paths,
                                          std::string_view label,
-                                         int& keepalive_wr_fd,
+                                         int& keepalive_fd,
                                          pid_t& proxy_pid,
-                                         bool allow_gamemode = false) {
-  keepalive_wr_fd = -1;
+                                         bool allow_gamemode = false,
+                                         bool detach_proxy = false) {
+  keepalive_fd = -1;
   proxy_pid = -1;
   auto proxy_bin = which_in_path("xdg-dbus-proxy");
   if (!proxy_bin) return std::nullopt;
@@ -244,14 +246,8 @@ std::optional<fs::path> start_dbus_proxy(const Paths& paths,
   int pfd[2]{-1, -1};
   if (::pipe(pfd) != 0) return std::nullopt;
 
-  pid_t pid = ::fork();
-  if (pid < 0) {
+  auto exec_proxy = [&]() {
     ::close(pfd[0]);
-    ::close(pfd[1]);
-    return std::nullopt;
-  }
-  if (pid == 0) {
-    ::close(pfd[1]);
     int devnull = ::open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       ::dup2(devnull, STDIN_FILENO);
@@ -259,7 +255,7 @@ std::optional<fs::path> start_dbus_proxy(const Paths& paths,
       ::dup2(devnull, STDERR_FILENO);
       if (devnull > 2) ::close(devnull);
     }
-    std::string fd_arg = "--fd=" + std::to_string(pfd[0]);
+    std::string fd_arg = "--fd=" + std::to_string(pfd[1]);
     std::vector<std::string> argv = {
         proxy_bin->string(),
         std::string(dbus_addr),
@@ -276,25 +272,57 @@ std::optional<fs::path> start_dbus_proxy(const Paths& paths,
     cargv.push_back(nullptr);
     ::execv(cargv[0], cargv.data());
     ::_exit(127);
+  };
+
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pfd[0]);
+    ::close(pfd[1]);
+    return std::nullopt;
   }
-  ::close(pfd[0]);
-  for (int i = 0; i < 20; ++i) {
-    if (fs::exists(sock, ec)) {
-      keepalive_wr_fd = pfd[1];
+  if (pid == 0) {
+    if (detach_proxy) {
+      pid_t grand = ::fork();
+      if (grand < 0) ::_exit(1);
+      if (grand > 0) ::_exit(0);
+    }
+    exec_proxy();
+  }
+  ::close(pfd[1]);
+  if (detach_proxy) {
+    int mid_st = 0;
+    while (::waitpid(pid, &mid_st, 0) < 0 && errno == EINTR) {}
+    pid = -1;
+  }
+
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                   deadline - std::chrono::steady_clock::now())
+                   .count();
+    if (rem <= 0) break;
+    pollfd pf{pfd[0], POLLIN, 0};
+    int pr = ::poll(&pf, 1, static_cast<int>(rem));
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) break;
+    char ready_byte = 0;
+    ssize_t rn = ::read(pfd[0], &ready_byte, 1);
+    if (rn == 1) {
+      keepalive_fd = pfd[0];
       proxy_pid = pid;
       return sock;
     }
-    int st = 0;
-    if (::waitpid(pid, &st, WNOHANG) == pid) {
-      ::close(pfd[1]);
-      fs::remove(sock, ec);
-      return std::nullopt;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (rn < 0 && errno == EINTR) continue;
+    break;
   }
-  ::close(pfd[1]);
-  ::kill(pid, SIGTERM);
-  ::waitpid(pid, nullptr, 0);
+  ::close(pfd[0]);
+  if (pid > 0) {
+    ::kill(pid, SIGTERM);
+    while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+  }
   fs::remove(sock, ec);
   return std::nullopt;
 }
@@ -305,8 +333,11 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
   std::error_code ec;
   std::vector<std::string> argv;
   argv.push_back(opts.bwrap_bin.string());
+  if (opts.die_with_parent) argv.push_back("--die-with-parent");
+  if (opts.sync_fd && *opts.sync_fd >= 0) {
+    argv.insert(argv.end(), {"--sync-fd", std::to_string(*opts.sync_fd)});
+  }
   argv.insert(argv.end(), {
-      "--die-with-parent",
       "--unshare-pid",
       "--unshare-ipc",
       "--unshare-uts",
@@ -635,7 +666,7 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
       resolved_hidpi = trim_ascii(prof.hidpi_scale);
     }
 
-    dbus_sock = start_dbus_proxy(paths, app.id, dbus_keepalive_fd, dbus_proxy_pid, prof.gamemode);
+    dbus_sock = start_dbus_proxy(paths, app.id, dbus_keepalive_fd, dbus_proxy_pid, prof.gamemode, true);
 
     BwrapLaunchOptions bopts{
         .bwrap_bin = *bwrap,
@@ -649,6 +680,8 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
         .hidpi_scale = resolved_hidpi,
         .wayland_hint = prof.wayland_hint,
         .dbus_proxy_socket = dbus_sock,
+        .sync_fd = (dbus_keepalive_fd >= 0) ? std::optional<int>(dbus_keepalive_fd) : std::nullopt,
+        .die_with_parent = false,
         .app_id = app.id,
         .gamemode = prof.gamemode,
         .mangohud = prof.mangohud,
@@ -781,6 +814,7 @@ std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
         .allow_net = sandbox_net,
         .strict_dev = true,
         .dbus_proxy_socket = dbus_sock,
+        .die_with_parent = true,
     };
     auto argv = build_bwrap_argv(bopts);
     argv.insert(argv.end(), extra_args.begin(), extra_args.end());
@@ -788,7 +822,9 @@ std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
     pid_t pid = ::fork();
     if (pid < 0) {
       if (dbus_keepalive_fd >= 0) ::close(dbus_keepalive_fd);
-      if (dbus_proxy_pid > 0) ::waitpid(dbus_proxy_pid, nullptr, 0);
+      if (dbus_proxy_pid > 0) {
+        while (::waitpid(dbus_proxy_pid, nullptr, 0) < 0 && errno == EINTR) {}
+      }
       if (dbus_sock) fs::remove(*dbus_sock, ec);
       fs::remove_all(tmp_home, ec);
       return std::unexpected("fork failed");
@@ -803,12 +839,17 @@ std::expected<int, std::string> run_appimage_ephemeral(const Paths& paths,
       ::_exit(127);
     }
     int status = 0;
-    ::waitpid(pid, &status, 0);
+    pid_t wr = -1;
+    do {
+      wr = ::waitpid(pid, &status, 0);
+    } while (wr < 0 && errno == EINTR);
     if (dbus_keepalive_fd >= 0) ::close(dbus_keepalive_fd);
-    if (dbus_proxy_pid > 0) ::waitpid(dbus_proxy_pid, nullptr, 0);
+    if (dbus_proxy_pid > 0) {
+      while (::waitpid(dbus_proxy_pid, nullptr, 0) < 0 && errno == EINTR) {}
+    }
     if (dbus_sock) fs::remove(*dbus_sock, ec);
     fs::remove_all(tmp_home, ec);
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (wr == pid && WIFEXITED(status)) return WEXITSTATUS(status);
     return 1;
   }
 
