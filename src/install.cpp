@@ -859,17 +859,16 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
   app.updated_at = now_iso();
 
   std::string desktop_error;
+  std::optional<std::string> old_icon_path = app.icon_path;
+  std::optional<fs::path> new_icon_written;
+  std::optional<DesktopFile> pending_desktop;
   auto prof_res = db.get_launch_profile(app.id);
   if (auto extracted = extract_metadata(dest_path); extracted) {
     std::optional<fs::path> ic;
     if (extracted->icon) {
       fs::path ip = paths.icons_dir() / (app.id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
       if (atomic_write_bytes(ip, extracted->icon->bytes, 0644)) {
-        if (app.icon_path && *app.icon_path != ip.string()) {
-          if (auto old_c = ensure_contained(*app.icon_path, paths.icons_dir()); old_c) {
-            fs::remove(*old_c, ec);
-          }
-        }
+        new_icon_written = ip;
         app.icon_path = ip.string();
         ic = ip;
       }
@@ -882,10 +881,23 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
       df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof_res->custom_wm_class)));
     }
     if (app.hidden) df.set("NoDisplay", "true");
-    if (auto ok = write_desktop(app.desktop_path, df, app.id); !ok) desktop_error = ok.error();
+    pending_desktop = std::move(df);
   }
 
-  if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+  if (auto ok = db.upsert_app(app); !ok) {
+    if (new_icon_written && (!old_icon_path || *old_icon_path != new_icon_written->string())) {
+      fs::remove(*new_icon_written, ec);
+    }
+    return std::unexpected(ok.error());
+  }
+  if (old_icon_path && app.icon_path && *old_icon_path != *app.icon_path) {
+    if (auto old_c = ensure_contained(*old_icon_path, paths.icons_dir()); old_c) {
+      fs::remove(*old_c, ec);
+    }
+  }
+  if (pending_desktop) {
+    if (auto ok = write_desktop(app.desktop_path, *pending_desktop, app.id); !ok) desktop_error = ok.error();
+  }
   if (prof_res && prof_res->autostart) {
     (void)set_app_autostart(paths, app, true, prof_res->autostart_delay);
   }
@@ -1246,15 +1258,17 @@ std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
     return std::unexpected(ok.error());
   }
 
-  // Remove old icon if extension changed (e.g. png -> svg)
   std::error_code ec;
-  if (app.icon_path && *app.icon_path != new_icon.string()) {
-    if (auto c = ensure_contained(*app.icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
-  }
-
+  std::optional<std::string> old_icon_path = app.icon_path;
   app.icon_path = new_icon.string();
   app.updated_at = now_iso();
-  if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+  if (auto ok = db.upsert_app(app); !ok) {
+    if (!old_icon_path || *old_icon_path != new_icon.string()) fs::remove(new_icon, ec);
+    return std::unexpected(ok.error());
+  }
+  if (old_icon_path && *old_icon_path != new_icon.string()) {
+    if (auto c = ensure_contained(*old_icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
+  }
 
   // Refresh Icon= line in .desktop cleanly
   if (fs::is_regular_file(app.desktop_path, ec)) {
@@ -1298,13 +1312,16 @@ std::expected<AppRecord, std::string> reset_app_icon(const Paths& paths,
   }
 
   std::error_code ec;
-  if (app.icon_path && *app.icon_path != new_icon.string()) {
-    if (auto c = ensure_contained(*app.icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
-  }
-
+  std::optional<std::string> old_icon_path = app.icon_path;
   app.icon_path = new_icon.string();
   app.updated_at = now_iso();
-  if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+  if (auto ok = db.upsert_app(app); !ok) {
+    if (!old_icon_path || *old_icon_path != new_icon.string()) fs::remove(new_icon, ec);
+    return std::unexpected(ok.error());
+  }
+  if (old_icon_path && *old_icon_path != new_icon.string()) {
+    if (auto c = ensure_contained(*old_icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
+  }
 
   if (fs::is_regular_file(app.desktop_path, ec)) {
     std::ifstream din(app.desktop_path);
@@ -1669,25 +1686,29 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
             fs::path new_ic = paths.icons_dir() /
                               (app.id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
             if (atomic_write_bytes(new_ic, extracted->icon->bytes, 0644)) {
-              if (app.icon_path && *app.icon_path != new_ic.string()) {
-                if (auto c = ensure_contained(*app.icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
-              }
+              std::optional<std::string> old_icon_path = app.icon_path;
               app.icon_path = new_ic.string();
               app.updated_at = now_iso();
-              (void)db.upsert_app(app);
-              // Update Icon= in .desktop safely without touching custom wrappers
-              if (owned_desktop(app.desktop_path, app.id)) {
-                std::ifstream din(app.desktop_path);
-                if (din) {
-                  std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
-                  if (auto df = DesktopFile::parse(dtxt); df && df->get("Icon").value_or("") != *app.icon_path) {
-                    df->set("Icon", *app.icon_path);
-                    if (auto ok = write_desktop(app.desktop_path, *df, app.id); !ok)
-                      return std::unexpected(ok.error());
+              if (db.upsert_app(app)) {
+                if (old_icon_path && *old_icon_path != new_ic.string()) {
+                  if (auto c = ensure_contained(*old_icon_path, paths.icons_dir()); c) fs::remove(*c, ec);
+                }
+                if (owned_desktop(app.desktop_path, app.id)) {
+                  std::ifstream din(app.desktop_path);
+                  if (din) {
+                    std::string dtxt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+                    if (auto df = DesktopFile::parse(dtxt); df && df->get("Icon").value_or("") != *app.icon_path) {
+                      df->set("Icon", *app.icon_path);
+                      if (auto ok = write_desktop(app.desktop_path, *df, app.id); !ok)
+                        return std::unexpected(ok.error());
+                    }
                   }
                 }
+                fixed_icon = true;
+              } else {
+                app.icon_path = old_icon_path;
+                if (!old_icon_path || *old_icon_path != new_ic.string()) fs::remove(new_ic, ec);
               }
-              fixed_icon = true;
             }
           }
         }
@@ -1929,7 +1950,7 @@ std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::st
   }
 
   int pipefd[2];
-  if (::pipe(pipefd) != 0) return std::unexpected("pipe failed");
+  if (::pipe2(pipefd, O_CLOEXEC) != 0) return std::unexpected("pipe failed");
   pid_t pid = ::fork();
   if (pid < 0) {
     ::close(pipefd[0]);
@@ -1938,8 +1959,12 @@ std::expected<std::optional<std::string>, std::string> pick_desktop_file(std::st
   }
   if (pid == 0) {
     ::close(pipefd[0]);
-    ::dup2(pipefd[1], STDOUT_FILENO);
-    ::close(pipefd[1]);
+    if (pipefd[1] != STDOUT_FILENO) {
+      ::dup2(pipefd[1], STDOUT_FILENO);
+      ::close(pipefd[1]);
+    } else {
+      ::fcntl(STDOUT_FILENO, F_SETFD, 0);
+    }
     int devnull = ::open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       ::dup2(devnull, STDIN_FILENO);

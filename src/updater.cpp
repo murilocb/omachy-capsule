@@ -2103,7 +2103,7 @@ std::expected<AppRecord, std::string> install_from_repo(
 
   // Clean filename inside appimages_dir
   std::string safe_fname = fs::path(resolved->asset_name).filename().string();
-  if (safe_fname.empty() || !to_lower_ascii(safe_fname).ends_with(".appimage")) {
+  if (safe_fname.size() <= 9 || safe_fname.front() == '.' || !to_lower_ascii(safe_fname).ends_with(".appimage")) {
     safe_fname = resolved->suggested_id + ".AppImage";
   }
   IntegrateOptions opts = integrate_opts;

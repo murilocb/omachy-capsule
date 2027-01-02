@@ -78,6 +78,7 @@ ColumnLayout {
     pendingReq = null
     activeSeq = requestSeq
     inspect.command = cmd
+    inspect.inFlight = true
     inspect.running = true
   }
 
@@ -158,6 +159,7 @@ ColumnLayout {
 
   Process {
     id: inspect
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) { page.output += line + "\n" }
     }
@@ -167,7 +169,19 @@ ColumnLayout {
         if (t) page.errTail = t
       }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        page.pendingReq = null
+        page.output = ""
+        page.errTail = ""
+        Store.setCliMissing(true)
+        page.reportErr(page.catalog.t("service.requireCli"))
+        page.host.openView(page.importing ? "settings" : "library")
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       var env = Store.parseEnvelope(page.output)
       var stderrTail = page.errTail
       var stale = page.activeSeq !== page.requestSeq || page.host.activeView !== "review"
@@ -179,6 +193,7 @@ ColumnLayout {
         if (page.host.activeView === "review" && next.seq === page.requestSeq) {
           page.activeSeq = next.seq
           inspect.command = next.cmd
+          inspect.inFlight = true
           inspect.running = true
         }
         return

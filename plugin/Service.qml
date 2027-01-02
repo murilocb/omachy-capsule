@@ -105,6 +105,7 @@ Item {
     onTriggered: {
       if (!root.ready) return
       root.listStdout = ""
+      listProc.inFlight = true
       listProc.running = true
     }
   }
@@ -132,10 +133,19 @@ Item {
     }
   }
 
+  function handleCliStartFailure(errMsg) {
+    ready = false
+    cliCompatible = false
+    Store.setCliMissing(true)
+    Store.setError(errMsg || strings.t("service.requireCli"))
+    initialize()
+  }
+
   function loadSettings() {
     if (settingsProc.running) return
     settingsStdout = ""
     settingsProc.command = [capsuleBin, "--json", "settings"]
+    settingsProc.inFlight = true
     settingsProc.running = true
   }
 
@@ -149,7 +159,8 @@ Item {
     } else {
       Store.setNotice(strings.t("service.building"))
     }
-    buildProc.command = [pluginDir + "/install.sh", "--binary-only"]
+    buildProc.command = ["/usr/bin/bash", pluginDir + "/install.sh", "--binary-only"]
+    buildProc.inFlight = true
     buildProc.running = true
   }
 
@@ -158,6 +169,7 @@ Item {
     syncStdout = ""
     Store.setSyncing(true)
     syncProc.command = [capsuleBin, "--json", "sync"]
+    syncProc.inFlight = true
     syncProc.running = true
   }
 
@@ -170,6 +182,7 @@ Item {
     if (targetId && targetId.length > 0) args.push(targetId)
     if (notifyUser) args.push("--notify")
     checkProc.command = args
+    checkProc.inFlight = true
     checkProc.running = true
   }
 
@@ -255,6 +268,7 @@ Item {
       message: strings.t("service.startingUpdate")
     })
     updateProc.command = args
+    updateProc.inFlight = true
     updateProc.running = true
   }
 
@@ -490,10 +504,12 @@ Item {
       actionProc.pendingStdin = next.stdinPayload
       actionProc.stdinEnabled = true
       actionProc.command = next.cmd
+      actionProc.inFlight = true
       actionProc.running = true
     } else {
       actionProc.pendingStdin = ""
       actionProc.stdinEnabled = false
+      actionProc.inFlight = true
       actionProc.exec(next.cmd)
     }
   }
@@ -553,6 +569,7 @@ Item {
       Store.setCliMissing(code !== 0)
       if (code === 0) {
         root.statusStdout = ""
+        statusProc.inFlight = true
         statusProc.running = true
       } else if (!buildProc.running) {
         retryTimer.interval = 15000
@@ -565,6 +582,7 @@ Item {
 
   Process {
     id: buildProc
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) {
         var t = String(line || "").trim()
@@ -577,7 +595,19 @@ Item {
         if (t) root.buildOutputTail = t
       }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        Store.setCliBuilding(false)
+        Store.setError(strings.t("service.buildFailed").arg(root.buildOutputTail || "failed to start"))
+        if (Store.data.cliMissing) {
+          retryTimer.interval = 15000
+          retryTimer.restart()
+        }
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       Store.setCliBuilding(false)
       if (code === 0) {
         root.setAutoAttempt("")
@@ -596,11 +626,21 @@ Item {
 
   Process {
     id: listProc
+    property bool inFlight: false
     command: [root.capsuleBin, "--json", "list", "--all", "--summary"]
     stdout: SplitParser {
       onRead: function(line) { root.listStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        root.listStdout = ""
+        root.repeatList = false
+        root.handleCliStartFailure()
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       var env = Store.parseEnvelope(root.listStdout)
       root.listStdout = ""
       if (code === 0 && env.ok && env.data) {
@@ -625,11 +665,20 @@ Item {
 
   Process {
     id: statusProc
+    property bool inFlight: false
     command: [root.capsuleBin, "--json", "status", "--brief"]
     stdout: SplitParser {
       onRead: function(line) { root.statusStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        root.statusStdout = ""
+        root.handleCliStartFailure()
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       var env = Store.parseEnvelope(root.statusStdout)
       root.statusStdout = ""
       if (code !== 0 || !env.ok || !env.data || !Number.isInteger(env.data.total)) {
@@ -662,10 +711,19 @@ Item {
 
   Process {
     id: settingsProc
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) { root.settingsStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        root.settingsStdout = ""
+        root.handleCliStartFailure()
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       var env = Store.parseEnvelope(root.settingsStdout)
       root.settingsStdout = ""
       if (code === 0 && env.ok && env.data) root.applySettings(env.data, false)
@@ -675,10 +733,20 @@ Item {
 
   Process {
     id: syncProc
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) { root.syncStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        Store.setSyncing(false)
+        root.syncStdout = ""
+        root.handleCliStartFailure()
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       Store.setSyncing(false)
       var env = Store.parseEnvelope(root.syncStdout)
       root.syncStdout = ""
@@ -693,10 +761,21 @@ Item {
 
   Process {
     id: checkProc
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) { root.checkStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        Store.setChecking(false)
+        root.checkWasAuto = false
+        root.checkStdout = ""
+        root.handleCliStartFailure()
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       Store.setChecking(false)
       var wasAuto = root.checkWasAuto
       root.checkWasAuto = false
@@ -742,6 +821,7 @@ Item {
   // Streaming NDJSON updater process (survives Panel close!)
   Process {
     id: updateProc
+    property bool inFlight: false
     stderr: SplitParser {
       onRead: function(line) {
         var t = String(line || "").trim()
@@ -787,7 +867,24 @@ Item {
         } catch (e) {}
       }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        var failedId = root.currentUpdateId
+        root.currentUpdateId = ""
+        root.updateCancelled = false
+        root.updateSkipped = false
+        root.updateBatchError = ""
+        if (failedId) Store.setJobProgress(failedId, null)
+        while (root.updateQueue.length > 0) {
+          var q = root.updateQueue.shift()
+          if (q && q.id) Store.setJobProgress(q.id, null)
+        }
+        root.handleCliStartFailure()
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       var doneId = root.currentUpdateId
       var wasCancelled = root.updateCancelled
       var wasSkipped = root.updateSkipped
@@ -817,6 +914,7 @@ Item {
 
   Process {
     id: actionProc
+    property bool inFlight: false
     property string pendingStdin: ""
     onStarted: {
       if (stdinEnabled) {
@@ -834,7 +932,20 @@ Item {
         if (t) root.actionStderrTail = t
       }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        pendingStdin = ""
+        stdinEnabled = false
+        root.actionStdout = ""
+        root.actionStderrTail = ""
+        root.actionQueue = []
+        root.actionBatchError = ""
+        root.handleCliStartFailure()
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       var env = Store.parseEnvelope(root.actionStdout)
       var stderrTail = root.actionStderrTail
       root.actionStdout = ""
@@ -998,10 +1109,24 @@ Item {
     cliCompatible = false
     restartWatcher = false
     watchProc.running = false
+    buildProc.inFlight = false
     buildProc.running = false
+    listProc.inFlight = false
+    listProc.running = false
+    statusProc.inFlight = false
+    statusProc.running = false
+    settingsProc.inFlight = false
+    settingsProc.running = false
+    syncProc.inFlight = false
+    syncProc.running = false
+    checkProc.inFlight = false
+    checkProc.running = false
+    updateProc.inFlight = false
+    updateProc.running = false
     actionQueue = []
     actionBatchError = ""
     updateBatchError = ""
+    actionProc.inFlight = false
     actionProc.running = false
     resetTransient()
     Store.unregisterService(root)

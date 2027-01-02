@@ -63,7 +63,8 @@ Panel {
   property string activeView: "library" // "library" | "add" | "settings" | "review"
   property string inspectorTab: "overview" // "overview" | "config"
   property string filterQuery: ""
-  property string activeFilter: "all" // "all" | "favorites" | "running" | "updates" | "no_source" | "pinned" | "sandboxed" | "errors" | "hidden"
+  property string activeFilter: "all"
+  onActiveFilterChanged: selectedIndex = 0
   property string sortMode: "name"
   property int selectedIndex: 0
   property string selectedAppId: ""
@@ -389,6 +390,13 @@ Panel {
   function service() { return Store.service() }
   function reportError(msg) { Store.setError(msg) }
 
+  function handleCliStartFailure(msg) {
+    Store.setCliMissing(true)
+    Store.setError(msg || strings.t("service.requireCli"))
+    var svc = Store.service()
+    if (svc) svc.initialize()
+  }
+
   function runFallbackAction(kind, label, cmd) {
     if (cliMissing) return Store.setError(strings.t("service.requireCli"))
     if (fallbackActionProc.running) return
@@ -397,6 +405,7 @@ Panel {
     fallbackActionLabel = label
     fallbackActionStdout = ""
     fallbackActionStderr = ""
+    fallbackActionProc.inFlight = true
     fallbackActionProc.exec(cmd)
   }
 
@@ -554,6 +563,7 @@ Panel {
     } else if (!fallbackListProc.running) {
       fallbackListStdout = ""
       fallbackListProc.command = [capsuleBin, "--json", "list", "--all", "--summary"]
+      fallbackListProc.inFlight = true
       fallbackListProc.running = true
     }
   }
@@ -570,6 +580,7 @@ Panel {
     pickingFile = true
     var kind = mode === "dir" ? "dir" : (mode === "icon" ? "icon" : (mode === "import" ? "json" : "appimage"))
     pickProc.command = [capsuleBin, "--json", "pick-file", "--kind", kind]
+    pickProc.inFlight = true
     pickProc.running = true
   }
 
@@ -593,6 +604,7 @@ Panel {
     previewStdout = ""
     previewLoading = true
     previewProc.command = [capsuleBin, "--json", "preview", trimmed]
+    previewProc.inFlight = true
     previewProc.running = true
   }
 
@@ -613,6 +625,7 @@ Panel {
     versionsRequestAppId = idStr
     pendingVersionsAppId = ""
     versionsProc.command = [capsuleBin, "--json", "versions", idStr, "--limit", "15"]
+    versionsProc.inFlight = true
     versionsProc.running = true
   }
 
@@ -633,10 +646,21 @@ Panel {
 
   Process {
     id: pickProc
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) { root.pickStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        root.pickingFile = false
+        root.pickStdout = ""
+        if (root.opened) root.restoreViewFocus(root.activeView)
+        root.handleCliStartFailure(strings.t("service.requireCli"))
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       root.pickingFile = false
       if (root.opened) root.restoreViewFocus(root.activeView)
       var env = Store.parseEnvelope(root.pickStdout)
@@ -665,10 +689,22 @@ Panel {
 
   Process {
     id: previewProc
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) { root.previewStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        root.previewLoading = false
+        root.pendingPreview = ""
+        root.previewData = null
+        root.previewStdout = ""
+        root.handleCliStartFailure(strings.t("service.requireCli"))
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       root.previewLoading = false
       if (root.pendingPreview) {
         var next = root.pendingPreview
@@ -689,10 +725,22 @@ Panel {
 
   Process {
     id: versionsProc
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) { root.versionsStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        root.versionsLoading = false
+        root.pendingVersionsAppId = ""
+        root.versionsList = []
+        root.versionsStdout = ""
+        root.handleCliStartFailure(strings.t("service.requireCli"))
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       var pending = root.pendingVersionsAppId
       var stale = root.activeVersionsSeq !== root.versionsRequestSeq || root.versionsAppId !== root.versionsRequestAppId
       var env = Store.parseEnvelope(root.versionsStdout)
@@ -702,6 +750,7 @@ Panel {
         root.activeVersionsSeq = root.versionsRequestSeq
         root.versionsRequestAppId = pending
         versionsProc.command = [root.capsuleBin, "--json", "versions", pending, "--limit", "15"]
+        versionsProc.inFlight = true
         versionsProc.running = true
         return
       }
@@ -718,10 +767,19 @@ Panel {
 
   Process {
     id: fallbackListProc
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) { root.fallbackListStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        root.fallbackListStdout = ""
+        Store.setCliMissing(true)
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       if (code === 127) {
         Store.setCliMissing(true)
         return
@@ -736,6 +794,7 @@ Panel {
 
   Process {
     id: fallbackActionProc
+    property bool inFlight: false
     stdout: SplitParser {
       onRead: function(line) { root.fallbackActionStdout += line + "\n" }
     }
@@ -745,7 +804,16 @@ Panel {
         if (t) root.fallbackActionStderr = t
       }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        root.fallbackActionStdout = ""
+        root.fallbackActionStderr = ""
+        root.handleCliStartFailure(strings.t("service.requireCli"))
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       var env = Store.parseEnvelope(root.fallbackActionStdout)
       var stderrTail = root.fallbackActionStderr
       root.fallbackActionStdout = ""

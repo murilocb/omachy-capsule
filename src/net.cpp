@@ -880,6 +880,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
     uint64_t written_total = 0;
     uint64_t total_expected = 0;
     std::optional<std::string> resume_validator;
+    bool resume_validator_is_etag = false;
     std::optional<std::string> final_etag;
     std::optional<std::string> final_last_modified;
     bool redirected = false;
@@ -925,8 +926,11 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
         bool need_256 = false;
         bool need_1 = false;
         bool need_512 = false;
+        const std::optional<std::string>* resume_validator = nullptr;
+        bool validator_is_etag = false;
         CURL* h = nullptr;
-      } rchk{&wst, &headers, &ctx, &out, &dest_path, resuming, false, need_256, need_1, need_512, h};
+      } rchk{&wst, &headers, &ctx, &out, &dest_path, resuming, false, need_256, need_1, need_512,
+             &resume_validator, resume_validator_is_etag, h};
 
       auto smart_write_cb = +[](char* ptr, size_t size, size_t nmemb, void* userdata) -> size_t {
         auto* rc = static_cast<ResumeCheckState*>(userdata);
@@ -946,27 +950,28 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
             rc->wst->written = 0;
             rc->wst->total_expected = rc->headers->content_length.value_or(0);
           } else if (rc->resuming && code == 206) {
-            auto cr = rc->headers->content_range ? parse_content_range(*rc->headers->content_range) : std::nullopt;
-            if (!cr || cr->start != rc->wst->written) {
+            if (rc->headers->etag) {
+              if (!is_strong_etag(*rc->headers->etag) ||
+                  (rc->validator_is_etag && rc->resume_validator && *rc->resume_validator &&
+                   *rc->headers->etag != **rc->resume_validator)) {
+                rc->wst->range_mismatch = true;
+                return 0;
+              }
+            }
+            if (!rc->validator_is_etag && rc->headers->last_modified &&
+                rc->resume_validator && *rc->resume_validator &&
+                *rc->headers->last_modified != **rc->resume_validator) {
               rc->wst->range_mismatch = true;
               return 0;
             }
-            if (cr->total) {
-              if ((rc->wst->total_expected > 0 && *cr->total != rc->wst->total_expected) ||
-                  cr->end + 1 != *cr->total) {
-                rc->wst->range_mismatch = true;
-                return 0;
-              }
-              rc->wst->total_expected = *cr->total;
-            } else {
-              if (rc->wst->total_expected > 0) {
-                rc->wst->range_mismatch = true;
-                return 0;
-              }
-              if (rc->headers->content_length) {
-                rc->wst->total_expected = rc->wst->written + *rc->headers->content_length;
-              }
+            auto cr = rc->headers->content_range ? parse_content_range(*rc->headers->content_range) : std::nullopt;
+            if (!cr || !cr->total || cr->start != rc->wst->written ||
+                (rc->wst->total_expected > 0 && *cr->total != rc->wst->total_expected) ||
+                cr->end + 1 != *cr->total) {
+              rc->wst->range_mismatch = true;
+              return 0;
             }
+            rc->wst->total_expected = *cr->total;
           } else if (!rc->resuming && code == 200 && rc->headers->content_length) {
             rc->wst->total_expected = *rc->headers->content_length;
           }
@@ -1010,8 +1015,8 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
         wst.written = 0;
         wst.total_expected = headers.content_length.value_or(0);
       } else if (resuming && status == 206) {
-        if (!rchk.checked ||
-            (res == CURLE_OK && wst.total_expected > 0 && wst.written != wst.total_expected)) {
+        if (res == CURLE_OK &&
+            (!rchk.checked || (wst.total_expected > 0 && wst.written != wst.total_expected))) {
           wst.range_mismatch = true;
         }
       }
@@ -1022,13 +1027,20 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
         final_etag.reset();
         final_last_modified.reset();
         resume_validator.reset();
+        resume_validator_is_etag = false;
         if (headers.etag) {
           final_etag = headers.etag;
-          if (is_strong_etag(*headers.etag)) resume_validator = headers.etag;
+          if (is_strong_etag(*headers.etag)) {
+            resume_validator = headers.etag;
+            resume_validator_is_etag = true;
+          }
         }
         if (headers.last_modified) {
           final_last_modified = headers.last_modified;
-          if (!headers.etag && !resume_validator) resume_validator = headers.last_modified;
+          if (!headers.etag && !resume_validator) {
+            resume_validator = headers.last_modified;
+            resume_validator_is_etag = false;
+          }
         }
       } else if (wst.total_expected > 0) {
         total_expected = wst.total_expected;
@@ -1043,6 +1055,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
         written_total = 0;
         total_expected = 0;
         resume_validator.reset();
+        resume_validator_is_etag = false;
         final_etag.reset();
         final_last_modified.reset();
         if (!ctx.reset(need_256, need_1, need_512)) {

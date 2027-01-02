@@ -2616,6 +2616,88 @@ TEST_CASE(audit_pass2_svg_resume_and_doctor) {
   }
 }
 
+TEST_CASE(audit_pass3_resume_etag_and_transient_206) {
+  auto run_case = [](int mode) {
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT(srv_fd >= 0);
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    EXPECT(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    EXPECT(::listen(srv_fd, 4) == 0);
+    socklen_t alen = sizeof(addr);
+    EXPECT(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    uint16_t port = ntohs(addr.sin_port);
+
+    bool third_had_range = false;
+    std::thread srv([&, mode]() {
+      for (int req_num = 0; req_num < 3; ++req_num) {
+        int cfd = ::accept(srv_fd, nullptr, nullptr);
+        if (cfd < 0) break;
+        char buf[4096];
+        ssize_t n = ::read(cfd, buf, sizeof(buf) - 1);
+        std::string req = (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
+        std::string resp;
+        if (req_num == 0) {
+          resp = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nETag: \"v1\"\r\n"
+                 "Connection: close\r\n\r\n" + std::string(500, 'A');
+        } else if (req_num == 1 && mode == 0) {
+          resp = "HTTP/1.1 206 Partial Content\r\nETag: \"v2\"\r\n"
+                 "Content-Range: bytes 500-999/1000\r\nContent-Length: 500\r\n"
+                 "Connection: close\r\n\r\n" + std::string(500, 'B');
+        } else if (req_num == 1 && mode == 1) {
+          resp = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\n"
+                 "Content-Range: bytes 500-999/*\r\nContent-Length: 500\r\n"
+                 "Connection: close\r\n\r\n" + std::string(500, 'B');
+        } else if (req_num == 1 && mode == 2) {
+          resp = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\n"
+                 "Content-Range: bytes 500-999/1000\r\nContent-Length: 500\r\n"
+                 "Connection: close\r\n\r\n";
+        } else {
+          if (req.find("Range: bytes=500-") != std::string::npos) third_had_range = true;
+          if (mode == 2) {
+            resp = "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\n"
+                   "Content-Range: bytes 500-999/1000\r\nContent-Length: 500\r\n"
+                   "Connection: close\r\n\r\n" + std::string(500, 'B');
+          } else {
+            resp = "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: 1000\r\n"
+                   "Connection: close\r\n\r\n" + std::string(1000, 'C');
+          }
+        }
+        [[maybe_unused]] ssize_t w = ::write(cfd, resp.data(), resp.size());
+        ::close(cfd);
+      }
+      ::close(srv_fd);
+    });
+
+    TempDir tmp;
+    fs::path dst = tmp.path / "dl.bin";
+    HttpClient client(true);
+    auto dl = client.download_to_file("http://127.0.0.1:" + std::to_string(port) + "/bin",
+                                      dst, 4096, nullptr, kHashSha256);
+    srv.join();
+    EXPECT(dl.has_value());
+    EXPECT(dl->bytes == 1000);
+    std::ifstream in(dst, std::ios::binary);
+    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (mode == 2) {
+      EXPECT(third_had_range);
+      EXPECT(body == std::string(500, 'A') + std::string(500, 'B'));
+    } else {
+      EXPECT(!third_had_range);
+      EXPECT(body == std::string(1000, 'C'));
+      EXPECT(dl->etag == "\"v2\"");
+    }
+  };
+
+  run_case(0);
+  run_case(1);
+  run_case(2);
+}
+
 } // namespace
 
 int main() {
@@ -2653,6 +2735,7 @@ int main() {
   Reg_audit_semver_gitlab_http_elf_zsync_and_zerocopy t30;
   Reg_audit_pass1_security_svg_desktop_bwrap_gitlab_and_cli t31;
   Reg_audit_pass2_svg_resume_and_doctor t32;
+  Reg_audit_pass3_resume_etag_and_transient_206 t33;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

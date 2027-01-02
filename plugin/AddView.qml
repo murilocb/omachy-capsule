@@ -179,17 +179,17 @@ Flickable {
     Rectangle {
       Layout.fillWidth: true
       visible: host.previewLoading && host.previewData === null
-      implicitHeight: Style.space(66)
+      implicitHeight: Math.max(Style.space(66), previewLoadingRow.implicitHeight + Style.space(24))
       radius: Style.cornerRadius
       color: Util.alpha(host.accentCol, 0.08)
       border.width: 1
       border.color: Util.alpha(host.accentCol, 0.32)
 
       RowLayout {
-        anchors.centerIn: parent
-        width: Math.min(parent.width - Style.space(24), Style.space(520))
+        id: previewLoadingRow
+        anchors.fill: parent
+        anchors.margins: Style.space(12)
         spacing: Style.space(8)
-        Item { Layout.fillWidth: true }
         Text {
           text: "󰔪"
           textFormat: Text.PlainText
@@ -198,6 +198,9 @@ Flickable {
           color: host.accentCol
         }
         Text {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          wrapMode: Text.WordWrap
           text: {
             var s = host.addSourceInput.trim()
             var isRepo = /^(?:https?:\/\/|(?:github|gitlab|codeberg):|[^/.~][^/]*(?:\/[^/]+){1,7}$)/i.test(s)
@@ -208,25 +211,23 @@ Flickable {
           font.pixelSize: Style.font.bodySmall
           color: host.fg
         }
-        Item { Layout.fillWidth: true }
       }
     }
 
-    // Friendly drop target hint when idle
     Rectangle {
       Layout.fillWidth: true
       visible: !host.previewLoading && host.previewData === null
-      implicitHeight: Style.space(66)
+      implicitHeight: Math.max(Style.space(66), idleHintRow.implicitHeight + Style.space(24))
       radius: Style.cornerRadius
       color: host.subtleFill
       border.width: 1
       border.color: host.borderHairline
 
       RowLayout {
-        anchors.centerIn: parent
-        width: Math.min(parent.width - Style.space(24), Style.space(520))
+        id: idleHintRow
+        anchors.fill: parent
+        anchors.margins: Style.space(12)
         spacing: Style.space(8)
-        Item { Layout.fillWidth: true }
         Text {
           text: "󰇚"
           textFormat: Text.PlainText
@@ -235,13 +236,15 @@ Flickable {
           color: host.fgDim
         }
         Text {
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          wrapMode: Text.WordWrap
           text: catalog.t(host.addSourceInput.trim() && !host.canPreviewInput(host.addSourceInput) ? "integrate.direct" : "integrate.dropHint")
           textFormat: Text.PlainText
           font.family: host.fontFam
           font.pixelSize: Style.font.bodySmall
           color: host.fgDim
         }
-        Item { Layout.fillWidth: true }
       }
     }
 

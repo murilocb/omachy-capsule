@@ -103,8 +103,12 @@ std::optional<std::string> capture_cmd_bounded(const std::vector<std::string>& a
   }
   if (pid == 0) {
     ::close(pipefd[0]);
-    ::dup2(pipefd[1], STDOUT_FILENO);
-    ::close(pipefd[1]);
+    if (pipefd[1] != STDOUT_FILENO) {
+      ::dup2(pipefd[1], STDOUT_FILENO);
+      ::close(pipefd[1]);
+    } else {
+      ::fcntl(STDOUT_FILENO, F_SETFD, 0);
+    }
     int devnull = ::open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       ::dup2(devnull, STDIN_FILENO);
