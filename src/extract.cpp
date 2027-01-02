@@ -433,11 +433,10 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
 
   std::vector<fs::path> desktops, icons;
   collect_extracted_dir(canon_root, canon_root, desktops, icons, 0);
-  std::sort(desktops.begin(), desktops.end());
-  std::sort(icons.begin(), icons.end(), [](const fs::path& a, const fs::path& b) {
-    bool a_svg = to_lower_ascii(a.filename().string()).ends_with(".svg");
-    bool b_svg = to_lower_ascii(b.filename().string()).ends_with(".svg");
-    if (a_svg != b_svg) return a_svg;
+  std::sort(desktops.begin(), desktops.end(), [&](const fs::path& a, const fs::path& b) {
+    bool a_root = a.parent_path() == canon_root;
+    bool b_root = b.parent_path() == canon_root;
+    if (a_root != b_root) return a_root;
     return a.string() < b.string();
   });
 
@@ -454,16 +453,50 @@ std::optional<ExtractedAppImage> extract_from_temp_dir(const fs::path& appimage_
     }
   }
 
+  std::string icon_base;
+  if (df) {
+    if (auto icon_key = df->get("Icon"); icon_key && !trim_ascii(*icon_key).empty()) {
+      std::string key = trim_ascii(*icon_key);
+      icon_base = to_lower_ascii(fs::path(key).stem().string());
+      if (icon_base.empty()) icon_base = to_lower_ascii(key);
+    }
+  }
+  auto icon_tier = [&](const fs::path& p) -> int {
+    std::string fn = to_lower_ascii(p.filename().string());
+    if (fn == ".diricon" && p.parent_path() == canon_root) return 0;
+    if (!icon_base.empty()) {
+      std::string st = to_lower_ascii(p.stem().string());
+      if (st == icon_base) return 1;
+    }
+    if (p.parent_path() == canon_root) return 2;
+    return 3;
+  };
+  std::sort(icons.begin(), icons.end(), [&](const fs::path& a, const fs::path& b) {
+    int ta = icon_tier(a);
+    int tb = icon_tier(b);
+    if (ta != tb) return ta < tb;
+    bool a_svg = to_lower_ascii(a.filename().string()).ends_with(".svg");
+    bool b_svg = to_lower_ascii(b.filename().string()).ends_with(".svg");
+    if (a_svg != b_svg) return a_svg;
+    return a.string() < b.string();
+  });
+
   std::optional<SanitizedIcon> icon;
+  int best_tier = 99;
   uint64_t best_score = 0;
   for (const auto& ic : icons) {
+    int tier = icon_tier(ic);
+    if (icon && tier > best_tier && best_tier <= 1 && best_score >= 64ULL * 64ULL) break;
     if (auto bytes = read_bounded_file(ic, kMaxPngBytes); bytes) {
       if (auto san = sanitize_icon(*bytes); san) {
         uint64_t score = icon_quality_score(*san);
-        if (!icon || score > best_score) {
+        bool preferred = !icon || (tier < best_tier) || (tier == best_tier && score > best_score) ||
+                         (best_score < 64ULL * 64ULL && score > best_score);
+        if (preferred) {
+          best_tier = tier;
           best_score = score;
           icon = std::move(*san);
-          if (score >= 256ULL * 256ULL) break;
+          if (tier <= 1 && score >= 256ULL * 256ULL) break;
         }
       }
     }
@@ -637,9 +670,17 @@ extract_dwarfs_sandboxed(const fs::path& path, uint64_t offset, const ElfInspect
       "-o", "/out",
       "-O", std::to_string(offset),
       "--pattern", "*.desktop",
+      "--pattern", "usr/share/applications/*.desktop",
+      "--pattern", "share/applications/*.desktop",
       "--pattern", ".DirIcon",
       "--pattern", "*.png",
       "--pattern", "*.svg",
+      "--pattern", "usr/share/icons/hicolor/*/apps/*.png",
+      "--pattern", "usr/share/icons/hicolor/*/apps/*.svg",
+      "--pattern", "share/icons/hicolor/*/apps/*.png",
+      "--pattern", "share/icons/hicolor/*/apps/*.svg",
+      "--pattern", "usr/share/pixmaps/*.png",
+      "--pattern", "usr/share/pixmaps/*.svg",
       "--pattern", "resources/app-update.yml",
       "--pattern", "usr/share/metainfo/*.xml",
       "--pattern", "share/metainfo/*.xml",

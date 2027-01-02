@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_set>
 
 extern char** environ;
 
@@ -892,12 +893,16 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths, Database
 
   auto existing_apps = db.list_apps(true);
   if (!existing_apps) return std::unexpected(existing_apps.error());
+  std::unordered_set<std::string> known_file_paths;
+  known_file_paths.reserve(existing_apps->size() * 2 + 8);
   for (auto& app : *existing_apps) {
+    known_file_paths.insert(app.file_path);
     fs::path p(app.file_path);
     if (!fs::is_regular_file(p, ec)) {
       report.missing.push_back(app.id);
       continue;
     }
+    if (fs::path cp = fs::canonical(p, ec); !ec) known_file_paths.insert(cp.string());
     uint64_t sz = fs::file_size(p, ec);
     int64_t mtime = file_mtime_seconds(p);
     bool size_changed = !ec && sz != app.size_bytes;
@@ -921,8 +926,7 @@ std::expected<SyncReport, std::string> sync_library(const Paths& paths, Database
     for (const auto& path : files) {
       fs::path canon = fs::canonical(path, ec);
       if (ec) canon = path;
-      auto found = db.find_app_by_file_path(canon.string());
-      if (found && found->has_value()) continue;
+      if (known_file_paths.contains(canon.string())) continue;
       work.push_back(SyncWork{.path = canon, .id_override = std::nullopt, .is_update = false});
     }
   }
@@ -1089,6 +1093,9 @@ std::expected<AppRecord, std::string> set_app_custom_icon(const Paths& paths,
       }
     }
   }
+  if (auto prof = db.get_launch_profile(app.id); prof && prof->autostart) {
+    (void)set_app_autostart(paths, app, true, prof->autostart_delay);
+  }
 
   return app;
 }
@@ -1134,6 +1141,9 @@ std::expected<AppRecord, std::string> reset_app_icon(const Paths& paths,
           return std::unexpected(ok.error());
       }
     }
+  }
+  if (auto prof = db.get_launch_profile(app.id); prof && prof->autostart) {
+    (void)set_app_autostart(paths, app, true, prof->autostart_delay);
   }
   return app;
 }
@@ -1249,13 +1259,9 @@ std::expected<BackupCleanupReport, std::string> cleanup_backups(const Paths& pat
   return rep;
 }
 
-StorageStats compute_storage_stats(const Paths& paths, const std::vector<AppRecord>& apps) {
+StorageStats compute_backup_stats(const Paths& paths) {
   StorageStats st;
   std::error_code ec;
-  for (const auto& a : apps) {
-    uint64_t sz = fs::file_size(a.file_path, ec);
-    st.apps_total_bytes += ec ? a.size_bytes : sz;
-  }
   if (fs::is_directory(paths.backups_dir(), ec)) {
     for (const auto& entry : fs::directory_iterator(paths.backups_dir(), ec)) {
       if (entry.is_regular_file(ec)) {
@@ -1266,6 +1272,16 @@ StorageStats compute_storage_stats(const Paths& paths, const std::vector<AppReco
         }
       }
     }
+  }
+  return st;
+}
+
+StorageStats compute_storage_stats(const Paths& paths, const std::vector<AppRecord>& apps) {
+  StorageStats st = compute_backup_stats(paths);
+  std::error_code ec;
+  for (const auto& a : apps) {
+    uint64_t sz = fs::file_size(a.file_path, ec);
+    st.apps_total_bytes += ec ? a.size_bytes : sz;
   }
   return st;
 }
@@ -1358,7 +1374,7 @@ std::vector<AppDataDir> discover_app_data_dirs(const Paths& paths, const AppReco
   }
 
   fs::path xdg_config = paths.config_dir.parent_path();
-  fs::path xdg_cache = paths.home_dir / ".cache";
+  fs::path xdg_cache = paths.cache_dir.empty() ? (paths.home_dir / ".cache") : paths.cache_dir.parent_path();
   std::vector<fs::path> seen;
 
   auto check_root = [&](const fs::path& root, std::string_view kind) {
@@ -1407,6 +1423,13 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
   if (!gate) return std::unexpected(gate.error());
   auto apps_res = db.list_apps(true);
   if (!apps_res) return std::unexpected(apps_res.error());
+  auto all_profiles_res = db.get_all_launch_profiles();
+  if (!all_profiles_res) return std::unexpected(all_profiles_res.error());
+  const auto& all_profiles = *all_profiles_res;
+  auto profile_for = [&](const std::string& id) -> LaunchProfile {
+    if (auto it = all_profiles.find(id); it != all_profiles.end()) return it->second;
+    return LaunchProfile{.app_id = id};
+  };
 
   DoctorReport rep;
   std::error_code ec;
@@ -1431,7 +1454,7 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
       continue;
     }
 
-    auto prof = db.get_launch_profile(app.id).value_or(LaunchProfile{.app_id = app.id});
+    auto prof = profile_for(app.id);
 
     // Check icon integrity, or upgrade missing/low-res icons when refresh_icons is requested
     bool icon_broken = app.icon_path.has_value() && !fs::is_regular_file(*app.icon_path, ec);
@@ -1593,7 +1616,7 @@ std::expected<DoctorReport, std::string> run_doctor(const Paths& paths,
   bool any_mangohud = false;
   for (const auto& app : *apps_res) {
     known_ids.insert(app.id);
-    auto prof = db.get_launch_profile(app.id).value_or(LaunchProfile{.app_id = app.id});
+    auto prof = profile_for(app.id);
     if (prof.sandbox) any_sandbox = true;
     if (prof.gamemode) any_gamemode = true;
     if (prof.mangohud) any_mangohud = true;

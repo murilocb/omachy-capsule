@@ -134,6 +134,7 @@ std::expected<AppRecord, std::string> set_app_hidden(const Paths& paths,
                                                      std::string_view target,
                                                      bool hidden);
 std::expected<BackupCleanupReport, std::string> cleanup_backups(const Paths& paths, Database& db);
+StorageStats compute_backup_stats(const Paths& paths);
 StorageStats compute_storage_stats(const Paths& paths, const std::vector<AppRecord>& apps);
 
 struct DoctorIssue {

@@ -46,19 +46,6 @@ struct ReleaseSummary {
   Json to_json() const;
 };
 
-struct CatalogEntry {
-  std::string name;
-  std::string description;
-  std::string kind;
-  std::string repo;
-  std::optional<std::string> homepage;
-  std::optional<std::string> icon_rel;
-  std::optional<std::string> icon_path;
-  std::vector<std::string> categories;
-
-  Json to_json() const;
-};
-
 struct ElectronYmlRelease {
   std::string version;
   std::string asset_name;
@@ -125,15 +112,6 @@ std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
     std::string_view target,
     size_t limit = 15);
 
-std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
-    const Paths& paths,
-    std::string_view query,
-    size_t limit = 20,
-    bool force_refresh = false,
-    Database* db = nullptr,
-    std::optional<std::string_view> category = std::nullopt,
-    size_t offset = 0);
-
 std::expected<ElectronYmlRelease, std::string> probe_electron_yml_url(
     std::string_view base_url,
     AppImageArch target_arch);
@@ -143,20 +121,6 @@ std::expected<ElectronYmlRelease, std::string> parse_electron_latest_yml(
     std::string_view base_url,
     std::optional<std::string_view> filename_glob,
     AppImageArch target_arch);
-
-std::vector<CatalogEntry> filter_catalog_json(
-    const Json& feed,
-    std::string_view query,
-    size_t limit,
-    std::optional<std::string_view> category = std::nullopt,
-    size_t offset = 0);
-
-std::optional<std::string> validate_catalog_icon_rel(std::string_view raw);
-fs::path catalog_icon_cache_path(const Paths& paths, std::string_view icon_rel);
-std::expected<std::map<std::string, std::string>, std::string> fetch_catalog_icons(
-    const Paths& paths,
-    const std::vector<std::string>& icon_rels,
-    const std::function<void(const std::string&, const std::string&)>& on_ready = nullptr);
 
 struct RepoSpec {
   std::string kind; // "github" | "gitlab" | "codeberg"

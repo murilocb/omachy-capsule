@@ -106,8 +106,14 @@ std::string extract_action_shell_args(std::string_view args_str, size_t start_id
 std::string extract_action_args(std::string_view exec) {
   auto parts = split_exec_tokens(exec);
   if (parts.size() <= 1) return {};
+  size_t start_idx = 1;
+  if (parts.size() >= 4 && parts[1] == "launch" && parts[2] == "--new-instance") {
+    auto dd = std::find(parts.begin() + 3, parts.end(), "--");
+    if (dd == parts.end()) return {};
+    start_idx = static_cast<size_t>((dd - parts.begin()) + 1);
+  }
   std::string out;
-  for (size_t i = 1; i < parts.size(); ++i) {
+  for (size_t i = start_idx; i < parts.size(); ++i) {
     if (is_desktop_field_code(parts[i])) continue;
     if (!out.empty()) out.push_back(' ');
     out += quote_exec_arg(unescape_desktop_percent(parts[i]));
@@ -304,10 +310,18 @@ std::vector<DesktopAction> DesktopFile::list_actions() const {
       else if (line.key == "Exec") exec_val = line.value;
     }
     std::string extra;
-    size_t dd = exec_val.find(" -- ");
-    if (dd != std::string::npos) {
-      extra = extract_action_shell_args(std::string_view(exec_val).substr(dd + 4), 0);
-    } else {
+    auto parts = split_exec_tokens(exec_val);
+    if (parts.size() >= 4 && parts[1] == "launch" && parts[2] == "--new-instance") {
+      auto dd = std::find(parts.begin() + 3, parts.end(), "--");
+      if (dd != parts.end()) {
+        size_t start_idx = static_cast<size_t>((dd - parts.begin()) + 1);
+        for (size_t i = start_idx; i < parts.size(); ++i) {
+          if (is_desktop_field_code(parts[i])) continue;
+          if (!extra.empty()) extra.push_back(' ');
+          extra += quote_shell_word(unescape_desktop_percent(parts[i]));
+        }
+      }
+    } else if (parts.size() > 1) {
       extra = extract_action_shell_args(exec_val, 1);
     }
     out.push_back(DesktopAction{.id = std::move(id), .name = std::move(name), .extra_args = std::move(extra)});

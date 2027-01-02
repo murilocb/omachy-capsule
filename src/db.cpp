@@ -5,6 +5,7 @@
 #include <fstream>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace capsule {
@@ -304,7 +305,7 @@ std::expected<void, std::string> Database::migrate() {
     if (sqlite3_prepare_v2(conn_, "PRAGMA user_version", -1, &g.stmt, nullptr) != SQLITE_OK ||
         sqlite3_step(g.stmt) != SQLITE_ROW) return std::unexpected(sqlite3_errmsg(conn_));
     user_ver = sqlite3_column_int(g.stmt, 0);
-    if (user_ver >= 6) return {};
+    if (user_ver >= 7) return {};
   }
   if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
   auto fail_rollback = [this](std::string err) -> std::expected<void, std::string> {
@@ -440,40 +441,9 @@ std::expected<void, std::string> Database::migrate() {
       auto sql = std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " + type;
       if (auto ok = exec_sql(sql.c_str()); !ok) return fail_rollback(ok.error());
     }
-    if (auto ok = exec_sql(R"SQL(
-      CREATE TABLE IF NOT EXISTS catalog_entries (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        categories TEXT NOT NULL DEFAULT '',
-        github TEXT,
-        download_url TEXT,
-        homepage TEXT,
-        icon TEXT,
-        install_target TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_catalog_name ON catalog_entries(LOWER(name));
-    )SQL"); !ok) {
-      return fail_rollback(ok.error());
-    }
-    (void)exec_sql(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5("
-        "name, description, categories, github, content='catalog_entries', content_rowid='id', tokenize='trigram');");
-  }
-  if (user_ver < 5) {
-    if (auto ok = exec_sql("DELETE FROM settings WHERE key = 'catalog_synced_mtime';"); !ok) {
-      return fail_rollback(ok.error());
-    }
   }
   if (user_ver < 6) {
-    if (sqlite3_table_column_metadata(conn_, nullptr, "catalog_entries", "icon",
-                                      nullptr, nullptr, nullptr, nullptr, nullptr) != SQLITE_OK) {
-      if (auto ok = exec_sql("ALTER TABLE catalog_entries ADD COLUMN icon TEXT;"); !ok) {
-        return fail_rollback(ok.error());
-      }
-    }
-    if (auto ok = exec_sql("DROP TABLE IF EXISTS update_history;"
-                           "DELETE FROM settings WHERE key = 'catalog_synced_mtime';"); !ok) {
+    if (auto ok = exec_sql("DROP TABLE IF EXISTS update_history;"); !ok) {
       return fail_rollback(ok.error());
     }
     bool has_unique = false;
@@ -491,7 +461,17 @@ std::expected<void, std::string> Database::migrate() {
       }
     }
   }
-  if (auto ok = exec_sql("PRAGMA user_version=6; COMMIT;"); !ok) {
+  if (user_ver < 7) {
+    if (auto ok = exec_sql(
+            "DROP TABLE IF EXISTS catalog_fts;"
+            "DROP TABLE IF EXISTS catalog_entries;"
+            "DROP INDEX IF EXISTS idx_catalog_name;"
+            "DELETE FROM settings WHERE key = 'catalog_synced_mtime';");
+        !ok) {
+      return fail_rollback(ok.error());
+    }
+  }
+  if (auto ok = exec_sql("PRAGMA user_version=7; COMMIT;"); !ok) {
     return fail_rollback(ok.error());
   }
   return {};
@@ -737,249 +717,6 @@ std::expected<void, std::string> Database::record_launch(std::string_view id) {
   bind_text(g.stmt, 2, ts);
   if (sqlite3_step(g.stmt) != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
   return {};
-}
-
-std::expected<void, std::string> Database::replace_catalog_entries(const std::vector<CatalogRow>& rows,
-                                                                   int64_t synced_mtime) {
-  if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
-  auto fail = [&](std::string err) -> std::expected<void, std::string> {
-    (void)exec_sql("ROLLBACK");
-    return std::unexpected(std::move(err));
-  };
-  if (auto ok = exec_sql("DELETE FROM catalog_entries;"); !ok) return fail(ok.error());
-  StmtGuard ins;
-  if (sqlite3_prepare_v2(
-          conn_,
-          "INSERT INTO catalog_entries (name, description, categories, github, download_url, homepage, icon, install_target)"
-          " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-          -1, &ins.stmt, nullptr) != SQLITE_OK) {
-    return fail(sqlite3_errmsg(conn_));
-  }
-  for (const auto& r : rows) {
-    sqlite3_reset(ins.stmt);
-    sqlite3_clear_bindings(ins.stmt);
-    bind_text(ins.stmt, 1, r.name);
-    bind_text(ins.stmt, 2, r.description);
-    bind_text(ins.stmt, 3, r.categories);
-    bind_opt_text(ins.stmt, 4, r.github);
-    bind_opt_text(ins.stmt, 5, r.download_url);
-    bind_opt_text(ins.stmt, 6, r.homepage);
-    bind_opt_text(ins.stmt, 7, r.icon);
-    bind_text(ins.stmt, 8, r.install_target);
-    if (sqlite3_step(ins.stmt) != SQLITE_DONE) return fail(sqlite3_errmsg(conn_));
-  }
-  (void)exec_sql("INSERT INTO catalog_fts(catalog_fts) VALUES('rebuild');");
-  StmtGuard meta;
-  if (sqlite3_prepare_v2(
-          conn_,
-          "INSERT INTO settings (key, value) VALUES ('catalog_synced_mtime', ?1)"
-          " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-          -1, &meta.stmt, nullptr) != SQLITE_OK) {
-    return fail(sqlite3_errmsg(conn_));
-  }
-  std::string ms = std::to_string(synced_mtime);
-  bind_text(meta.stmt, 1, ms);
-  if (sqlite3_step(meta.stmt) != SQLITE_DONE) return fail(sqlite3_errmsg(conn_));
-  if (auto ok = exec_sql("COMMIT;"); !ok) return fail(ok.error());
-  return {};
-}
-
-int64_t Database::catalog_synced_mtime() const {
-  StmtGuard g;
-  if (sqlite3_prepare_v2(
-          conn_,
-          "SELECT value FROM settings WHERE key = 'catalog_synced_mtime'",
-          -1, &g.stmt, nullptr) != SQLITE_OK) {
-    return 0;
-  }
-  if (sqlite3_step(g.stmt) != SQLITE_ROW) return 0;
-  std::string v = col_text(g.stmt, 0);
-  int64_t out = 0;
-  auto r = std::from_chars(v.data(), v.data() + v.size(), out);
-  return (r.ec == std::errc{} && r.ptr == v.data() + v.size()) ? out : 0;
-}
-
-std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_index(
-    std::string_view query,
-    size_t limit,
-    std::optional<std::string_view> category,
-    size_t offset) const {
-  size_t lim = std::clamp<size_t>(limit, 1, 100);
-  size_t off = std::min<size_t>(offset, 10000);
-  auto escape_like = [](std::string_view raw) {
-    std::string esc;
-    esc.reserve(raw.size());
-    for (char ch : raw) {
-      if (ch == '\\' || ch == '%' || ch == '_') esc.push_back('\\');
-      esc.push_back(ch);
-    }
-    return esc;
-  };
-  std::string q = to_lower_ascii(trim_ascii(query));
-  std::string q_esc = escape_like(q);
-  std::string cat = category ? to_lower_ascii(trim_ascii(*category)) : "";
-  std::string cat_pat = cat.empty() ? "" : ("%," + escape_like(cat) + ",%");
-  std::vector<CatalogRow> out;
-
-  auto read_row = [](sqlite3_stmt* st) {
-    CatalogRow r;
-    r.name = col_text(st, 0);
-    r.description = col_text(st, 1);
-    r.categories = col_text(st, 2);
-    r.github = col_opt_text(st, 3);
-    r.download_url = col_opt_text(st, 4);
-    r.homepage = col_opt_text(st, 5);
-    r.icon = col_opt_text(st, 6);
-    r.install_target = col_text(st, 7);
-    return r;
-  };
-
-  if (q.empty()) {
-    StmtGuard g;
-    const char* sql = cat.empty()
-                          ? "SELECT name, description, categories, github, download_url, homepage, icon, install_target"
-                            " FROM catalog_entries"
-                            " ORDER BY"
-                            "   CASE WHEN github IS NOT NULL AND TRIM(description) != '' AND SUBSTR(LOWER(name),1,1) BETWEEN 'a' AND 'z' THEN 0"
-                            "        WHEN github IS NOT NULL AND TRIM(description) != '' THEN 1"
-                            "        WHEN github IS NOT NULL THEN 2"
-                            "        ELSE 3 END,"
-                            "   LOWER(name) ASC LIMIT ?1 OFFSET ?2"
-                          : "SELECT name, description, categories, github, download_url, homepage, icon, install_target"
-                            " FROM catalog_entries"
-                            " WHERE (',' || LOWER(categories) || ',') LIKE ?2 ESCAPE '\\'"
-                            " ORDER BY"
-                            "   CASE WHEN github IS NOT NULL AND TRIM(description) != '' AND SUBSTR(LOWER(name),1,1) BETWEEN 'a' AND 'z' THEN 0"
-                            "        WHEN github IS NOT NULL AND TRIM(description) != '' THEN 1"
-                            "        WHEN github IS NOT NULL THEN 2"
-                            "        ELSE 3 END,"
-                            "   LOWER(name) ASC LIMIT ?1 OFFSET ?3";
-    if (sqlite3_prepare_v2(conn_, sql, -1, &g.stmt, nullptr) != SQLITE_OK) {
-      return std::unexpected(sqlite3_errmsg(conn_));
-    }
-    sqlite3_bind_int64(g.stmt, 1, static_cast<sqlite3_int64>(lim));
-    if (cat.empty()) {
-      sqlite3_bind_int64(g.stmt, 2, static_cast<sqlite3_int64>(off));
-    } else {
-      bind_text(g.stmt, 2, cat_pat);
-      sqlite3_bind_int64(g.stmt, 3, static_cast<sqlite3_int64>(off));
-    }
-    int rc = SQLITE_OK;
-    while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) out.push_back(read_row(g.stmt));
-    if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
-    return out;
-  }
-
-  std::string fts_expr;
-  bool all_trigram_ready = std::all_of(q.begin(), q.end(), [](char c) {
-    return static_cast<unsigned char>(c) < 0x80;
-  });
-  size_t pos = 0;
-  while (all_trigram_ready && pos < q.size()) {
-    while (pos < q.size() && !std::isalnum(static_cast<unsigned char>(q[pos]))) ++pos;
-    size_t st = pos;
-    while (pos < q.size() && std::isalnum(static_cast<unsigned char>(q[pos]))) ++pos;
-    if (pos > st) {
-      if (pos - st < 3) { all_trigram_ready = false; break; }
-      if (!fts_expr.empty()) fts_expr += " AND ";
-      fts_expr += "\"";
-      fts_expr.append(q.data() + st, pos - st);
-      fts_expr += "\"";
-    }
-  }
-
-  if (all_trigram_ready && !fts_expr.empty()) {
-    StmtGuard g;
-    const char* fts_sql =
-        cat.empty()
-            ? "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.icon, c.install_target"
-              " FROM catalog_fts f JOIN catalog_entries c ON c.id = f.rowid"
-              " WHERE catalog_fts MATCH ?1"
-              " ORDER BY"
-              "   CASE WHEN LOWER(c.name) = ?2 THEN 0"
-              "        WHEN LOWER(c.name) LIKE ?3 ESCAPE '\\' THEN 1"
-              "        WHEN LOWER(c.name) LIKE ?4 ESCAPE '\\' THEN 2"
-              "        ELSE 3 END,"
-              "   CASE WHEN c.github IS NOT NULL THEN 0 ELSE 1 END,"
-              "   bm25(catalog_fts), LOWER(c.name) ASC"
-              " LIMIT ?5 OFFSET ?6"
-            : "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.icon, c.install_target"
-              " FROM catalog_fts f JOIN catalog_entries c ON c.id = f.rowid"
-              " WHERE catalog_fts MATCH ?1 AND (',' || LOWER(c.categories) || ',') LIKE ?6 ESCAPE '\\'"
-              " ORDER BY"
-              "   CASE WHEN LOWER(c.name) = ?2 THEN 0"
-              "        WHEN LOWER(c.name) LIKE ?3 ESCAPE '\\' THEN 1"
-              "        WHEN LOWER(c.name) LIKE ?4 ESCAPE '\\' THEN 2"
-              "        ELSE 3 END,"
-              "   CASE WHEN c.github IS NOT NULL THEN 0 ELSE 1 END,"
-              "   bm25(catalog_fts), LOWER(c.name) ASC"
-              " LIMIT ?5 OFFSET ?7";
-    if (sqlite3_prepare_v2(conn_, fts_sql, -1, &g.stmt, nullptr) == SQLITE_OK) {
-      std::string pfx = q_esc + "%";
-      std::string sub = "%" + q_esc + "%";
-      bind_text(g.stmt, 1, fts_expr);
-      bind_text(g.stmt, 2, q);
-      bind_text(g.stmt, 3, pfx);
-      bind_text(g.stmt, 4, sub);
-      sqlite3_bind_int64(g.stmt, 5, static_cast<sqlite3_int64>(lim));
-      if (cat.empty()) {
-        sqlite3_bind_int64(g.stmt, 6, static_cast<sqlite3_int64>(off));
-      } else {
-        bind_text(g.stmt, 6, cat_pat);
-        sqlite3_bind_int64(g.stmt, 7, static_cast<sqlite3_int64>(off));
-      }
-      int rc = SQLITE_OK;
-      while ((rc = sqlite3_step(g.stmt)) == SQLITE_ROW) out.push_back(read_row(g.stmt));
-      if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
-      if (!out.empty() || off > 0) return out;
-    }
-  }
-
-  StmtGuard fb;
-  const char* like_sql =
-      cat.empty()
-          ? "SELECT name, description, categories, github, download_url, homepage, icon, install_target"
-            " FROM catalog_entries"
-            " WHERE LOWER(name) LIKE ?1 ESCAPE '\\' OR LOWER(description) LIKE ?1 ESCAPE '\\' OR LOWER(categories) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(github,'')) LIKE ?1 ESCAPE '\\' OR LOWER(install_target) LIKE ?1 ESCAPE '\\'"
-            " ORDER BY"
-            "   CASE WHEN LOWER(name) = ?2 THEN 0"
-            "        WHEN LOWER(name) LIKE ?3 ESCAPE '\\' THEN 1"
-            "        WHEN LOWER(name) LIKE ?1 ESCAPE '\\' THEN 2"
-            "        ELSE 3 END,"
-            "   CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END,"
-            "   LOWER(name) ASC"
-            " LIMIT ?4 OFFSET ?5"
-          : "SELECT name, description, categories, github, download_url, homepage, icon, install_target"
-            " FROM catalog_entries"
-            " WHERE (LOWER(name) LIKE ?1 ESCAPE '\\' OR LOWER(description) LIKE ?1 ESCAPE '\\' OR LOWER(categories) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(github,'')) LIKE ?1 ESCAPE '\\' OR LOWER(install_target) LIKE ?1 ESCAPE '\\')"
-            "   AND (',' || LOWER(categories) || ',') LIKE ?5 ESCAPE '\\'"
-            " ORDER BY"
-            "   CASE WHEN LOWER(name) = ?2 THEN 0"
-            "        WHEN LOWER(name) LIKE ?3 ESCAPE '\\' THEN 1"
-            "        WHEN LOWER(name) LIKE ?1 ESCAPE '\\' THEN 2"
-            "        ELSE 3 END,"
-            "   CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END,"
-            "   LOWER(name) ASC"
-            " LIMIT ?4 OFFSET ?6";
-  if (sqlite3_prepare_v2(conn_, like_sql, -1, &fb.stmt, nullptr) != SQLITE_OK) {
-    return std::unexpected(sqlite3_errmsg(conn_));
-  }
-  std::string sub = "%" + q_esc + "%";
-  std::string pfx = q_esc + "%";
-  bind_text(fb.stmt, 1, sub);
-  bind_text(fb.stmt, 2, q);
-  bind_text(fb.stmt, 3, pfx);
-  sqlite3_bind_int64(fb.stmt, 4, static_cast<sqlite3_int64>(lim));
-  if (cat.empty()) {
-    sqlite3_bind_int64(fb.stmt, 5, static_cast<sqlite3_int64>(off));
-  } else {
-    bind_text(fb.stmt, 5, cat_pat);
-    sqlite3_bind_int64(fb.stmt, 6, static_cast<sqlite3_int64>(off));
-  }
-  int rc = SQLITE_OK;
-  while ((rc = sqlite3_step(fb.stmt)) == SQLITE_ROW) out.push_back(read_row(fb.stmt));
-  if (rc != SQLITE_DONE) return std::unexpected(sqlite3_errmsg(conn_));
-  return out;
 }
 
 std::expected<bool, std::string> Database::integrity_check() const {
@@ -1382,7 +1119,13 @@ AppView Database::build_app_view(AppRecord app,
 
   std::error_code ec;
   v.can_rollback = app.backup_path.has_value() && fs::is_regular_file(*app.backup_path, ec);
-  v.file_exists = fs::is_regular_file(app.file_path, ec);
+  struct stat app_st{};
+  if (::stat(app.file_path.c_str(), &app_st) == 0 && S_ISREG(app_st.st_mode)) {
+    v.file_exists = true;
+    if (app_st.st_size >= 0) app.size_bytes = static_cast<uint64_t>(app_st.st_size);
+  } else {
+    v.file_exists = false;
+  }
   if (fs::is_regular_file(app.desktop_path, ec)) {
     std::ifstream din(app.desktop_path, std::ios::binary | std::ios::ate);
     if (din) {

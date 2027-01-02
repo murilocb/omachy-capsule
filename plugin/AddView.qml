@@ -200,7 +200,7 @@ Flickable {
         Text {
           text: {
             var s = host.addSourceInput.trim()
-            var isRepo = /^(?:https?:\/\/|(?:github|gitlab|codeberg):|[^/.~][^/]*\/[^/]+$)/i.test(s)
+            var isRepo = /^(?:https?:\/\/|(?:github|gitlab|codeberg):|[^/.~][^/]*(?:\/[^/]+){1,7}$)/i.test(s)
             return catalog.t(isRepo ? "integrate.previewingDetail" : "integrate.previewingLocal")
           }
           textFormat: Text.PlainText

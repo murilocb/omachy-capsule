@@ -2,9 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <lz4.h>
 #include <lzma.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <zlib.h>
 #include <zstd.h>
 
@@ -15,6 +19,7 @@ namespace {
 constexpr uint32_t kSquashfsMagic = 0x73717368u; // "hsqs"
 constexpr size_t kMetaBlockMax = 8192;
 constexpr size_t kMaxMetaCacheBlocks = 4096;
+constexpr size_t kMaxDirCacheEntries = 512;
 constexpr uint32_t kNoFragment = 0xFFFFFFFFu;
 constexpr uint32_t kUncompressedBit = 0x01000000u;
 constexpr uint32_t kBlockSizeMask = 0x00FFFFFFu;
@@ -89,18 +94,57 @@ std::expected<std::string, std::string> resolve_internal_symlink(std::string_vie
   return out;
 }
 
+SquashfsReader::~SquashfsReader() {
+  if (zstd_dctx_) ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(zstd_dctx_));
+  if (fd_ >= 0) ::close(fd_);
+}
+
+SquashfsReader::SquashfsReader(SquashfsReader&& other) noexcept
+    : fd_(other.fd_),
+      zstd_dctx_(other.zstd_dctx_),
+      file_size_(other.file_size_),
+      base_offset_(other.base_offset_),
+      sb_(other.sb_),
+      meta_cache_(std::move(other.meta_cache_)),
+      dir_cache_(std::move(other.dir_cache_)) {
+  other.fd_ = -1;
+  other.zstd_dctx_ = nullptr;
+}
+
+SquashfsReader& SquashfsReader::operator=(SquashfsReader&& other) noexcept {
+  if (this != &other) {
+    if (zstd_dctx_) ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(zstd_dctx_));
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = other.fd_;
+    zstd_dctx_ = other.zstd_dctx_;
+    file_size_ = other.file_size_;
+    base_offset_ = other.base_offset_;
+    sb_ = other.sb_;
+    meta_cache_ = std::move(other.meta_cache_);
+    dir_cache_ = std::move(other.dir_cache_);
+    other.fd_ = -1;
+    other.zstd_dctx_ = nullptr;
+  }
+  return *this;
+}
+
 std::expected<SquashfsReader, std::string> SquashfsReader::open(const fs::path& path,
                                                                 uint64_t payload_offset) {
-  std::error_code ec;
-  uint64_t fsize = fs::file_size(path, ec);
-  if (ec) return std::unexpected("failed to stat SquashFS image: " + ec.message());
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return std::unexpected("failed to open AppImage");
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    ::close(fd);
+    return std::unexpected("failed to stat SquashFS image");
+  }
+  uint64_t fsize = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0ULL;
   if (payload_offset > fsize || fsize - payload_offset < 96) {
+    ::close(fd);
     return std::unexpected("SquashFS payload offset out of range");
   }
 
   SquashfsReader r;
-  r.file_.open(path, std::ios::binary);
-  if (!r.file_) return std::unexpected("failed to open AppImage");
+  r.fd_ = fd;
   r.file_size_ = fsize;
   r.base_offset_ = payload_offset;
 
@@ -143,20 +187,25 @@ std::expected<SquashfsReader, std::string> SquashfsReader::open(const fs::path& 
 
 std::expected<void, std::string> SquashfsReader::read_raw_at(uint64_t abs_off,
                                                              uint8_t* dst,
-                                                             size_t len) {
+                                                             size_t len) const {
   if (abs_off > file_size_ || len > file_size_ - abs_off) {
     return std::unexpected("SquashFS read out of file bounds");
   }
-  file_.clear();
-  file_.seekg(static_cast<std::streamoff>(abs_off));
-  if (!file_.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len))) {
-    return std::unexpected("SquashFS short read");
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = ::pread(fd_, dst + done, len - done, static_cast<off_t>(abs_off + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return std::unexpected("SquashFS read error");
+    }
+    if (n == 0) return std::unexpected("SquashFS short read");
+    done += static_cast<size_t>(n);
   }
   return {};
 }
 
 std::expected<std::vector<uint8_t>, std::string> SquashfsReader::decompress(
-    const uint8_t* src, size_t src_len, size_t max_out) const {
+    const uint8_t* src, size_t src_len, size_t max_out) {
   std::vector<uint8_t> out(max_out);
 
   switch (sb_.compression) {
@@ -195,7 +244,11 @@ std::expected<std::vector<uint8_t>, std::string> SquashfsReader::decompress(
       return out;
     }
     case 6: { // zstd
-      size_t rc = ZSTD_decompress(out.data(), out.size(), src, src_len);
+      if (!zstd_dctx_) {
+        zstd_dctx_ = ZSTD_createDCtx();
+        if (!zstd_dctx_) return std::unexpected("zstd context allocation failed");
+      }
+      size_t rc = ZSTD_decompressDCtx(static_cast<ZSTD_DCtx*>(zstd_dctx_), out.data(), out.size(), src, src_len);
       if (ZSTD_isError(rc)) {
         return std::unexpected(std::string("zstd decompress failed: ") + ZSTD_getErrorName(rc));
       }
@@ -280,8 +333,11 @@ std::expected<void, std::string> SquashfsReader::read_meta(MetaCursor& cur,
   return {};
 }
 
-std::expected<std::vector<SquashfsDirEntry>, std::string>
-SquashfsReader::list_dir_inode(uint64_t inode_ref) {
+std::expected<const std::vector<SquashfsDirEntry>*, std::string>
+SquashfsReader::list_dir_inode_cached(uint64_t inode_ref) {
+  auto cit = dir_cache_.find(inode_ref);
+  if (cit != dir_cache_.end()) return &cit->second;
+
   MetaCursor icur{sb_.inode_table_start, inode_ref >> 16, static_cast<size_t>(inode_ref & 0xFFFFu)};
   std::array<uint8_t, 16> common{};
   if (auto ok = read_meta(icur, common.data(), 16); !ok) return std::unexpected(ok.error());
@@ -308,63 +364,69 @@ SquashfsReader::list_dir_inode(uint64_t inode_ref) {
   }
 
   std::vector<SquashfsDirEntry> entries;
-  if (dir_size <= 3) return entries;
-  size_t remaining = static_cast<size_t>(dir_size - 3);
-  if (remaining > 32 * 1024 * 1024) return std::unexpected("SquashFS directory too large");
+  if (dir_size > 3) {
+    size_t remaining = static_cast<size_t>(dir_size - 3);
+    if (remaining > 32 * 1024 * 1024) return std::unexpected("SquashFS directory too large");
 
-  MetaCursor dcur{sb_.directory_table_start, dir_block_start, dir_block_offset};
-  constexpr size_t kMaxDirEntries = 65536;
-  size_t read_bytes = 0;
-  while (read_bytes < remaining) {
-    if (remaining - read_bytes < 12) break;
-    std::array<uint8_t, 12> dh{};
-    if (auto ok = read_meta(dcur, dh.data(), 12); !ok) return std::unexpected(ok.error());
-    read_bytes += 12;
+    MetaCursor dcur{sb_.directory_table_start, dir_block_start, dir_block_offset};
+    constexpr size_t kMaxDirEntries = 65536;
+    size_t read_bytes = 0;
+    while (read_bytes < remaining) {
+      if (remaining - read_bytes < 12) break;
+      std::array<uint8_t, 12> dh{};
+      if (auto ok = read_meta(dcur, dh.data(), 12); !ok) return std::unexpected(ok.error());
+      read_bytes += 12;
 
-    uint32_t raw_count = le32(dh.data());
-    uint32_t start_block = le32(dh.data() + 4);
-    if (raw_count >= 256) return std::unexpected("SquashFS directory batch count > 256");
-    uint32_t count = raw_count + 1;
+      uint32_t raw_count = le32(dh.data());
+      uint32_t start_block = le32(dh.data() + 4);
+      if (raw_count >= 256) return std::unexpected("SquashFS directory batch count > 256");
+      uint32_t count = raw_count + 1;
 
-    for (uint32_t i = 0; i < count && read_bytes < remaining; ++i) {
-      if (entries.size() >= kMaxDirEntries) {
-        return std::unexpected("SquashFS directory entry limit exceeded");
-      }
-      if (remaining - read_bytes < 8) {
-        return std::unexpected("SquashFS truncated directory entry");
-      }
-      std::array<uint8_t, 8> de{};
-      if (auto ok = read_meta(dcur, de.data(), 8); !ok) return std::unexpected(ok.error());
-      read_bytes += 8;
+      for (uint32_t i = 0; i < count && read_bytes < remaining; ++i) {
+        if (entries.size() >= kMaxDirEntries) {
+          return std::unexpected("SquashFS directory entry limit exceeded");
+        }
+        if (remaining - read_bytes < 8) {
+          return std::unexpected("SquashFS truncated directory entry");
+        }
+        std::array<uint8_t, 8> de{};
+        if (auto ok = read_meta(dcur, de.data(), 8); !ok) return std::unexpected(ok.error());
+        read_bytes += 8;
 
-      uint16_t off = le16(de.data());
-      uint16_t type = le16(de.data() + 4);
-      uint16_t raw_name_len = le16(de.data() + 6);
-      if (raw_name_len >= 256) {
-        return std::unexpected("SquashFS invalid directory entry name_len");
-      }
-      uint16_t name_len = static_cast<uint16_t>(raw_name_len + 1);
-      if (remaining - read_bytes < name_len) {
-        return std::unexpected("SquashFS invalid directory entry name_len");
-      }
-      std::string name(name_len, '\0');
-      if (auto ok = read_meta(dcur, reinterpret_cast<uint8_t*>(name.data()), name_len); !ok) {
-        return std::unexpected(ok.error());
-      }
-      read_bytes += name_len;
+        uint16_t off = le16(de.data());
+        uint16_t type = le16(de.data() + 4);
+        uint16_t raw_name_len = le16(de.data() + 6);
+        if (raw_name_len >= 256) {
+          return std::unexpected("SquashFS invalid directory entry name_len");
+        }
+        uint16_t name_len = static_cast<uint16_t>(raw_name_len + 1);
+        if (remaining - read_bytes < name_len) {
+          return std::unexpected("SquashFS invalid directory entry name_len");
+        }
+        std::string name(name_len, '\0');
+        if (auto ok = read_meta(dcur, reinterpret_cast<uint8_t*>(name.data()), name_len); !ok) {
+          return std::unexpected(ok.error());
+        }
+        read_bytes += name_len;
 
-      SquashfsDirEntry entry;
-      entry.name = std::move(name);
-      entry.type = type;
-      entry.inode_ref = (static_cast<uint64_t>(start_block) << 16) | off;
-      entries.push_back(std::move(entry));
+        SquashfsDirEntry entry;
+        entry.name = std::move(name);
+        entry.type = type;
+        entry.inode_ref = (static_cast<uint64_t>(start_block) << 16) | off;
+        entries.push_back(std::move(entry));
+      }
     }
   }
-  return entries;
+
+  if (dir_cache_.size() >= kMaxDirCacheEntries) dir_cache_.clear();
+  auto [ins, _] = dir_cache_.emplace(inode_ref, std::move(entries));
+  return &ins->second;
 }
 
 std::expected<std::vector<SquashfsDirEntry>, std::string> SquashfsReader::list_root() {
-  return list_dir_inode(sb_.root_inode);
+  auto entries = list_dir_inode_cached(sb_.root_inode);
+  if (!entries) return std::unexpected(entries.error());
+  return **entries;
 }
 
 std::expected<uint64_t, std::string> SquashfsReader::resolve_path(std::string_view abs_path,
@@ -375,10 +437,10 @@ std::expected<uint64_t, std::string> SquashfsReader::resolve_path(std::string_vi
   std::string walked;
 
   for (size_t idx = 0; idx < comps.size(); ++idx) {
-    auto entries = list_dir_inode(cur_inode);
+    auto entries = list_dir_inode_cached(cur_inode);
     if (!entries) return std::unexpected(entries.error());
     const SquashfsDirEntry* found = nullptr;
-    for (const auto& e : *entries) {
+    for (const auto& e : **entries) {
       if (e.name == comps[idx]) {
         found = &e;
         break;
@@ -421,7 +483,9 @@ std::expected<std::vector<SquashfsDirEntry>, std::string>
 SquashfsReader::list_dir(std::string_view abs_path) {
   auto inode = resolve_path(abs_path, 0);
   if (!inode) return std::unexpected(inode.error());
-  return list_dir_inode(*inode);
+  auto entries = list_dir_inode_cached(*inode);
+  if (!entries) return std::unexpected(entries.error());
+  return **entries;
 }
 
 std::expected<std::vector<uint8_t>, std::string>

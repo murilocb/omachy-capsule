@@ -284,6 +284,12 @@ std::optional<fs::path> start_dbus_proxy(const Paths& paths,
       proxy_pid = pid;
       return sock;
     }
+    int st = 0;
+    if (::waitpid(pid, &st, WNOHANG) == pid) {
+      ::close(pfd[1]);
+      fs::remove(sock, ec);
+      return std::nullopt;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   ::close(pfd[1]);
@@ -359,16 +365,19 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
   if (fs::exists("/sbin", ec)) argv.insert(argv.end(), {"--ro-bind", "/sbin", "/sbin"});
   if (fs::exists("/lib64", ec)) argv.insert(argv.end(), {"--ro-bind", "/lib64", "/lib64"});
 
+  std::string wh = opts.wayland_hint.value_or("auto");
   auto rtd = get_host_env(opts, "XDG_RUNTIME_DIR");
   bool bound_wayland = false;
   if (rtd && fs::path(*rtd).is_absolute() && rtd->find("..") == std::string::npos) {
     fs::path rtd_path(*rtd);
     argv.insert(argv.end(), {"--tmpfs", *rtd});
-    if (auto wd = get_host_env(opts, "WAYLAND_DISPLAY"); wd && is_flat_socket_name(*wd)) {
-      fs::path ws = rtd_path / *wd;
-      if (fs::exists(ws, ec)) {
-        argv.insert(argv.end(), {"--bind", ws.string(), ws.string()});
-        bound_wayland = true;
+    if (wh != "x11") {
+      if (auto wd = get_host_env(opts, "WAYLAND_DISPLAY"); wd && is_flat_socket_name(*wd)) {
+        fs::path ws = rtd_path / *wd;
+        if (fs::exists(ws, ec)) {
+          argv.insert(argv.end(), {"--bind", ws.string(), ws.string()});
+          bound_wayland = true;
+        }
       }
     }
     fs::path pw = rtd_path / "pipewire-0";
@@ -391,7 +400,6 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
   bool bound_x11 = false;
   std::optional<std::string> x11_disp;
   std::optional<std::string> x11_auth;
-  std::string wh = opts.wayland_hint.value_or("auto");
   if (wh != "wayland") {
     if (auto disp = get_host_env(opts, "DISPLAY"); disp) {
       if (auto dnum = parse_x11_display_num(*disp); dnum) {
@@ -456,7 +464,9 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
       "XCURSOR_THEME", "XCURSOR_SIZE", "PULSE_SERVER", "PIPEWIRE_RUNTIME_DIR",
       "GDK_SCALE", "ELECTRON_OZONE_PLATFORM_HINT", "OZONE_PLATFORM",
   };
+  bool disable_hidpi = opts.hidpi_scale && *opts.hidpi_scale == "off";
   for (const char* k : kAllowEnv) {
+    if (disable_hidpi && std::string_view(k) == "GDK_SCALE") continue;
     if (auto v = get_host_env(opts, k); v) {
       argv.insert(argv.end(), {"--setenv", k, *v});
     }
@@ -481,7 +491,7 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
     argv.insert(argv.end(), {"--setenv", "CAPSULE_APP_ID", *opts.app_id});
   }
 
-  if (opts.hidpi_scale && !opts.hidpi_scale->empty()) {
+  if (opts.hidpi_scale && !opts.hidpi_scale->empty() && !disable_hidpi) {
     argv.insert(argv.end(), {"--setenv", "GDK_SCALE", *opts.hidpi_scale});
   }
   if (wh == "auto" && bound_wayland && !get_host_env(opts, "ELECTRON_OZONE_PLATFORM_HINT")) {
@@ -490,11 +500,15 @@ std::vector<std::string> build_bwrap_argv(const BwrapLaunchOptions& opts) {
     argv.insert(argv.end(), {
         "--setenv", "ELECTRON_OZONE_PLATFORM_HINT", "wayland",
         "--setenv", "OZONE_PLATFORM", "wayland",
+        "--setenv", "GDK_BACKEND", "wayland",
+        "--setenv", "QT_QPA_PLATFORM", "wayland",
     });
   } else if (wh == "x11") {
     argv.insert(argv.end(), {
         "--setenv", "ELECTRON_OZONE_PLATFORM_HINT", "x11",
         "--setenv", "OZONE_PLATFORM", "x11",
+        "--setenv", "GDK_BACKEND", "x11",
+        "--setenv", "QT_QPA_PLATFORM", "xcb",
     });
   }
 
@@ -615,7 +629,9 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
           resolved_hidpi = std::to_string(static_cast<int>(std::lround(*sc)));
         }
       }
-    } else if (prof.hidpi_scale != "off" && !trim_ascii(prof.hidpi_scale).empty()) {
+    } else if (prof.hidpi_scale == "off") {
+      resolved_hidpi = "off";
+    } else if (!trim_ascii(prof.hidpi_scale).empty()) {
       resolved_hidpi = trim_ascii(prof.hidpi_scale);
     }
 
@@ -681,7 +697,9 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
           ::setenv("GDK_SCALE", rounded.c_str(), 1);
         }
       }
-    } else if (prof.hidpi_scale != "off" && !trim_ascii(prof.hidpi_scale).empty()) {
+    } else if (prof.hidpi_scale == "off") {
+      ::unsetenv("GDK_SCALE");
+    } else if (!trim_ascii(prof.hidpi_scale).empty()) {
       ::setenv("GDK_SCALE", trim_ascii(prof.hidpi_scale).c_str(), 1);
     }
 
@@ -692,9 +710,13 @@ std::expected<bool, std::string> launch_app(const Paths& paths,
     } else if (prof.wayland_hint == "wayland") {
       ::setenv("ELECTRON_OZONE_PLATFORM_HINT", "wayland", 1);
       ::setenv("OZONE_PLATFORM", "wayland", 1);
+      ::setenv("GDK_BACKEND", "wayland", 1);
+      ::setenv("QT_QPA_PLATFORM", "wayland", 1);
     } else if (prof.wayland_hint == "x11") {
       ::setenv("ELECTRON_OZONE_PLATFORM_HINT", "x11", 1);
       ::setenv("OZONE_PLATFORM", "x11", 1);
+      ::setenv("GDK_BACKEND", "x11", 1);
+      ::setenv("QT_QPA_PLATFORM", "xcb", 1);
     }
 
     for (const auto& [k, v] : prof.env) {

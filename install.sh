@@ -203,6 +203,9 @@ run_uninstall() {
   if [ -e "${PLUGIN_DIR}" ] || [ -L "${PLUGIN_DIR}" ]; then
     rm -rf "${PLUGIN_DIR}"
   fi
+  if [ -d "${CACHE_ROOT}" ] && [ ! -L "${CACHE_ROOT}" ]; then
+    rm -rf "${CACHE_ROOT}"
+  fi
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${data_home}/applications" >/dev/null 2>&1 || true
   fi

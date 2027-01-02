@@ -19,10 +19,9 @@ omarchy bar put io.github.murilocb.capsule --section right
 - **Native Omarchy Bar Widget & 2-Pane Panel**:
   - Anchored directly to the Capsule bar icon via Omarchy's `KeyboardPanel` with live app count, urgent update indicator, middle-click update check, drag-and-drop `.AppImage` inspection, and `en` / `pt-BR` translations.
   - **Library**: 2-pane master-detail view with instant search, double-click to open/focus, sort modes (`Name`, `Recent`, `Most used`, `Size`, `Updated`), filter chips (`All`, `Favorites`, `Running`, `Updates`, `Errors`, `Hidden`), release notes, versions & downgrade picker, custom display names, custom/resettable icons, Desktop Actions, and collapsible **Advanced options**.
-  - **Discover**: AppImageHub browser across 5,000+ deduplicated apps with instant SQLite FTS5 search, category browsing with pagination, sanitized locally cached app icons, installed badges with jump-to-library, and 1-click verified install with live progress and cancellation.
-  - **Add & Settings**: Local file picker, drag-and-drop, ephemeral **Try in sandbox**, HTTPS URL or GitHub/GitLab/Codeberg/Forgejo install, optional auto-update for idle verified apps, masked GitHub token (stored `0600`), SHA-256 & OpenPGP signature verification, library check & repair, and portable JSON backup export/import.
+  - **Add & Settings**: Local file picker, drag-and-drop, ephemeral **Try in sandbox**, HTTPS URL or GitHub/GitLab (including subgroups)/Codeberg/Forgejo install, optional auto-update for idle verified apps, masked GitHub & GitLab tokens (stored `0600`), SHA-256 & OpenPGP signature verification, library check & repair, and portable JSON backup export/import.
 - **Zero-Execution C++23 Inspection & Hardening**:
-  - Pure-C++ ELF32/ELF64 parser (`AI\x01`, `AI\x02`, SquashFS, DwarFS, magicless images, `.upd_info`, embedded `.sha256_sig`/`.sig_key`) and in-process SquashFS v4.0 reader (`zlib`, `zstd`, `xz`, `lz4`) with `bwrap`-sandboxed `unsquashfs`/`dwarfsextract` fallback.
+  - Pure-C++ ELF32/ELF64 parser (`AI\x01`, `AI\x02`, SquashFS, DwarFS, magicless images, `.upd_info`, embedded `.sha256_sig`/`.sig_key`) and in-process SquashFS v4.0 reader (`pread`, directory caching, reused `ZSTD_DCtx`, `zlib`/`zstd`/`xz`/`lz4`) with `bwrap`-sandboxed `unsquashfs`/`dwarfsextract` fallback.
   - Highest-resolution PNG/SVG icon extraction + strict sanitizer (IHDR/CRC validation, ancillary PNG chunk stripping, SVG active content / XXE / external ref blocking).
   - Smart update-source auto-detection from `.upd_info`, Electron `resources/app-update.yml` (with active `latest-linux.yml` probing), FreeDesktop AppStream metainfo XML, `.desktop` metadata, reverse-DNS IDs, and direct download URLs.
   - Release binaries compiled with PIE, Full RELRO (`-Wl,-z,relro,-z,now`), `-Wl,-z,noexecstack`, `-fstack-protector-strong`, `-fstack-clash-protection`, `-D_FORTIFY_SOURCE=3`, and `-D_GLIBCXX_ASSERTIONS`.
@@ -79,7 +78,7 @@ Then either click **Build & install helper** inside the Capsule panel, or run:
 
 When you update Capsule through the Omarchy plugin manager, an already-installed helper is rebuilt automatically in `~/.cache/capsule/build` from the updated plugin checkout while keeping your library accessible.
 
-- **Updates & Tokens.** Bulk updates skip hidden, pinned, and non-numeric version diffs. Direct HTTPS downloads have no trusted checksum and require explicit opt-in. GitHub API tokens saved in Settings are stored only in `~/.config/capsule/tokens.json` (`0600`) and are never included in exports or JSON responses.
+- **Updates & Tokens.** Bulk updates skip hidden, pinned, and non-numeric version diffs. Direct HTTPS downloads have no trusted checksum and require explicit opt-in. GitHub and GitLab API tokens saved in Settings are stored only in `~/.config/capsule/tokens.json` (`0600`) and are never included in exports or JSON responses.
 - **Removal.** **Trash app** moves the AppImage binary to the FreeDesktop trash and unregisters its desktop entry; **Trash + data** opens a review screen so you can pick which sandbox, portable, or XDG folders to trash.
 - **Exports & Imports.** Exports use mode `0600` and omit environment variables by default. Imports open a review screen before applying; restoring launch profiles requires explicit opt-in.
 - **Sandboxing & Portable Mode.** Bubblewrap sandbox, custom wrappers, and portable home are mutually exclusive. For environment values with spaces, commas, or quotes, use a JSON object such as `{"TITLE":"Demo App","LIST":"en,pt"}` in the editor.
@@ -87,9 +86,9 @@ When you update Capsule through the Omarchy plugin manager, an already-installed
 ### Bar, Panel & Keyboard Shortcuts
 
 The bar displays the installed count (including hidden apps) and available updates for visible apps. **Middle-click** the bar icon to check for updates immediately. Inside the panel:
-- `Ctrl+F` focuses Library search, `Ctrl+N` opens Add, `Ctrl+,` opens Settings, `Ctrl+1/2/3/4` switches views (Library, Discover, Add, Settings)
+- `Ctrl+F` focuses Library search, `Ctrl+N` opens Add, `Ctrl+,` opens Settings, `Ctrl+1/2/3` switches views (Library, Add, Settings)
 - `Ctrl+R` checks for updates, `Ctrl+U` updates the selected app, `Ctrl+Shift+U` updates all eligible apps, `Ctrl+E` toggles the Config editor (`Ctrl+S` saves while editing)
-- `Up/Down`, `PageUp/PageDown` navigate Library and Discover lists (even after clicking a row or filter), `Enter` (or **double-click**) launches/focuses (`Shift+Enter` opens a new instance) or installs/opens in Discover, and `Esc` clears search/filters or returns to the library.
+- `Up/Down`, `PageUp/PageDown` navigate the Library list (even after clicking a row or filter), `Enter` (or **double-click**) launches/focuses (`Shift+Enter` opens a new instance), and `Esc` clears search/filters or returns to the library.
 
 ## Build & Test
 

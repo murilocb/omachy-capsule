@@ -1315,16 +1315,6 @@ TEST_CASE(v060_tokens_electron_yml_catalog_pin_sandbox_and_side_by_side) {
   EXPECT(parsed_yml->release_notes.has_value() && parsed_yml->release_notes->find("Added dark mode") != std::string::npos);
   EXPECT(!parse_electron_latest_yml("files: []\n", "https://example.com/latest-linux.yml", std::nullopt, AppImageArch::X86_64).has_value());
 
-  auto feed = Json::parse(R"({
-    "items": [
-      {"name":"Obsidian","description":"Knowledge base","categories":["Office"],"links":[{"type":"GitHub","url":"obsidianmd/obsidian-releases"}]},
-      {"name":"MyObsidianTool","description":"Helper","links":[{"type":"GitHub","url":"acme/obs-tool"}]},
-      {"name":"Broken","description":"No repo","links":[{"type":"Homepage","url":"https://example.com"}]}
-    ]
-  })").value();
-  auto hits = filter_catalog_json(feed, "obsidian", 10);
-  EXPECT(hits.size() == 2 && hits[0].name == "Obsidian" && hits[0].repo == "obsidianmd/obsidian-releases");
-
   TempDir tmp;
   Paths p = Paths::in_dir(tmp.path);
   EXPECT(p.ensure_dirs().has_value());
@@ -1557,22 +1547,6 @@ TEST_CASE(v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon) {
   EXPECT(report.has_value() && report->used_delta && report->reused_bytes == kBs * 3 && report->downloaded_bytes == kBs);
 
   auto db = Database::open(p.db_path()).value();
-  std::vector<CatalogRow> crows = {
-      {.name = "Obsidian", .description = "Markdown notes", .categories = "Office",
-       .github = "obsidianmd/obsidian-releases", .install_target = "github:obsidianmd/obsidian-releases"},
-      {.name = "MyObsidianSync", .description = "Sync helper", .categories = "Utility",
-       .github = "acme/obs-sync", .install_target = "github:acme/obs-sync"},
-      {.name = "Blender", .description = "3D creation suite", .categories = "Graphics",
-       .github = "blender/blender", .install_target = "github:blender/blender"},
-  };
-  EXPECT(db.replace_catalog_entries(crows, 123456).has_value());
-  EXPECT(db.catalog_synced_mtime() == 123456);
-  auto fts_hits = db.search_catalog_index("obsid", 10).value();
-  EXPECT(fts_hits.size() == 2 && fts_hits[0].name == "Obsidian");
-  auto cat_hits = db.search_catalog_index("obsid", 10, "Office").value();
-  EXPECT(cat_hits.size() == 1 && cat_hits[0].name == "Obsidian");
-  auto browse_cat = db.search_catalog_index("", 10, "Graphics").value();
-  EXPECT(browse_cat.size() == 1 && browse_cat[0].name == "Blender");
 
   fs::path a1 = p.default_appimages_dir / "Alpha.AppImage";
   fs::path a2 = p.default_appimages_dir / "Beta.AppImage";
@@ -1866,98 +1840,11 @@ TEST_CASE(v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening) {
   EXPECT(sha256_appimage_payload_for_sig(elf_a, ia).value() == sha256_appimage_payload_for_sig(elf_b, ib).value());
 }
 
-TEST_CASE(v093_catalog_dedup_ranking_pagination_like_escape_and_auto_update_verified) {
-  Json feed = Json::parse(R"JSON({
-    "items": [
-      {
-        "name": "HeroicGamesLauncher",
-        "description": "",
-        "categories": ["Game"],
-        "links": [{"type": "GitHub", "url": "Heroic-Games-Launcher/HeroicGamesLauncher"}]
-      },
-      {
-        "name": "Heroic",
-        "description": "Open source GOG and Epic launcher",
-        "categories": ["Game"],
-        "links": [
-          {"type": "GitHub", "url": "Heroic-Games-Launcher/HeroicGamesLauncher"},
-          {"type": "Homepage", "url": "https://heroicgameslauncher.com"}
-        ]
-      },
-      {
-        "name": "007-Alpha",
-        "description": "Leading digit app",
-        "categories": ["Game"],
-        "links": [
-          {"type": "GitHub", "url": "acme/007-alpha"},
-          {"type": "Homepage", "url": "https://example.org/007"}
-        ]
-      },
-      {
-        "name": "Arx_Libertatis",
-        "description": "Cross-platform RPG port",
-        "categories": ["Game"],
-        "links": [
-          {"type": "GitHub", "url": "arx/ArxLibertatis"},
-          {"type": "Homepage", "url": "https://arx-libertatis.org"}
-        ]
-      },
-      {
-        "name": "100%_Percent",
-        "description": "Literal percent test",
-        "categories": ["Utility"],
-        "links": [{"type": "GitHub", "url": "acme/percent"}]
-      }
-    ]
-  })JSON").value();
-
-  auto dedup = filter_catalog_json(feed, "heroic", 10);
-  EXPECT(dedup.size() == 1);
-  EXPECT(dedup[0].name == "Heroic");
-  EXPECT(dedup[0].homepage.has_value());
-
-  auto game_page1 = filter_catalog_json(feed, "", 2, "Game", 0);
-  auto game_page2 = filter_catalog_json(feed, "", 2, "Game", 2);
-  EXPECT(game_page1.size() == 2);
-  EXPECT(game_page1[0].name == "Arx_Libertatis");
-  EXPECT(game_page1[1].name == "Heroic");
-  EXPECT(game_page2.size() == 1);
-  EXPECT(game_page2[0].name == "007-Alpha");
-
+TEST_CASE(v093_hardening_and_auto_update_verified) {
   TempDir tmp;
   Paths paths = Paths::in_dir(tmp.path);
   EXPECT(paths.ensure_dirs().has_value());
   auto db = Database::open(paths.db_path()).value();
-
-  std::vector<CatalogRow> rows = {
-      {.name = "007-NightFire", .description = "Digit first", .categories = "Game",
-       .github = "acme/007", .download_url = std::nullopt, .homepage = "https://example.org/007",
-       .install_target = "github:acme/007"},
-      {.name = "BareApp", .description = "", .categories = "Game",
-       .github = "acme/bare", .download_url = std::nullopt, .homepage = std::nullopt,
-       .install_target = "github:acme/bare"},
-      {.name = "Heroic", .description = "Launcher", .categories = "Game",
-       .github = "Heroic-Games-Launcher/HeroicGamesLauncher", .download_url = std::nullopt,
-       .homepage = "https://heroicgameslauncher.com",
-       .install_target = "github:Heroic-Games-Launcher/HeroicGamesLauncher"},
-      {.name = "100%_Tool", .description = "Percent literal", .categories = "Utility",
-       .github = "acme/pct", .download_url = std::nullopt, .homepage = std::nullopt,
-       .install_target = "github:acme/pct"},
-  };
-  EXPECT(db.replace_catalog_entries(rows, 12345).has_value());
-  EXPECT(db.catalog_synced_mtime() == 12345);
-
-  auto sql_p1 = db.search_catalog_index("", 2, "Game", 0).value();
-  auto sql_p2 = db.search_catalog_index("", 2, "Game", 2).value();
-  EXPECT(sql_p1.size() == 2);
-  EXPECT(sql_p1[0].name == "Heroic");
-  EXPECT(sql_p1[1].name == "007-NightFire");
-  EXPECT(sql_p2.size() == 1);
-  EXPECT(sql_p2[0].name == "BareApp");
-
-  auto pct_hits = db.search_catalog_index("%_", 10).value();
-  EXPECT(pct_hits.size() == 1);
-  EXPECT(pct_hits[0].name == "100%_Tool");
 
   auto def_s = db.get_settings(paths).value();
   EXPECT(!def_s.auto_update_verified);
@@ -2036,21 +1923,6 @@ TEST_CASE(v093_catalog_dedup_ranking_pagination_like_escape_and_auto_update_veri
   EXPECT(parsed_yml.release_notes->find("Line two 🚀") != std::string::npos);
   EXPECT(!parse_electron_latest_yml(yml_multi, "https://example.org/dl", std::nullopt, AppImageArch::Aarch64).has_value());
 
-  Json html_feed = Json::parse(R"JSON({
-    "items": [
-      {
-        "name": "Actioneer",
-        "description": "<p>Browse &amp; run <b>GitHub</b> actions.</p>",
-        "categories": ["Development"],
-        "links": [{"type": "Codeberg", "url": "acme/actioneer"}]
-      }
-    ]
-  })JSON").value();
-  auto html_hits = filter_catalog_json(html_feed, "", 10, "Development");
-  EXPECT(html_hits.size() == 1);
-  EXPECT(html_hits[0].kind == "codeberg");
-  EXPECT(html_hits[0].description == "Browse & run GitHub actions.");
-
   (void)set_file_mode(paths.state_dir, 0755);
   auto dry_doc = run_doctor(paths, db, false, false).value();
   EXPECT(dry_doc.fixed_count == 0);
@@ -2062,48 +1934,10 @@ TEST_CASE(v093_catalog_dedup_ranking_pagination_like_escape_and_auto_update_veri
   EXPECT(::lstat(paths.state_dir.c_str(), &st_after_fix) == 0 && (st_after_fix.st_mode & 0077) == 0);
 }
 
-TEST_CASE(catalog_icons_fast_io_schema_v6_and_json_parser) {
-  EXPECT(validate_catalog_icon_rel("Obsidian/icons/128x128/obsidian.png") == "Obsidian/icons/128x128/obsidian.png");
-  EXPECT(validate_catalog_icon_rel("5DO/icons/scalable/5do.svg") == "5DO/icons/scalable/5do.svg");
-  EXPECT(validate_catalog_icon_rel("3dco-plus/icons/512x512/3dco+.png") == "3dco-plus/icons/512x512/3dco+.png");
-  EXPECT(!validate_catalog_icon_rel("").has_value());
-  EXPECT(!validate_catalog_icon_rel("../evil.png").has_value());
-  EXPECT(!validate_catalog_icon_rel("/abs/icon.png").has_value());
-  EXPECT(!validate_catalog_icon_rel("app/../icon.png").has_value());
-  EXPECT(!validate_catalog_icon_rel("app/icon.svgz").has_value());
-  EXPECT(!validate_catalog_icon_rel("app/.DirIcon").has_value());
-  EXPECT(!validate_catalog_icon_rel("app/a\nb.png").has_value());
-  EXPECT(!validate_catalog_icon_rel("single.png").has_value());
-  EXPECT(!validate_catalog_icon_rel("a\\b.png").has_value());
-  EXPECT(!validate_catalog_icon_rel("app/icons//icon.png").has_value());
-
-  Json icon_feed = Json::parse(R"JSON({
-    "items": [
-      {
-        "name": "Obsidian",
-        "description": "Knowledge base",
-        "categories": ["Office"],
-        "icons": ["../bad.png", "Obsidian/icons/128x128/obsidian.svgz", "Obsidian/icons/128x128/obsidian.png"],
-        "links": [
-          {"type": "GitHub", "url": "obsidianmd/obsidian-releases"},
-          {"type": "Homepage", "url": "https://obsidian.md"}
-        ]
-      }
-    ]
-  })JSON").value();
-  auto filtered = filter_catalog_json(icon_feed, "obsidian", 5);
-  EXPECT(filtered.size() == 1);
-  EXPECT(filtered[0].icon_rel == "Obsidian/icons/128x128/obsidian.png");
-  Json fj = filtered[0].to_json();
-  EXPECT(fj.get_string("icon_rel") == "Obsidian/icons/128x128/obsidian.png");
-
+TEST_CASE(fast_io_schema_v7_launch_env_idempotent_actions_and_json_parser) {
   TempDir tmp;
   Paths paths = Paths::in_dir(tmp.path);
   EXPECT(paths.ensure_dirs().has_value());
-  EXPECT(paths.catalog_icons_dir() == paths.cache_dir / "catalog-icons");
-  EXPECT(catalog_icon_cache_path(paths, "Obsidian/icons/128x128/obsidian.png").extension() == ".png");
-  EXPECT(catalog_icon_cache_path(paths, "5DO/icons/scalable/5do.svg").extension() == ".svg");
-  EXPECT(catalog_icon_cache_path(paths, "Obsidian/icons/128x128/obsidian.png").parent_path() == paths.catalog_icons_dir());
 
   {
     fs::path v5_db_path = tmp.path / "legacy-v5.db";
@@ -2129,6 +1963,7 @@ TEST_CASE(catalog_icons_fast_io_schema_v6_and_json_parser) {
         categories TEXT NOT NULL DEFAULT '', github TEXT, download_url TEXT, homepage TEXT,
         install_target TEXT NOT NULL
       );
+      CREATE INDEX idx_catalog_name ON catalog_entries(LOWER(name));
       CREATE VIRTUAL TABLE catalog_fts USING fts5(
         name, description, categories, github, content='catalog_entries', content_rowid='id', tokenize='trigram'
       );
@@ -2138,22 +1973,6 @@ TEST_CASE(catalog_icons_fast_io_schema_v6_and_json_parser) {
     sqlite3_close(raw);
 
     auto migrated = Database::open(v5_db_path).value();
-    EXPECT(migrated.catalog_synced_mtime() == 0);
-
-    std::vector<CatalogRow> rows = {
-        {.name = "Obsidian", .description = "Markdown notes", .categories = "Office",
-         .github = "obsidianmd/obsidian-releases", .download_url = std::nullopt,
-         .homepage = "https://obsidian.md", .icon = "Obsidian/icons/128x128/obsidian.png",
-         .install_target = "github:obsidianmd/obsidian-releases"},
-    };
-    EXPECT(migrated.replace_catalog_entries(rows, 54321).has_value());
-    auto b = migrated.search_catalog_index("", 5).value();
-    auto f = migrated.search_catalog_index("obsid", 5).value();
-    auto l = migrated.search_catalog_index("ob", 5).value();
-    EXPECT(b.size() == 1 && b[0].icon == "Obsidian/icons/128x128/obsidian.png");
-    EXPECT(f.size() == 1 && f[0].icon == "Obsidian/icons/128x128/obsidian.png");
-    EXPECT(l.size() == 1 && l[0].icon == "Obsidian/icons/128x128/obsidian.png");
-
     sqlite3* check = nullptr;
     EXPECT(sqlite3_open(v5_db_path.c_str(), &check) == SQLITE_OK);
     auto query_int = [&](const char* sql) -> int {
@@ -2163,36 +1982,120 @@ TEST_CASE(catalog_icons_fast_io_schema_v6_and_json_parser) {
       sqlite3_finalize(st);
       return val;
     };
-    EXPECT(query_int("PRAGMA user_version") == 6);
+    EXPECT(query_int("PRAGMA user_version") == 7);
     EXPECT(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='update_history'") == 0);
+    EXPECT(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='catalog_entries'") == 0);
+    EXPECT(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='catalog_fts'") == 0);
+    EXPECT(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_catalog_name'") == 0);
     EXPECT(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_apps_file_path'") == 0);
     EXPECT(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='unique_app_file'") == 1);
+    EXPECT(query_int("SELECT COUNT(*) FROM settings WHERE key='catalog_synced_mtime'") == 0);
     sqlite3_close(check);
   }
 
-  auto db = Database::open(paths.db_path()).value();
-  std::string rel = "Obsidian/icons/128x128/obsidian.png";
-  fs::path cached_icon = catalog_icon_cache_path(paths, rel);
-  auto png = make_minimal_png(64, 64, false);
-  {
-    std::ofstream pf(cached_icon, std::ios::binary);
-    pf.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-  }
-  std::vector<std::pair<std::string, std::string>> ready_events;
-  auto icon_map = fetch_catalog_icons(
-      paths, {rel, "../bad.png"},
-      [&](const std::string& r, const std::string& pth) { ready_events.emplace_back(r, pth); }).value();
-  EXPECT(icon_map.size() == 1 && icon_map[rel] == cached_icon.string());
-  EXPECT(ready_events.size() == 1 && ready_events[0].first == rel && ready_events[0].second == cached_icon.string());
+  auto df_act = DesktopFile::parse(
+      "[Desktop Entry]\n"
+      "Name=Demo\n"
+      "Exec=demo %U\n"
+      "Actions=NewWin;Blank;\n"
+      "[Desktop Action NewWin]\n"
+      "Name=New Window\n"
+      "Exec=demo --new-window --profile \"My Profile\" %U\n"
+      "[Desktop Action Blank]\n"
+      "Name=Blank\n"
+      "Exec=demo\n").value();
+  df_act.rewrite_for_capsule("/usr/bin/capsule", "demo", "/tmp/demo.AppImage", std::nullopt, "Demo");
+  std::string once = df_act.render();
+  df_act.rewrite_for_capsule("/usr/bin/capsule", "demo", "/tmp/demo.AppImage", std::nullopt, "Demo");
+  std::string twice = df_act.render();
+  EXPECT(once == twice);
+  auto acts = df_act.list_actions();
+  EXPECT(acts.size() == 2 && acts[0].extra_args == "--new-window --profile \"My Profile\"" && acts[1].extra_args.empty());
 
   {
-    std::ofstream ff(paths.state_dir / "appimagehub-feed.json");
-    ff << icon_feed.dump();
+    fs::path fake_rtd = tmp.path / "rtd";
+    fs::create_directories(fake_rtd);
+    { std::ofstream ws(fake_rtd / "wayland-0"); ws << "x"; }
+    std::map<std::string, std::string> host_env = {
+        {"XDG_RUNTIME_DIR", fake_rtd.string()},
+        {"WAYLAND_DISPLAY", "wayland-0"},
+        {"GDK_SCALE", "2"},
+        {"QT_QPA_PLATFORM", "wayland"},
+    };
+    BwrapLaunchOptions x11_opts{
+        .bwrap_bin = "/usr/bin/bwrap",
+        .app_path = tmp.path / "demo.AppImage",
+        .sandbox_home = tmp.path / "sb",
+        .host_home = paths.home_dir,
+        .hidpi_scale = "off",
+        .wayland_hint = "x11",
+        .host_env_override = &host_env,
+    };
+    auto argv = build_bwrap_argv(x11_opts);
+    auto has_env = [&](std::string_view k, std::string_view v) {
+      for (size_t i = 0; i + 2 < argv.size(); ++i) {
+        if (argv[i] == "--setenv" && argv[i + 1] == k && argv[i + 2] == v) return true;
+      }
+      return false;
+    };
+    auto has_env_key = [&](std::string_view k) {
+      for (size_t i = 0; i + 1 < argv.size(); ++i) {
+        if (argv[i] == "--setenv" && argv[i + 1] == k) return true;
+      }
+      return false;
+    };
+    EXPECT(!has_env_key("GDK_SCALE"));
+    EXPECT(!has_env_key("WAYLAND_DISPLAY"));
+    EXPECT(has_env("GDK_BACKEND", "x11"));
+    EXPECT(has_env("QT_QPA_PLATFORM", "xcb"));
+
+    x11_opts.wayland_hint = "wayland";
+    auto wargv = build_bwrap_argv(x11_opts);
+    auto has_wenv = [&](std::string_view k, std::string_view v) {
+      for (size_t i = 0; i + 2 < wargv.size(); ++i) {
+        if (wargv[i] == "--setenv" && wargv[i + 1] == k && wargv[i + 2] == v) return true;
+      }
+      return false;
+    };
+    EXPECT(has_wenv("WAYLAND_DISPLAY", "wayland-0"));
+    EXPECT(has_wenv("GDK_BACKEND", "wayland"));
+    EXPECT(has_wenv("QT_QPA_PLATFORM", "wayland"));
   }
-  auto found = search_catalog(paths, "obsidian", 5, false, &db).value();
-  EXPECT(found.size() == 1);
-  EXPECT(found[0].icon_rel == rel);
-  EXPECT(found[0].icon_path == cached_icon.string());
+
+  {
+    auto db = Database::open(paths.db_path()).value();
+    fs::path app_f = paths.default_appimages_dir / "IconSync.AppImage";
+    fs::create_directories(paths.default_appimages_dir);
+    write_synthetic_elf64(app_f, {65, 73, 2}, "DWARFS01iconsync", std::nullopt);
+    IntegrateOptions iopts;
+    iopts.in_place = true;
+    auto rec = integrate_appimage(paths, db, app_f, iopts).value();
+    LaunchProfile lp;
+    lp.app_id = rec.id;
+    lp.autostart = true;
+    EXPECT(db.upsert_launch_profile(lp).has_value());
+    EXPECT(set_app_autostart(paths, rec, true, 0).has_value());
+    fs::path custom_png = tmp.path / "newicon.png";
+    auto png = make_minimal_png(64, 64, false);
+    {
+      std::ofstream pf(custom_png, std::ios::binary);
+      pf.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+    }
+    auto updated = set_app_custom_icon(paths, db, rec.id, custom_png).value();
+    auto as_path = paths.autostart_file_for(rec.id).value();
+    std::ifstream ain(as_path);
+    std::string as_txt((std::istreambuf_iterator<char>(ain)), std::istreambuf_iterator<char>());
+    EXPECT(updated.icon_path.has_value() && as_txt.find("Icon=" + *updated.icon_path) != std::string::npos);
+
+    fs::path xdg_cache_app = paths.cache_dir.parent_path() / rec.id;
+    fs::create_directories(xdg_cache_app);
+    { std::ofstream cf(xdg_cache_app / "blob"); cf << "cachedata"; }
+    auto dirs = discover_app_data_dirs(paths, updated);
+    bool found_xdg_cache = std::any_of(dirs.begin(), dirs.end(), [&](const AppDataDir& d) {
+      return d.kind == "cache" && d.path == fs::canonical(xdg_cache_app).string();
+    });
+    EXPECT(found_xdg_cache);
+  }
 
   fs::path io_src = tmp.path / "io_src.bin";
   fs::path io_dst = tmp.path / "io_dst.bin";
@@ -2267,8 +2170,8 @@ int main() {
   Reg_v070_hardened_bwrap_rolling_zsync_fts_stats_doctor_and_daemon t25;
   Reg_v080_parser_hardening_verify_history_themes_and_completions t26;
   Reg_v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening t27;
-  Reg_v093_catalog_dedup_ranking_pagination_like_escape_and_auto_update_verified t28;
-  Reg_catalog_icons_fast_io_schema_v6_and_json_parser t29;
+  Reg_v093_hardening_and_auto_update_verified t28;
+  Reg_fast_io_schema_v7_launch_env_idempotent_actions_and_json_parser t29;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

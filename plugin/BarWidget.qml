@@ -78,7 +78,7 @@ BarWidget {
     updateCount = Store.data.updateCount
     runningCount = Store.data.runningCount
     var jobs = Store.data.activeJobs || {}
-    hasActiveJob = Object.keys(jobs).length > 0 || !!Store.data.catalogInstall
+    hasActiveJob = Object.keys(jobs).length > 0
   }
 
   readonly property color baseFg: bar && bar.barForeground ? bar.barForeground : Commons.Color.foreground

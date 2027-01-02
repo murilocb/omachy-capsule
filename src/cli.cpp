@@ -146,30 +146,6 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   const bool json = out_json_mode;
 
   // `pick-file` and `preview` do not require opening the DB
-  if (cmd == "catalog-icons") {
-    std::vector<std::string> rels;
-    for (size_t i = 1; i < args.size(); ++i) rels.push_back(args[i]);
-    NetCancelSignalGuard sig_guard;
-    auto fetched = fetch_catalog_icons(paths, rels, [&](const std::string& rel, const std::string& path_str) {
-      if (json) {
-        Json ev = Json::object();
-        ev["event"] = "icon";
-        ev["rel"] = rel;
-        ev["path"] = path_str;
-        std::cout << ev.dump() << std::endl;
-      }
-    });
-    if (!fetched) return std::unexpected(fetched.error());
-    if (json) {
-      Json o = Json::object();
-      for (const auto& [k, v] : *fetched) o[k] = v;
-      print_json_ok(o);
-    } else {
-      for (const auto& [k, v] : *fetched) std::cout << k << " -> " << v << "\n";
-    }
-    return {};
-  }
-
   if (cmd == "pick-file") {
     std::string kind = "appimage";
     for (size_t i = 1; i < args.size(); ++i) {
@@ -284,63 +260,6 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   if (!db_res) return std::unexpected(db_res.error());
   Database& db = *db_res;
 
-  if (cmd == "search") {
-    std::string query;
-    std::optional<std::string> category;
-    size_t limit = 20;
-    size_t offset = 0;
-    bool refresh = false;
-    for (size_t i = 1; i < args.size(); ++i) {
-      if (args[i] == "--refresh") refresh = true;
-      else if (args[i] == "--category") {
-        auto v = need_val(args, i, args[i]);
-        if (!v) return std::unexpected(v.error());
-        if (!trim_ascii(*v).empty()) category = trim_ascii(*v);
-      } else if (args[i] == "--limit") {
-        auto v = need_val(args, i, args[i]);
-        if (!v) return std::unexpected(v.error());
-        uint64_t n = 0;
-        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
-        if (res.ec != std::errc{} || res.ptr != v->data() + v->size() || n == 0) {
-          return std::unexpected("invalid --limit value: " + *v);
-        }
-        limit = static_cast<size_t>(std::min<uint64_t>(n, 100));
-      } else if (args[i] == "--offset") {
-        auto v = need_val(args, i, args[i]);
-        if (!v) return std::unexpected(v.error());
-        uint64_t n = 0;
-        auto res = std::from_chars(v->data(), v->data() + v->size(), n);
-        if (res.ec != std::errc{} || res.ptr != v->data() + v->size()) {
-          return std::unexpected("invalid --offset value: " + *v);
-        }
-        offset = static_cast<size_t>(std::min<uint64_t>(n, 10000));
-      } else {
-        if (!query.empty()) query += ' ';
-        query += args[i];
-      }
-    }
-    auto entries = search_catalog(
-        paths, query, limit, refresh, &db,
-        category ? std::optional<std::string_view>(*category) : std::nullopt,
-        offset);
-    if (!entries) return std::unexpected(entries.error());
-    if (json) {
-      Json arr = Json::array();
-      for (const auto& e : *entries) arr.push_back(e.to_json());
-      print_json_ok(arr);
-    } else if (entries->empty()) {
-      std::cout << "No matching AppImages found in AppImageHub.\n";
-    } else {
-      for (const auto& e : *entries) {
-        std::printf("%-26s %-34s %s\n",
-                    e.name.c_str(),
-                    (e.kind + ":" + e.repo).c_str(),
-                    e.description.c_str());
-      }
-    }
-    return {};
-  }
-
   if (cmd == "list") {
     bool all = false, summary = false;
     for (size_t i = 1; i < args.size(); ++i) {
@@ -356,13 +275,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     auto running_map = find_running_for_apps(*apps);
 
     Json payload = Json::object();
-    if (json && summary) {
-      auto storage = compute_storage_stats(paths, *apps);
-      payload["apps_total_bytes"] = storage.apps_total_bytes;
-      payload["backups_count"] = static_cast<uint64_t>(storage.backups_count);
-      payload["backups_total_bytes"] = storage.backups_total_bytes;
-      payload["last_checked_at"] = Json::from_optional(db.latest_checked_at());
-    }
+    uint64_t apps_total_bytes = 0;
     Json arr = Json::array();
     std::vector<AppView> views;
     for (auto& app : *apps) {
@@ -373,12 +286,18 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       LaunchProfile prof{.app_id = app.id};
       if (auto pit = all_profiles->find(app.id); pit != all_profiles->end()) prof = pit->second;
       AppView v = db.build_app_view(std::move(app), std::move(pids), std::move(src), std::move(prof));
+      apps_total_bytes += v.app.size_bytes;
       if (json) arr.push_back(v.to_json());
       else views.push_back(std::move(v));
     }
 
     if (json) {
       if (summary) {
+        auto backups = compute_backup_stats(paths);
+        payload["apps_total_bytes"] = apps_total_bytes;
+        payload["backups_count"] = static_cast<uint64_t>(backups.backups_count);
+        payload["backups_total_bytes"] = backups.backups_total_bytes;
+        payload["last_checked_at"] = Json::from_optional(db.latest_checked_at());
         payload["items"] = std::move(arr);
         print_json_ok(payload);
       } else print_json_ok(arr);
@@ -743,12 +662,16 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     if (all) {
       auto apps = db.list_apps(false);
       if (!apps) return std::unexpected(apps.error());
-      for (auto& a : *apps) {
-        auto v = db.build_app_view(a, {});
-        if (v && v->update_available && !v->version_differs &&
-            !(v->update_source && v->update_source->pinned)) {
-          targets.push_back(v->app.id);
-        }
+      auto sources = db.get_all_update_sources();
+      if (!sources) return std::unexpected(sources.error());
+      for (const auto& a : *apps) {
+        auto sit = sources->find(a.id);
+        if (sit == sources->end() || sit->second.pinned || !sit->second.available_version) continue;
+        std::optional<std::string_view> tp =
+            sit->second.tag_prefix ? std::optional<std::string_view>(*sit->second.tag_prefix) : std::nullopt;
+        auto st = evaluate_update_status(a.version, a.sha256, sit->second.available_version,
+                                         sit->second.available_digest, tp);
+        if (st.available && !st.version_differs) targets.push_back(a.id);
       }
     } else if (target) {
       targets.push_back(*target);

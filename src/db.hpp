@@ -48,17 +48,6 @@ struct AppRecord {
   Json to_json() const;
 };
 
-struct CatalogRow {
-  std::string name;
-  std::string description;
-  std::string categories;
-  std::optional<std::string> github;
-  std::optional<std::string> download_url;
-  std::optional<std::string> homepage;
-  std::optional<std::string> icon;
-  std::string install_target;
-};
-
 struct UpdateSource {
   std::string app_id;
   std::string kind = "github";
@@ -184,15 +173,6 @@ public:
   std::expected<void, std::string> set_file_mtime(std::string_view id, int64_t mtime);
   std::expected<void, std::string> record_launch(std::string_view id);
   std::expected<void, std::string> clear_backup_metadata(std::string_view id);
-
-  std::expected<void, std::string> replace_catalog_entries(const std::vector<CatalogRow>& rows,
-                                                           int64_t synced_mtime);
-  int64_t catalog_synced_mtime() const;
-  std::expected<std::vector<CatalogRow>, std::string> search_catalog_index(
-      std::string_view query,
-      size_t limit,
-      std::optional<std::string_view> category = std::nullopt,
-      size_t offset = 0) const;
 
   std::expected<bool, std::string> integrity_check() const;
 

@@ -27,8 +27,6 @@ var data = {
   checking: false,
   syncing: false,
   verifySummary: null,
-  catalogInstall: null,
-  unverifiedInstallSpec: "",
   // Map appId -> { stage, percent, downloaded, total, usedDelta, message }
   activeJobs: {},
   settings: {
@@ -115,7 +113,6 @@ function resetTransientState() {
   if (data.cliBuilding) { data.cliBuilding = false; changed = true }
   if (data.checking) { data.checking = false; changed = true }
   if (data.syncing) { data.syncing = false; changed = true }
-  if (data.catalogInstall) { data.catalogInstall = null; changed = true }
   if (Object.keys(data.activeJobs || {}).length > 0) { data.activeJobs = {}; changed = true }
   if (changed) notify()
 }
@@ -201,19 +198,6 @@ function setStatusMeta(meta, deferNotify) {
 function setVerifySummary(summary) {
   data.verifySummary = summary || null
   notify()
-}
-
-function setCatalogInstall(job) {
-  data.catalogInstall = job || null
-  notify()
-}
-
-function setUnverifiedInstallSpec(spec) {
-  var next = String(spec || "")
-  if (data.unverifiedInstallSpec !== next) {
-    data.unverifiedInstallSpec = next
-    notify()
-  }
 }
 
 function isStrongVerification(v) {
@@ -380,7 +364,8 @@ function canPreview(raw) {
   if (!/^https?:\/\//i.test(input)) return input.length > 0
   if (/\.(appimage|zsync)(?:[?#]|$)/i.test(input)) return false
   if (/\/releases\/download(?:\/|$)/i.test(input)) return false
-  return /^https:\/\/((?:www\.)?github\.com|gitlab\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+(?:\/(?:-\/)?releases(?:\/(?:latest|tag\/[^/?#]+))?)?\/?(?:[?#].*)?$/i.test(input)
+  if (/^https:\/\/(?:www\.)?gitlab\.com\/[\w.-]+(?:\/[\w.-]+){1,7}(?:\/-\/releases(?:\/[^/?#]+)?)?\/?(?:[?#].*)?$/i.test(input)) return true
+  return /^https:\/\/(?:(?:www\.)?github\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+(?:\/releases(?:\/(?:latest|tag\/[^/?#]+))?)?\/?(?:[?#].*)?$/i.test(input)
 }
 
 function formatEnvMap(envObj) {

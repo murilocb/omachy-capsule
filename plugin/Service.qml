@@ -32,11 +32,6 @@ Item {
   property string updateBatchError: ""
   property string actionBatchError: ""
   property bool checkWasAuto: false
-  property string catalogInstallSpec: ""
-  property string catalogInstallName: ""
-  property bool catalogInstallCancelled: false
-  property string catalogInstallStdout: ""
-  property string catalogInstallStderrTail: ""
   property var shell: null
   property var manifest: null
   onManifestChanged: {
@@ -284,34 +279,6 @@ Item {
   function openUrl(url) {
     var u = String(url || "").trim()
     if (/^https:\/\//i.test(u)) Quickshell.execDetached(["xdg-open", u])
-  }
-
-  function installFromCatalog(spec, appName) {
-    if (!ready || !spec || catalogInstallProc.running) return
-    catalogInstallSpec = String(spec)
-    catalogInstallName = String(appName || spec)
-    catalogInstallCancelled = false
-    catalogInstallStdout = ""
-    catalogInstallStderrTail = ""
-    if (typeof Store.setCatalogInstall === "function") {
-      Store.setCatalogInstall({
-        spec: catalogInstallSpec,
-        name: catalogInstallName,
-        stage: "resolving",
-        percent: 0,
-        speedBps: 0,
-        etaSeconds: -1,
-        message: ""
-      })
-    }
-    catalogInstallProc.command = [capsuleBin, "--json", "integrate", catalogInstallSpec]
-    catalogInstallProc.running = true
-  }
-
-  function cancelCatalogInstall() {
-    if (!catalogInstallProc.running) return
-    catalogInstallCancelled = true
-    catalogInstallProc.running = false
   }
 
   function quitApp(appId, appName) {
@@ -954,66 +921,6 @@ Item {
     }
   }
 
-  Process {
-    id: catalogInstallProc
-    stderr: SplitParser {
-      onRead: function(line) {
-        var t = String(line || "").trim()
-        if (t) root.catalogInstallStderrTail = t
-      }
-    }
-    stdout: SplitParser {
-      onRead: function(line) {
-        root.catalogInstallStdout += line + "\n"
-        var trimmed = line.trim()
-        if (!trimmed || trimmed[0] !== "{") return
-        try {
-          var ev = JSON.parse(trimmed)
-          if (ev.event === "stage" || ev.event === "progress") {
-            if (typeof Store.setCatalogInstall === "function") {
-              Store.setCatalogInstall({
-                spec: root.catalogInstallSpec,
-                name: root.catalogInstallName,
-                stage: ev.stage || "downloading",
-                percent: ev.percent !== undefined && ev.percent !== null ? ev.percent : 0,
-                speedBps: ev.speed_bps || 0,
-                etaSeconds: ev.eta_seconds !== undefined && ev.eta_seconds !== null ? ev.eta_seconds : -1,
-                message: ev.message || ""
-              })
-            }
-          }
-        } catch (e) {}
-      }
-    }
-    onExited: function(code) {
-      var spec = root.catalogInstallSpec
-      var appName = root.catalogInstallName
-      var wasCancelled = root.catalogInstallCancelled
-      var env = Store.parseEnvelope(root.catalogInstallStdout)
-      var stderrTail = root.catalogInstallStderrTail
-      root.catalogInstallSpec = ""
-      root.catalogInstallName = ""
-      root.catalogInstallCancelled = false
-      root.catalogInstallStdout = ""
-      root.catalogInstallStderrTail = ""
-      if (typeof Store.setCatalogInstall === "function") Store.setCatalogInstall(null)
-      if (wasCancelled) {
-        Store.setNotice(strings.t("service.installCancelled").arg(appName))
-      } else if (code === 0 && env.ok) {
-        if (typeof Store.setVerifySummary === "function") Store.setVerifySummary(null)
-        var installedName = env.data && env.data.name ? String(env.data.name) : appName
-        Store.setNotice(strings.t("service.integrated").arg(installedName))
-      } else {
-        var errMsg = env.error || stderrTail || strings.t("service.failed")
-        Store.setError(errMsg)
-        if (/unverified|checksum/i.test(errMsg) && spec && typeof Store.setUnverifiedInstallSpec === "function") {
-          Store.setUnverifiedInstallSpec(spec)
-        }
-      }
-      root.refreshList()
-    }
-  }
-
   Timer {
     id: watcherRetry
     interval: 3000
@@ -1085,7 +992,6 @@ Item {
     actionBatchError = ""
     updateBatchError = ""
     actionProc.running = false
-    catalogInstallProc.running = false
     resetTransient()
     Store.unregisterService(root)
   }

@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
-#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -25,6 +24,13 @@ struct SquashfsDirEntry {
 /// metadata blocks needed for queried paths (O(depth), zero full-tree extraction).
 class SquashfsReader {
 public:
+  SquashfsReader() = default;
+  ~SquashfsReader();
+  SquashfsReader(const SquashfsReader&) = delete;
+  SquashfsReader& operator=(const SquashfsReader&) = delete;
+  SquashfsReader(SquashfsReader&& other) noexcept;
+  SquashfsReader& operator=(SquashfsReader&& other) noexcept;
+
   static std::expected<SquashfsReader, std::string> open(const fs::path& path,
                                                          uint64_t payload_offset);
 
@@ -59,24 +65,26 @@ private:
     size_t offset = 0;
   };
 
-  std::expected<void, std::string> read_raw_at(uint64_t abs_off, uint8_t* dst, size_t len);
+  std::expected<void, std::string> read_raw_at(uint64_t abs_off, uint8_t* dst, size_t len) const;
   std::expected<const MetaBlock*, std::string> load_meta_block(uint64_t table_base,
                                                                uint64_t block_rel);
   std::expected<void, std::string> read_meta(MetaCursor& cur, uint8_t* dst, size_t len);
   std::expected<std::vector<uint8_t>, std::string> decompress(const uint8_t* src,
                                                               size_t src_len,
-                                                              size_t max_out) const;
+                                                              size_t max_out);
 
-  std::expected<std::vector<SquashfsDirEntry>, std::string> list_dir_inode(uint64_t inode_ref);
+  std::expected<const std::vector<SquashfsDirEntry>*, std::string> list_dir_inode_cached(uint64_t inode_ref);
   std::expected<uint64_t, std::string> resolve_path(std::string_view abs_path, int depth);
   std::expected<std::vector<uint8_t>, std::string> read_file_inode(uint64_t inode_ref,
                                                                    size_t max_bytes);
 
-  std::ifstream file_;
+  int fd_ = -1;
+  void* zstd_dctx_ = nullptr;
   uint64_t file_size_ = 0;
   uint64_t base_offset_ = 0;
   Superblock sb_{};
   std::unordered_map<uint64_t, MetaBlock> meta_cache_;
+  std::unordered_map<uint64_t, std::vector<SquashfsDirEntry>> dir_cache_;
 };
 
 std::expected<std::string, std::string> resolve_internal_symlink(std::string_view link_path,
