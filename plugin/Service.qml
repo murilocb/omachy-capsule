@@ -953,9 +953,15 @@ Item {
             if (ev.event === "watching") {
               watcherRetry.interval = 3000
               if (Store.data.error === strings.t("service.watchFailed")) Store.clearMessages()
+              root.reportErrors(ev)
+              root.refreshList()
+            } else {
+              var hasErr = root.reportErrors(ev)
+              var changed = (ev.added && ev.added.length > 0) ||
+                            (ev.updated && ev.updated.length > 0) ||
+                            (ev.missing && ev.missing.length > 0)
+              if (changed || hasErr) root.refreshList()
             }
-            root.reportErrors(ev)
-            root.refreshList()
           }
         } catch (e) {}
       }

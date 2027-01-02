@@ -31,6 +31,7 @@ jobs:
           for f in plugin/i18n/*.json; do
             jq empty "$f"
           done
+          diff -u <(jq -r 'keys[]' plugin/i18n/en.json | sort) <(jq -r 'keys[]' plugin/i18n/pt-BR.json | sort)
 
       - name: Build and test with ASan + UBSan
         run: |

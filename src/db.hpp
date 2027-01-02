@@ -122,7 +122,7 @@ struct Settings {
   bool keep_backup = true;
   bool watch_folder = true;
   bool notify_updates = true;
-  bool auto_update_verified = false;
+  bool auto_update_verified = true;
 
   static Settings defaults(const Paths& paths);
   fs::path resolved_appimages_dir(const Paths& paths) const;

@@ -56,6 +56,10 @@ struct SyncReport {
   Json to_json() const;
 };
 
+bool run_cmd_checked(
+    const std::vector<std::string>& argv,
+    int timeout_secs = 20,
+    const std::optional<std::pair<std::string, std::string>>& extra_env = std::nullopt);
 std::expected<void, std::string> atomic_write_bytes(const fs::path& dest,
                                                     std::span<const uint8_t> data,
                                                     uint32_t mode, bool replace = true);
@@ -71,7 +75,8 @@ std::expected<void, std::string> atomic_promote_file(
     const fs::path& dest,
     uint32_t mode,
     const std::function<std::expected<void, std::string>()>& before_replace,
-    bool replace = true);
+    bool replace = true,
+    std::string* out_sha256 = nullptr);
 
 std::expected<void, std::string> check_app_destination(Database& db, const AppRecord& app,
                                                        bool check_desktop = true);

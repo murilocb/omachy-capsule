@@ -1847,14 +1847,14 @@ TEST_CASE(v093_hardening_and_auto_update_verified) {
   auto db = Database::open(paths.db_path()).value();
 
   auto def_s = db.get_settings(paths).value();
-  EXPECT(!def_s.auto_update_verified);
-  EXPECT(def_s.to_json().get_bool("auto_update_verified").value_or(true) == false);
+  EXPECT(def_s.auto_update_verified);
+  EXPECT(def_s.to_json().get_bool("auto_update_verified").value_or(false) == true);
 
   bool jmode = false;
-  EXPECT(run_cli({"--json", "settings", "--auto-update-verified", "true"}, paths, jmode).has_value());
+  EXPECT(run_cli({"--json", "settings", "--auto-update-verified", "false"}, paths, jmode).has_value());
   auto saved_s = db.get_settings(paths).value();
-  EXPECT(saved_s.auto_update_verified);
-  EXPECT(saved_s.to_json().get_bool("auto_update_verified").value_or(false) == true);
+  EXPECT(!saved_s.auto_update_verified);
+  EXPECT(saved_s.to_json().get_bool("auto_update_verified").value_or(true) == false);
 
   EXPECT(is_strong_verification("sha256"));
   EXPECT(is_strong_verification("sha256sums"));
@@ -2138,6 +2138,197 @@ TEST_CASE(fast_io_schema_v7_launch_env_idempotent_actions_and_json_parser) {
   EXPECT(!Json::parse("\"unterminated").has_value());
 }
 
+TEST_CASE(audit_semver_gitlab_http_elf_zsync_and_zerocopy) {
+  auto gl_sub = parse_repo_input("https://gitlab.com/group/sub/project");
+  EXPECT(gl_sub && gl_sub->kind == "gitlab" && gl_sub->repo == "group/sub/project");
+  auto gl_rel = parse_repo_input("https://www.gitlab.com/group/sub/project/-/releases/v1.0");
+  EXPECT(gl_rel && gl_rel->kind == "gitlab" && gl_rel->repo == "group/sub/project");
+  auto gl_git = parse_repo_input("https://gitlab.com/group/sub/project.git");
+  EXPECT(gl_git && gl_git->kind == "gitlab" && gl_git->repo == "group/sub/project");
+  EXPECT(!parse_repo_input("https://gitlab.com/group/sub/project/-/releases/v1.0/downloads/demo.AppImage").has_value());
+
+  EXPECT(compare_versions("1.2.0-rc.1", "1.2.0") == VersionChange::Newer);
+  EXPECT(compare_versions("1.2.0", "1.2.0-rc.1") == VersionChange::Older);
+  EXPECT(compare_versions("1.2.0-alpha.2", "1.2.0-alpha.10") == VersionChange::Newer);
+  EXPECT(compare_versions("1.2.0-rc2", "1.2.0-rc10") == VersionChange::Newer);
+  EXPECT(compare_versions("1.2.0-alpha", "1.2.0-alpha.1") == VersionChange::Newer);
+  EXPECT(compare_versions("1.2.0-1", "1.2.0-alpha") == VersionChange::Newer);
+  EXPECT(compare_versions("1.2.0+build1", "1.2.0+build2") == VersionChange::Same);
+  EXPECT(compare_versions("1.2.0", "1.2.1-beta.1") == VersionChange::Newer);
+  EXPECT(compare_versions("nightly", "1.2.0") == VersionChange::Different);
+
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  EXPECT(paths.ensure_dirs().has_value());
+
+  {
+    fs::path stripped = tmp.path / "stripped-ptload.AppImage";
+    std::vector<uint8_t> img(120, 0);
+    img[0] = 0x7F; img[1] = 'E'; img[2] = 'L'; img[3] = 'F';
+    img[4] = 2; img[5] = 1;
+    img[8] = 0x41; img[9] = 0x49; img[10] = 0x02;
+    img[18] = 62;
+    img[32] = 64;
+    img[54] = 56;
+    img[56] = 1;
+    img[64] = 1;
+    img[64 + 8] = 0;
+    img[64 + 32] = 120;
+    const char* magic = "DWARFS\x02\x03payload";
+    img.insert(img.end(), magic, magic + 15);
+    {
+      std::ofstream out(stripped, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+    }
+    auto insp = inspect_appimage(stripped).value();
+    EXPECT(insp.format == AppImageFormat::Type2Dwarfs);
+    EXPECT(insp.payload_offset.has_value() && *insp.payload_offset == 120u);
+
+    fs::path padded = tmp.path / "padded-sqfs.AppImage";
+    std::vector<uint8_t> pimg(256, 0);
+    pimg[0] = 0x7F; pimg[1] = 'E'; pimg[2] = 'L'; pimg[3] = 'F';
+    pimg[4] = 2; pimg[5] = 1;
+    pimg[8] = 0x41; pimg[9] = 0x49; pimg[10] = 0x02;
+    pimg[18] = 62;
+    std::vector<uint8_t> sb(96, 0);
+    std::memcpy(sb.data(), "hsqs", 4);
+    sb[4] = 5;
+    sb[12] = 0x00; sb[13] = 0x10;
+    sb[28] = 4; sb[30] = 0;
+    pimg.insert(pimg.end(), sb.begin(), sb.end());
+    {
+      std::ofstream out(padded, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(pimg.data()), static_cast<std::streamsize>(pimg.size()));
+    }
+    auto pinsp = inspect_appimage(padded).value();
+    EXPECT(pinsp.format == AppImageFormat::Type2Squashfs);
+    EXPECT(pinsp.payload_offset.has_value() && *pinsp.payload_offset == 256u);
+  }
+
+  {
+    auto db = Database::open(paths.db_path()).value();
+    fs::path dl_dir = tmp.path / "Downloads";
+    fs::create_directories(dl_dir);
+    fs::path src_move = dl_dir / "ZeroCopyMove.AppImage";
+    write_synthetic_elf64(src_move, {65, 73, 2}, "DWARFS01zerocopy", std::nullopt);
+    struct stat st_before{};
+    EXPECT(::stat(src_move.c_str(), &st_before) == 0);
+    IntegrateOptions mopts;
+    auto mrec = integrate_appimage(paths, db, src_move, mopts).value();
+    EXPECT(!fs::exists(src_move) && fs::exists(mrec.file_path));
+    struct stat st_after{};
+    EXPECT(::stat(mrec.file_path.c_str(), &st_after) == 0);
+    EXPECT(st_before.st_ino == st_after.st_ino);
+    EXPECT(mrec.sha256.has_value() && *mrec.sha256 == sha256_file(mrec.file_path).value());
+
+    fs::path src_copy = dl_dir / "SinglePassCopy.AppImage";
+    write_synthetic_elf64(src_copy, {65, 73, 2}, "DWARFS01singlepass", std::nullopt);
+    IntegrateOptions copts;
+    copts.copy_instead_of_move = true;
+    auto crec = integrate_appimage(paths, db, src_copy, copts).value();
+    EXPECT(fs::exists(src_copy) && fs::exists(crec.file_path));
+    EXPECT(crec.sha256.has_value() && *crec.sha256 == sha256_file(crec.file_path).value());
+
+    LaunchProfile lp;
+    lp.app_id = mrec.id;
+    lp.autostart = true;
+    EXPECT(db.upsert_launch_profile(lp).has_value());
+    EXPECT(set_app_autostart(paths, mrec, true, 0).has_value());
+    fs::path old_svg = paths.icons_dir() / (mrec.id + ".svg");
+    {
+      std::ofstream sf(old_svg);
+      sf << "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"16\" height=\"16\"/></svg>";
+    }
+    fs::path bkp_file = paths.backups_dir() / (mrec.id + ".prev.AppImage");
+    fs::copy_file(mrec.file_path, bkp_file);
+    mrec.icon_path = old_svg.string();
+    mrec.backup_path = bkp_file.string();
+    mrec.backup_version = "0.9.0";
+    mrec.backup_sha256 = sha256_file(bkp_file).value();
+    EXPECT(db.upsert_app(mrec).has_value());
+    auto rb = rollback_app(paths, db, mrec.id).value();
+    EXPECT(rb.version.has_value() && *rb.version == "0.9.0");
+    auto as_path = paths.autostart_file_for(mrec.id).value();
+    EXPECT(fs::is_regular_file(as_path));
+  }
+
+  {
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT(srv_fd >= 0);
+    int opt = 1;
+    ::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    EXPECT(::bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    EXPECT(::listen(srv_fd, 8) == 0);
+    socklen_t alen = sizeof(addr);
+    EXPECT(::getsockname(srv_fd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    uint16_t port = ntohs(addr.sin_port);
+
+    std::string full_payload(4096, 'Z');
+    for (size_t i = 0; i < full_payload.size(); ++i) {
+      full_payload[i] = static_cast<char>('A' + (i % 26));
+    }
+    std::string expected_sha = sha256_bytes(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(full_payload.data()), full_payload.size()));
+
+    std::thread server([&]() {
+      int hit_429 = 0;
+      int hit_416 = 0;
+      for (int req_n = 0; req_n < 5; ++req_n) {
+        int cfd = ::accept(srv_fd, nullptr, nullptr);
+        if (cfd < 0) break;
+        char rbuf[4096];
+        ssize_t rn = ::read(cfd, rbuf, sizeof(rbuf) - 1);
+        std::string req = rn > 0 ? std::string(rbuf, static_cast<size_t>(rn)) : std::string();
+        std::string resp;
+        if (req.find("GET /retry429 ") != std::string::npos) {
+          if (hit_429++ == 0) {
+            resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+          } else {
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+          }
+          [[maybe_unused]] ssize_t w1 = ::write(cfd, resp.data(), resp.size());
+        } else if (req.find("GET /resume416 ") != std::string::npos) {
+          if (hit_416 == 0) {
+            ++hit_416;
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(full_payload.size()) +
+                   "\r\nConnection: close\r\n\r\n" + full_payload.substr(0, 512);
+            [[maybe_unused]] ssize_t w2 = ::write(cfd, resp.data(), resp.size());
+          } else if (hit_416 == 1 && req.find("Range:") != std::string::npos) {
+            ++hit_416;
+            resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            [[maybe_unused]] ssize_t w3 = ::write(cfd, resp.data(), resp.size());
+          } else {
+            ++hit_416;
+            resp = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(full_payload.size()) +
+                   "\r\nConnection: close\r\n\r\n" + full_payload;
+            [[maybe_unused]] ssize_t w4 = ::write(cfd, resp.data(), resp.size());
+          }
+        }
+        ::close(cfd);
+      }
+      ::close(srv_fd);
+    });
+
+    HttpClient client(true);
+    std::string base = "http://127.0.0.1:" + std::to_string(port);
+    auto r429 = client.get_bytes(base + "/retry429", std::nullopt, std::nullopt, std::nullopt, 1024);
+    EXPECT(r429.has_value());
+    EXPECT(std::string(r429->body.begin(), r429->body.end()) == "ok");
+
+    fs::path dl_out = tmp.path / "resume416.bin";
+    auto r416 = client.download_to_file(base + "/resume416", dl_out, 1024 * 1024, nullptr, kHashSha256);
+    EXPECT(r416.has_value());
+    EXPECT(r416->bytes == full_payload.size());
+    EXPECT(r416->sha256 == expected_sha);
+
+    server.join();
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2172,6 +2363,7 @@ int main() {
   Reg_v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening t27;
   Reg_v093_hardening_and_auto_update_verified t28;
   Reg_fast_io_schema_v7_launch_env_idempotent_actions_and_json_parser t29;
+  Reg_audit_semver_gitlab_http_elf_zsync_and_zerocopy t30;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

@@ -178,7 +178,26 @@ struct HeaderState {
   std::optional<uint64_t> content_length;
   std::optional<std::string> ratelimit_remaining;
   std::optional<int64_t> ratelimit_reset;
+  std::optional<int64_t> retry_after_sec;
 };
+
+bool is_retryable_http_status(long status, const HeaderState& headers) {
+  if (is_transient_http_status(status)) return true;
+  if (status == 429) {
+    if (headers.ratelimit_remaining && *headers.ratelimit_remaining == "0") return false;
+    if (headers.retry_after_sec && *headers.retry_after_sec > 10) return false;
+    return true;
+  }
+  return false;
+}
+
+int retry_delay_ms(long status, const HeaderState& headers, int default_ms) {
+  if (status == 429 && headers.retry_after_sec) {
+    int64_t ms = std::clamp<int64_t>(*headers.retry_after_sec * 1000, 500, 10000);
+    return static_cast<int>(ms);
+  }
+  return default_ms;
+}
 
 size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
   size_t total = size * nitems;
@@ -200,6 +219,11 @@ size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
     } else if (key == "x-ratelimit-reset" && !val.empty()) {
       try {
         st->ratelimit_reset = std::stoll(val);
+      } catch (...) {}
+    } else if (key == "retry-after" && !val.empty()) {
+      try {
+        int64_t ra = std::stoll(val);
+        if (ra >= 0) st->retry_after_sec = ra;
       } catch (...) {}
     }
   }
@@ -588,8 +612,10 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
       if (metadata_only && wst.exceeded && res == CURLE_WRITE_ERROR) res = CURLE_OK;
       curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
       if (attempt < 2 && ((res != CURLE_OK && is_transient_curl_error(res)) ||
-                          (res == CURLE_OK && is_transient_http_status(status)))) {
-        if (!sleep_backoff_ms(attempt == 0 ? 400 : 1200)) return std::unexpected("cancelled by user");
+                          (res == CURLE_OK && is_retryable_http_status(status, headers)))) {
+        if (!sleep_backoff_ms(retry_delay_ms(status, headers, attempt == 0 ? 400 : 1200))) {
+          return std::unexpected("cancelled by user");
+        }
         continue;
       }
       break;
@@ -620,7 +646,7 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
     }
     if (status < 200 || status >= 300) {
       if ((status == 403 || status == 429) && headers.ratelimit_remaining && *headers.ratelimit_remaining == "0") {
-        bool is_github = (get_url_host(current.normalized) == "api.github.com");
+        bool is_github = (to_lower_ascii(get_url_host(current.normalized)) == "api.github.com");
         std::string msg = is_github ? "GitHub API rate limit reached" : "API rate limit reached";
         std::string detail;
         if (headers.ratelimit_reset) {
@@ -708,8 +734,10 @@ HttpClient::get_range(std::string_view raw_url,
       }
       curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
       if (attempt < 2 && ((res != CURLE_OK && is_transient_curl_error(res)) ||
-                          (res == CURLE_OK && is_transient_http_status(status)))) {
-        if (!sleep_backoff_ms(attempt == 0 ? 400 : 1200)) return std::unexpected("cancelled by user");
+                          (res == CURLE_OK && is_retryable_http_status(status, headers)))) {
+        if (!sleep_backoff_ms(retry_delay_ms(status, headers, attempt == 0 ? 400 : 1200))) {
+          return std::unexpected("cancelled by user");
+        }
         continue;
       }
       break;
@@ -805,6 +833,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
     std::optional<std::string> resume_validator;
     std::optional<std::string> final_etag;
     bool redirected = false;
+    bool restarted_from_416 = false;
     std::optional<std::string> redirect_loc;
 
     for (int attempt = 0; attempt < 4; ++attempt) {
@@ -915,9 +944,22 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
       if (wst.exceeded) return std::unexpected("download exceeded maximum byte limit");
       if (wst.io_err || !out) return std::unexpected("disk write error during download");
 
+      if (res == CURLE_OK && resuming && status == 416 && !restarted_from_416 && attempt < 3) {
+        restarted_from_416 = true;
+        written_total = 0;
+        total_expected = 0;
+        resume_validator.reset();
+        final_etag.reset();
+        if (!ctx.reset(need_256, need_1, need_512)) {
+          return std::unexpected("failed to reset download digest state");
+        }
+        continue;
+      }
+
       if (attempt < 3 && ((res != CURLE_OK && is_transient_curl_error(res)) ||
-                          (res == CURLE_OK && is_transient_http_status(status)))) {
-        if (!sleep_backoff_ms(attempt == 0 ? 500 : (attempt == 1 ? 1500 : 3000))) {
+                          (res == CURLE_OK && is_retryable_http_status(status, headers)))) {
+        int base_ms = attempt == 0 ? 500 : (attempt == 1 ? 1500 : 3000);
+        if (!sleep_backoff_ms(retry_delay_ms(status, headers, base_ms))) {
           return std::unexpected("cancelled by user");
         }
         continue;

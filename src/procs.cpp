@@ -22,13 +22,25 @@ struct FuseMount {
   fs::path mount_point;
 };
 
-std::string unescape_mount_spaces(std::string s) {
-  size_t pos = 0;
-  while ((pos = s.find("\\040", pos)) != std::string::npos) {
-    s.replace(pos, 4, " ");
-    ++pos;
+std::string unescape_mount_field(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    if (s[i] == '\\' && i + 3 < s.size() &&
+        s[i + 1] >= '0' && s[i + 1] <= '3' &&
+        s[i + 2] >= '0' && s[i + 2] <= '7' &&
+        s[i + 3] >= '0' && s[i + 3] <= '7') {
+      unsigned val = static_cast<unsigned>((s[i + 1] - '0') * 64 +
+                                           (s[i + 2] - '0') * 8 +
+                                           (s[i + 3] - '0'));
+      out.push_back(static_cast<char>(val));
+      i += 4;
+    } else {
+      out.push_back(s[i]);
+      ++i;
+    }
   }
-  return s;
+  return out;
 }
 
 std::vector<FuseMount> read_fuse_mounts() {
@@ -41,8 +53,8 @@ std::vector<FuseMount> read_fuse_mounts() {
     std::string source, target, fstype;
     if (!(iss >> source >> target >> fstype)) continue;
     if (!fstype.starts_with("fuse")) continue;
-    source = unescape_mount_spaces(std::move(source));
-    target = unescape_mount_spaces(std::move(target));
+    source = unescape_mount_field(source);
+    target = unescape_mount_field(target);
     std::string base = fs::path(source).filename().string();
     if (target.find("/.mount_") != std::string::npos ||
         to_lower_ascii(base).ends_with(".appimage") ||

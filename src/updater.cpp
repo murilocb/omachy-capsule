@@ -211,6 +211,172 @@ std::vector<GhLikeRelease> parse_gh_releases(const Json& j) {
   return out;
 }
 
+std::vector<std::string_view> electron_yml_names_for_arch(AppImageArch arch) {
+  std::vector<std::string_view> names;
+  if (arch == AppImageArch::Aarch64) names.push_back("latest-linux-arm64.yml");
+  else if (arch == AppImageArch::Arm) names.push_back("latest-linux-armv7l.yml");
+  else if (arch == AppImageArch::X86) names.push_back("latest-linux-ia32.yml");
+  names.push_back("latest-linux.yml");
+  return names;
+}
+
+std::string normalize_asset_sep(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    char c = s[i];
+    if (c == '%' && i + 2 < s.size() && s[i + 1] == '2' && s[i + 2] == '0') {
+      out.push_back('-');
+      i += 2;
+    } else if (c == ' ' || c == '_' || c == '.') {
+      out.push_back('-');
+    } else {
+      out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+  }
+  return out;
+}
+
+struct VerifiedDownload {
+  std::string download_url;
+  std::optional<std::string> digest;
+  std::string verification = "none";
+};
+
+VerifiedDownload resolve_asset_verification(
+    const HttpClient& client,
+    const ReleaseAssetCandidate& chosen,
+    const std::vector<ReleaseAssetCandidate>& all_assets,
+    AppImageArch arch,
+    std::optional<std::string_view> gitlab_token = std::nullopt) {
+  std::string chosen_low = to_lower_ascii(chosen.name);
+  std::string zsync_name_low = chosen_low + ".zsync";
+
+  auto find_sha256sums = [&]() -> std::optional<std::string> {
+    std::vector<const ReleaseAssetCandidate*> sum_assets;
+    for (const auto& a : all_assets) {
+      std::string l = to_lower_ascii(a.name);
+      if (l == chosen_low + ".sha256" || l == chosen_low + ".sha256sum") {
+        sum_assets.insert(sum_assets.begin(), &a);
+      } else if (l == "sha256sums" || l == "sha256sums.txt" || l.ends_with("sha256sums.txt")) {
+        sum_assets.push_back(&a);
+      }
+    }
+    size_t tried = 0;
+    for (const auto* a : sum_assets) {
+      if (tried++ >= 4) break;
+      auto fetched = client.get_bytes(a->url, std::nullopt, std::nullopt, std::nullopt,
+                                      512 * 1024, false, gitlab_token);
+      if (fetched && !fetched->not_modified) {
+        std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
+        if (auto found_sha = parse_sha256sums_for_file(sv, chosen.name); found_sha) {
+          return "sha256:" + *found_sha;
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  for (const auto& a : all_assets) {
+    if (to_lower_ascii(a.name) == zsync_name_low) {
+      std::optional<std::string> sha256_dig;
+      if (chosen.digest && chosen.digest->starts_with("sha256:")) {
+        std::string hex_sha = chosen.digest->substr(7);
+        if (is_valid_sha256_hex(hex_sha)) sha256_dig = "sha256:" + to_lower_ascii(hex_sha);
+      }
+      if (!sha256_dig) sha256_dig = find_sha256sums();
+      return VerifiedDownload{
+          .download_url = a.url,
+          .digest = sha256_dig,
+          .verification = sha256_dig ? "zsync+sha256" : "zsync-sha1",
+      };
+    }
+  }
+
+  if (chosen.digest && chosen.digest->starts_with("sha256:")) {
+    std::string hex_sha = chosen.digest->substr(7);
+    if (is_valid_sha256_hex(hex_sha)) {
+      return VerifiedDownload{
+          .download_url = chosen.url,
+          .digest = "sha256:" + to_lower_ascii(hex_sha),
+          .verification = "sha256",
+      };
+    }
+  }
+
+  if (auto found_sha = find_sha256sums(); found_sha) {
+    return VerifiedDownload{
+        .download_url = chosen.url,
+        .digest = std::move(*found_sha),
+        .verification = "sha256sums",
+    };
+  }
+
+  auto yml_names = electron_yml_names_for_arch(arch);
+  std::vector<const ReleaseAssetCandidate*> yml_assets;
+  for (std::string_view want : yml_names) {
+    for (const auto& a : all_assets) {
+      if (to_lower_ascii(a.name) == want) {
+        yml_assets.push_back(&a);
+        break;
+      }
+    }
+  }
+  std::string chosen_norm = normalize_asset_sep(chosen.name);
+  for (const auto* ya : yml_assets) {
+    auto fetched = client.get_bytes(ya->url, std::nullopt, std::nullopt, std::nullopt,
+                                    256 * 1024, false, gitlab_token);
+    if (!fetched || fetched->not_modified) continue;
+    std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
+    auto parsed = parse_electron_latest_yml(sv, "https://example.invalid/", chosen.name, arch);
+    if (!parsed) {
+      parsed = parse_electron_latest_yml(sv, "https://example.invalid/", std::nullopt, arch);
+    }
+    if (parsed && parsed->sha512_hex && is_valid_sha512_hex(*parsed->sha512_hex)) {
+      std::string parsed_low = to_lower_ascii(parsed->asset_name);
+      if (parsed_low == chosen_low || normalize_asset_sep(parsed->asset_name) == chosen_norm) {
+        return VerifiedDownload{
+            .download_url = chosen.url,
+            .digest = "sha512:" + to_lower_ascii(*parsed->sha512_hex),
+            .verification = "sha512",
+        };
+      }
+    }
+  }
+
+  return VerifiedDownload{.download_url = chosen.url, .digest = std::nullopt, .verification = "none"};
+}
+
+std::string infer_verification_badge(const ReleaseAssetCandidate& chosen,
+                                     const std::vector<ReleaseAssetCandidate>& all_assets,
+                                     AppImageArch arch) {
+  std::string chosen_low = to_lower_ascii(chosen.name);
+  std::string zsync_low = chosen_low + ".zsync";
+  bool has_native_sha256 = chosen.digest && chosen.digest->starts_with("sha256:") &&
+                           is_valid_sha256_hex(chosen.digest->substr(7));
+  for (const auto& a : all_assets) {
+    if (to_lower_ascii(a.name) == zsync_low) {
+      return has_native_sha256 ? "zsync+sha256" : "zsync-sha1";
+    }
+  }
+  if (has_native_sha256) return "sha256";
+  for (const auto& a : all_assets) {
+    std::string l = to_lower_ascii(a.name);
+    if (l == chosen_low + ".sha256" || l == chosen_low + ".sha256sum" ||
+        l == "sha256sums" || l == "sha256sums.txt" || l.ends_with("sha256sums.txt")) {
+      return "sha256sums";
+    }
+  }
+  auto yml_names = electron_yml_names_for_arch(arch);
+  for (const auto& a : all_assets) {
+    std::string l = to_lower_ascii(a.name);
+    for (std::string_view want : yml_names) {
+      if (l == want) return "sha512";
+    }
+  }
+  return "none";
+}
+
 std::expected<std::optional<ResolvedRelease>, std::string> resolve_gh_like(
     const HttpClient& client,
     const std::vector<GhLikeRelease>& releases,
@@ -237,104 +403,14 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gh_like(
     if (!idx) continue;
     const auto& chosen = appimages[*idx];
 
-    // 1. Companion .zsync asset (gives delta + SHA-1, plus SHA-256 cross-check when available)
-    std::string zsync_name_low = to_lower_ascii(chosen.name + ".zsync");
-    for (const auto& a : rel.assets) {
-      if (to_lower_ascii(a.name) == zsync_name_low) {
-        std::optional<std::string> sha256_dig;
-        if (chosen.digest && chosen.digest->starts_with("sha256:")) {
-          std::string hex_sha = chosen.digest->substr(7);
-          if (is_valid_sha256_hex(hex_sha)) sha256_dig = "sha256:" + to_lower_ascii(hex_sha);
-        }
-        if (!sha256_dig) {
-          std::string chosen_low = to_lower_ascii(chosen.name);
-          for (const auto& sa : rel.assets) {
-            std::string l = to_lower_ascii(sa.name);
-            if (l == chosen_low + ".sha256" || l == chosen_low + ".sha256sum" ||
-                l == "sha256sums" || l == "sha256sums.txt" || l.ends_with("sha256sums.txt")) {
-              auto fetched = client.get_bytes(sa.url, std::nullopt, std::nullopt, std::nullopt, 512 * 1024);
-              if (fetched && !fetched->not_modified) {
-                std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
-                if (auto found_sha = parse_sha256sums_for_file(sv, chosen.name); found_sha) {
-                  sha256_dig = "sha256:" + *found_sha;
-                  break;
-                }
-              }
-            }
-          }
-        }
-        return ResolvedRelease{
-            .version = rel.tag_name,
-            .asset_name = chosen.name,
-            .download_url = a.url,
-            .size = chosen.size,
-            .digest = sha256_dig,
-            .verification = sha256_dig ? "zsync+sha256" : "zsync-sha1",
-            .etag = std::move(etag),
-            .notes = rel.body,
-            .page_url = rel.html_url,
-        };
-      }
-    }
-
-    // 2. Native GitHub sha256 digest
-    if (chosen.digest && chosen.digest->starts_with("sha256:")) {
-      std::string hex_sha = chosen.digest->substr(7);
-      if (is_valid_sha256_hex(hex_sha)) {
-        return ResolvedRelease{
-            .version = rel.tag_name,
-            .asset_name = chosen.name,
-            .download_url = chosen.url,
-            .size = chosen.size,
-            .digest = "sha256:" + to_lower_ascii(hex_sha),
-            .verification = "sha256",
-            .etag = std::move(etag),
-            .notes = rel.body,
-            .page_url = rel.html_url,
-        };
-      }
-    }
-
-    // 3. Companion SHA256SUMS / *.sha256 (try exact per-asset files before generic sums)
-    std::string chosen_low = to_lower_ascii(chosen.name);
-    std::vector<const ReleaseAssetCandidate*> sum_assets;
-    for (const auto& a : rel.assets) {
-      std::string l = to_lower_ascii(a.name);
-      if (l == chosen_low + ".sha256" || l == chosen_low + ".sha256sum") {
-        sum_assets.insert(sum_assets.begin(), &a);
-      } else if (l == "sha256sums" || l == "sha256sums.txt" || l.ends_with("sha256sums.txt")) {
-        sum_assets.push_back(&a);
-      }
-    }
-    size_t tried_sums = 0;
-    for (const auto* a : sum_assets) {
-      if (tried_sums++ >= 4) break;
-      auto fetched = client.get_bytes(a->url, std::nullopt, std::nullopt, std::nullopt, 512 * 1024);
-      if (fetched && !fetched->not_modified) {
-        std::string_view sv(reinterpret_cast<const char*>(fetched->body.data()), fetched->body.size());
-        if (auto found_sha = parse_sha256sums_for_file(sv, chosen.name); found_sha) {
-          return ResolvedRelease{
-              .version = rel.tag_name,
-              .asset_name = chosen.name,
-              .download_url = chosen.url,
-              .size = chosen.size,
-              .digest = "sha256:" + *found_sha,
-              .verification = "sha256sums",
-              .etag = std::move(etag),
-              .notes = rel.body,
-              .page_url = rel.html_url,
-          };
-        }
-      }
-    }
-
+    auto ver = resolve_asset_verification(client, chosen, rel.assets, arch);
     return ResolvedRelease{
         .version = rel.tag_name,
         .asset_name = chosen.name,
-        .download_url = chosen.url,
+        .download_url = std::move(ver.download_url),
         .size = chosen.size,
-        .digest = std::nullopt,
-        .verification = "none",
+        .digest = std::move(ver.digest),
+        .verification = std::move(ver.verification),
         .etag = std::move(etag),
         .notes = rel.body,
         .page_url = rel.html_url,
@@ -479,19 +555,23 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
   for (const auto& rel : json->as_array()) {
     auto tag = rel.get_string("tag_name");
     if (!tag) continue;
+    if (rel.get_bool("upcoming_release").value_or(false) && !src.allow_prereleases) continue;
     if (src.tag_prefix && !src.tag_prefix->empty() && !tag->starts_with(*src.tag_prefix)) continue;
     const Json* assets = rel.find("assets");
     const Json* links = (assets && assets->is_object()) ? assets->find("links") : nullptr;
     if (!links || !links->is_array()) continue;
 
+    std::vector<ReleaseAssetCandidate> all_links;
     std::vector<ReleaseAssetCandidate> cands;
     for (const auto& l : links->as_array()) {
       auto name = l.get_string("name");
       auto direct = l.get_string("direct_asset_url");
       auto url = direct ? direct : l.get_string("url");
       if (!name || !url) continue;
+      ReleaseAssetCandidate cand{.name = *name, .url = *url};
+      all_links.push_back(cand);
       if (to_lower_ascii(*name).ends_with(".appimage") || to_lower_ascii(*url).ends_with(".appimage")) {
-        cands.push_back(ReleaseAssetCandidate{.name = *name, .url = *url});
+        cands.push_back(std::move(cand));
       }
     }
     if (auto idx = pick_best_asset_index(cands, glob, arch); idx) {
@@ -499,13 +579,14 @@ std::expected<std::optional<ResolvedRelease>, std::string> resolve_gitlab(
       if (const Json* lks = rel.find("_links"); lks && lks->is_object()) {
         if (auto su = lks->get_string("self"); su && su->starts_with("https://")) page_url = *su;
       }
+      auto ver = resolve_asset_verification(client, cands[*idx], all_links, arch, gitlab_token);
       return ResolvedRelease{
           .version = *tag,
           .asset_name = cands[*idx].name,
-          .download_url = cands[*idx].url,
+          .download_url = std::move(ver.download_url),
           .size = std::nullopt,
-          .digest = std::nullopt,
-          .verification = "none",
+          .digest = std::move(ver.digest),
+          .verification = std::move(ver.verification),
           .etag = std::move(fetched->etag),
           .notes = sanitize_release_notes(rel.get_string("description")),
           .page_url = std::move(page_url),
@@ -826,27 +907,8 @@ void send_auto_updated_notification(
     if (items.size() > 5) body += " +" + std::to_string(items.size() - 5) + " more";
   }
 
-  pid_t pid = ::fork();
-  if (pid == 0) {
-    int devnull = ::open("/dev/null", O_RDWR);
-    if (devnull >= 0) {
-      ::dup2(devnull, STDIN_FILENO);
-      ::dup2(devnull, STDOUT_FILENO);
-      ::dup2(devnull, STDERR_FILENO);
-      if (devnull > 2) ::close(devnull);
-    }
-    std::vector<std::string> argv = {
-        ns->string(), "--app-name=Capsule", "--icon=system-software-update", "--", summary, body};
-    std::vector<char*> cargv;
-    for (auto& s : argv) cargv.push_back(s.data());
-    cargv.push_back(nullptr);
-    ::execv(cargv[0], cargv.data());
-    ::_exit(127);
-  }
-  if (pid > 0) {
-    int st = 0;
-    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-  }
+  (void)run_cmd_checked(
+      {ns->string(), "--app-name=Capsule", "--icon=system-software-update", "--", summary, body}, 5);
 }
 
 void send_update_summary_notification(
@@ -868,27 +930,8 @@ void send_update_summary_notification(
     if (items.size() > 5) body += " +" + std::to_string(items.size() - 5) + " more";
   }
 
-  pid_t pid = ::fork();
-  if (pid == 0) {
-    int devnull = ::open("/dev/null", O_RDWR);
-    if (devnull >= 0) {
-      ::dup2(devnull, STDIN_FILENO);
-      ::dup2(devnull, STDOUT_FILENO);
-      ::dup2(devnull, STDERR_FILENO);
-      if (devnull > 2) ::close(devnull);
-    }
-    std::vector<std::string> args = {
-        ns->string(), "-a", "Capsule", "-i", "software-update-available", "--", summary, body,
-    };
-    std::vector<char*> cargv;
-    for (auto& s : args) cargv.push_back(s.data());
-    cargv.push_back(nullptr);
-    ::execv(cargv[0], cargv.data());
-    ::_exit(127);
-  } else if (pid > 0) {
-    int st = 0;
-    ::waitpid(pid, &st, 0);
-  }
+  (void)run_cmd_checked(
+      {ns->string(), "-a", "Capsule", "-i", "software-update-available", "--", summary, body}, 5);
 }
 
 } // namespace
@@ -1511,11 +1554,17 @@ std::expected<UpdateApplyResult, std::string> apply_update(
 
   std::string desktop_error;
   std::optional<std::string> prev_ver = app.version;
+  auto prof_res = db.get_launch_profile(app.id);
   if (auto extracted = extract_metadata(app_path); extracted) {
     std::optional<fs::path> ic;
     if (extracted->icon) {
       fs::path ip = paths.icons_dir() / (app.id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
       if (atomic_write_bytes(ip, extracted->icon->bytes, 0644)) {
+        if (app.icon_path && *app.icon_path != ip.string()) {
+          if (auto old_c = ensure_contained(*app.icon_path, paths.icons_dir()); old_c) {
+            fs::remove(*old_c, ec);
+          }
+        }
         app.icon_path = ip.string();
         ic = ip;
       }
@@ -1530,8 +1579,8 @@ std::expected<UpdateApplyResult, std::string> apply_update(
       app.name = *app.custom_name;
     }
     df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, app_path, ic, app.name);
-    if (auto prof = db.get_launch_profile(app.id); prof && !trim_ascii(prof->custom_wm_class).empty()) {
-      df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof->custom_wm_class)));
+    if (prof_res && !trim_ascii(prof_res->custom_wm_class).empty()) {
+      df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof_res->custom_wm_class)));
     }
     if (app.hidden) df.set("NoDisplay", "true");
     if (auto ok = write_desktop(app.desktop_path, df, app.id); !ok) desktop_error = ok.error();
@@ -1546,6 +1595,9 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   app.updated_at = now_iso();
 
   if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+  if (prof_res && prof_res->autostart) {
+    (void)set_app_autostart(paths, app, true, prof_res->autostart_delay);
+  }
   if (previous_backup && previous_backup != app.backup_path &&
       fs::path(*previous_backup).parent_path() == paths.backups_dir()) fs::remove(*previous_backup, ec);
   if (auto ok = db.clear_available_update(app.id); !ok) return std::unexpected(ok.error());
@@ -1652,6 +1704,8 @@ std::optional<RepoSpec> parse_repo_input(std::string_view raw) {
     std::string_view rest = std::string_view(s).substr(prefix.size());
     size_t q = rest.find_first_of("?#");
     if (q != std::string_view::npos) rest = rest.substr(0, q);
+    std::string rest_low = to_lower_ascii(rest);
+    if (rest_low.ends_with(".appimage") || rest_low.ends_with(".zsync")) return std::nullopt;
     std::vector<std::string_view> parts;
     size_t i = 0;
     while (i < rest.size()) {
@@ -1661,7 +1715,27 @@ std::optional<RepoSpec> parse_repo_input(std::string_view raw) {
       if (i > st) parts.push_back(rest.substr(st, i - st));
     }
     if (parts.size() < 2) return std::nullopt;
-    // Skip GitHub/Codeberg download links that slipped through
+    if (kind == "gitlab") {
+      size_t end = parts.size();
+      for (size_t idx = 0; idx < parts.size(); ++idx) {
+        if (parts[idx] == "-") {
+          if (idx + 3 < parts.size() && parts[idx + 1] == "releases" && parts[idx + 3] == "downloads") {
+            return std::nullopt;
+          }
+          end = idx;
+          break;
+        }
+      }
+      if (end < 2 || end > 8) return std::nullopt;
+      std::string joined;
+      for (size_t idx = 0; idx < end; ++idx) {
+        std::string seg = (idx + 1 == end) ? strip_git_slash(std::string(parts[idx])) : std::string(parts[idx]);
+        if (!is_slug_seg(seg)) return std::nullopt;
+        if (!joined.empty()) joined.push_back('/');
+        joined += seg;
+      }
+      return RepoSpec{.kind = "gitlab", .repo = std::move(joined)};
+    }
     if (parts.size() >= 4 && parts[2] == "releases" && parts[3] == "download") return std::nullopt;
     std::string owner(parts[0]);
     std::string repo = strip_git_slash(std::string(parts[1]));
@@ -1672,6 +1746,7 @@ std::optional<RepoSpec> parse_repo_input(std::string_view raw) {
   if (auto r = parse_host_repo("https://github.com/", "github")) return r;
   if (auto r = parse_host_repo("https://www.github.com/", "github")) return r;
   if (auto r = parse_host_repo("https://gitlab.com/", "gitlab")) return r;
+  if (auto r = parse_host_repo("https://www.gitlab.com/", "gitlab")) return r;
   if (auto r = parse_host_repo("https://codeberg.org/", "codeberg")) return r;
 
   // Bare "owner/repo" shorthand (only if it does not look like a local filesystem path)
@@ -1799,7 +1874,7 @@ std::expected<RepoResolvePreview, std::string> resolve_repo_for_install(
   if (!resolved->has_value()) return std::unexpected("unexpected empty release response");
 
   const auto& r = **resolved;
-  std::string repo_name = spec.repo.substr(spec.repo.find('/') + 1);
+  std::string repo_name = spec.repo.substr(spec.repo.rfind('/') + 1);
   std::string asset = r.asset_name.empty() ? (repo_name + ".AppImage") : r.asset_name;
 
   RepoResolvePreview out;
@@ -2172,12 +2247,7 @@ std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
       auto idx = pick_best_asset_index(appimages, glob, arch);
       if (!idx) continue;
       const auto& chosen = appimages[*idx];
-      std::string verif = "none";
-      std::string zsync_low = to_lower_ascii(chosen.name + ".zsync");
-      for (const auto& a : rel.assets) {
-        if (to_lower_ascii(a.name) == zsync_low) { verif = "zsync-sha1"; break; }
-      }
-      if (verif == "none" && chosen.digest && chosen.digest->starts_with("sha256:")) verif = "sha256";
+      std::string verif = infer_verification_badge(chosen, rel.assets, arch);
       out.push_back(ReleaseSummary{
           .tag = rel.tag_name,
           .published_at = rel.published_at,
@@ -2213,18 +2283,22 @@ std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
     for (const auto& rel : json->as_array()) {
       auto tag = rel.get_string("tag_name");
       if (!tag) continue;
+      bool upcoming = rel.get_bool("upcoming_release").value_or(false);
       if (src.tag_prefix && !src.tag_prefix->empty() && !tag->starts_with(*src.tag_prefix)) continue;
       const Json* assets = rel.find("assets");
       const Json* links = (assets && assets->is_object()) ? assets->find("links") : nullptr;
       if (!links || !links->is_array()) continue;
+      std::vector<ReleaseAssetCandidate> all_links;
       std::vector<ReleaseAssetCandidate> cands;
       for (const auto& l : links->as_array()) {
         auto name = l.get_string("name");
         auto direct = l.get_string("direct_asset_url");
         auto url = direct ? direct : l.get_string("url");
         if (!name || !url) continue;
+        ReleaseAssetCandidate cand{.name = *name, .url = *url};
+        all_links.push_back(cand);
         if (to_lower_ascii(*name).ends_with(".appimage") || to_lower_ascii(*url).ends_with(".appimage")) {
-          cands.push_back(ReleaseAssetCandidate{.name = *name, .url = *url});
+          cands.push_back(std::move(cand));
         }
       }
       auto idx = pick_best_asset_index(cands, glob, arch);
@@ -2233,13 +2307,14 @@ std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
       if (const Json* lks = rel.find("_links"); lks && lks->is_object()) {
         if (auto su = lks->get_string("self"); su && su->starts_with("https://")) page_url = *su;
       }
+      std::string verif = infer_verification_badge(cands[*idx], all_links, arch);
       out.push_back(ReleaseSummary{
           .tag = *tag,
           .published_at = rel.get_string("released_at"),
-          .prerelease = false,
+          .prerelease = upcoming,
           .asset_name = cands[*idx].name,
           .size = std::nullopt,
-          .verification = "none",
+          .verification = std::move(verif),
           .page_url = std::move(page_url),
       });
       if (out.size() >= limit) break;
@@ -2247,7 +2322,7 @@ std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
     return out;
   }
 
-  return std::unexpected("version history is only available for GitHub, GitLab, and Codeberg sources");
+  return std::unexpected("version history is only available for GitHub, GitLab, Codeberg, and Forgejo sources");
 }
 
 std::expected<ElectronYmlRelease, std::string> probe_electron_yml_url(

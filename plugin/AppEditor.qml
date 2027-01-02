@@ -578,8 +578,18 @@ ColumnLayout {
               }
 
               Button {
-                readonly property bool isCurrent: !!host.selectedApp &&
-                  String(host.selectedApp.version || "").replace(/^v/i, "") === String(modelData.tag || "").replace(/^v/i, "")
+                readonly property bool isCurrent: {
+                  if (!host.selectedApp) return false
+                  var pfx = (host.selectedApp.update_source && host.selectedApp.update_source.tag_prefix)
+                    ? String(host.selectedApp.update_source.tag_prefix)
+                    : ""
+                  if (typeof Store.normalizeVersionTag === "function") {
+                    return Store.normalizeVersionTag(host.selectedApp.version, pfx) ===
+                      Store.normalizeVersionTag(modelData.tag, pfx)
+                  }
+                  return String(host.selectedApp.version || "").replace(/^v/i, "") ===
+                    String(modelData.tag || "").replace(/^v/i, "")
+                }
                 text: isCurrent ? catalog.t("editor.currentVersion") : catalog.t("editor.installVersion")
                 fontSize: Style.font.caption
                 horizontalPadding: Style.space(8)

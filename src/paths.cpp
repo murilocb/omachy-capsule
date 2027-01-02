@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <fstream>
 #include <openssl/evp.h>
 #include <sys/stat.h>
@@ -289,32 +291,43 @@ std::string sha1_bytes(std::span<const uint8_t> data) {
 }
 
 std::expected<std::string, std::string> sha256_file(const fs::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return std::unexpected("failed to open " + path.string());
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return std::unexpected("failed to open " + path.string());
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } fdg{fd};
+  (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
   EVP_MD_CTX* ctx = EVP_MD_CTX_new();
   if (!ctx) return std::unexpected("EVP_MD_CTX_new failed");
+  struct CtxGuard {
+    EVP_MD_CTX* ctx = nullptr;
+    ~CtxGuard() {
+      if (ctx) EVP_MD_CTX_free(ctx);
+    }
+  } cg{ctx};
   if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
-    EVP_MD_CTX_free(ctx);
     return std::unexpected("EVP_DigestInit_ex failed");
   }
-  std::vector<char> buf(64 * 1024);
-  while (in) {
-    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-    std::streamsize n = in.gcount();
-    if (n > 0) {
-      if (EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(n)) != 1) {
-        EVP_MD_CTX_free(ctx);
-        return std::unexpected("failed to hash " + path.string());
-      }
+  std::vector<uint8_t> buf(256 * 1024);
+  while (true) {
+    ssize_t n = ::read(fd, buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return std::unexpected("failed to read " + path.string());
+    }
+    if (n == 0) break;
+    if (EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(n)) != 1) {
+      return std::unexpected("failed to hash " + path.string());
     }
   }
   uint8_t digest[EVP_MAX_MD_SIZE];
   unsigned int len = 0;
-  if (in.bad() || EVP_DigestFinal_ex(ctx, digest, &len) != 1) {
-    EVP_MD_CTX_free(ctx);
-    return std::unexpected("failed to read or hash " + path.string());
+  if (EVP_DigestFinal_ex(ctx, digest, &len) != 1) {
+    return std::unexpected("failed to finalize hash for " + path.string());
   }
-  EVP_MD_CTX_free(ctx);
   return hex_encode(std::span<const uint8_t>(digest, len));
 }
 
@@ -343,10 +356,82 @@ std::string normalize_version(std::string_view v, std::optional<std::string_view
 
 namespace {
 
-bool is_numeric_version_str(const std::string& s) {
+bool is_numeric_version_str(std::string_view s) {
   return !s.empty() && s.front() != '.' && s.back() != '.' &&
-         s.find("..") == std::string::npos &&
-         s.find_first_not_of("0123456789.") == std::string::npos;
+         s.find("..") == std::string_view::npos &&
+         s.find_first_not_of("0123456789.") == std::string_view::npos;
+}
+
+bool is_all_digits(std::string_view s) {
+  return !s.empty() && s.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+int compare_uint_decimal(std::string_view l, std::string_view r) {
+  while (l.starts_with('0')) l.remove_prefix(1);
+  while (r.starts_with('0')) r.remove_prefix(1);
+  if (l.size() != r.size()) return l.size() < r.size() ? -1 : 1;
+  if (l == r) return 0;
+  return l < r ? -1 : 1;
+}
+
+int compare_prerelease_ident(std::string_view l, std::string_view r) {
+  bool ln = is_all_digits(l);
+  bool rn = is_all_digits(r);
+  if (ln && rn) return compare_uint_decimal(l, r);
+  if (ln != rn) return ln ? -1 : 1;
+  size_t i = 0, j = 0;
+  while (i < l.size() && j < r.size()) {
+    bool ld = std::isdigit(static_cast<unsigned char>(l[i])) != 0;
+    bool rd = std::isdigit(static_cast<unsigned char>(r[j])) != 0;
+    if (ld && rd) {
+      size_t is = i, js = j;
+      while (i < l.size() && std::isdigit(static_cast<unsigned char>(l[i]))) ++i;
+      while (j < r.size() && std::isdigit(static_cast<unsigned char>(r[j]))) ++j;
+      int cmp = compare_uint_decimal(l.substr(is, i - is), r.substr(js, j - js));
+      if (cmp != 0) return cmp;
+    } else {
+      if (l[i] != r[j]) return static_cast<unsigned char>(l[i]) < static_cast<unsigned char>(r[j]) ? -1 : 1;
+      ++i;
+      ++j;
+    }
+  }
+  if (i == l.size() && j == r.size()) return 0;
+  return i == l.size() ? -1 : 1;
+}
+
+int compare_prerelease(std::string_view a, std::string_view b) {
+  if (a == b) return 0;
+  if (a.empty()) return 1;
+  if (b.empty()) return -1;
+  auto next_tok = [](std::string_view& s) {
+    auto dot = s.find('.');
+    auto tok = s.substr(0, dot);
+    s.remove_prefix(dot == std::string_view::npos ? s.size() : dot + 1);
+    return tok;
+  };
+  while (!a.empty() && !b.empty()) {
+    int cmp = compare_prerelease_ident(next_tok(a), next_tok(b));
+    if (cmp != 0) return cmp;
+  }
+  if (a.empty() && b.empty()) return 0;
+  return a.empty() ? -1 : 1;
+}
+
+struct ParsedSemver {
+  std::string_view core;
+  std::string_view pre;
+  bool valid = false;
+};
+
+ParsedSemver parse_semver(std::string_view s) {
+  auto plus = s.find('+');
+  if (plus != std::string_view::npos) s = s.substr(0, plus);
+  auto dash = s.find('-');
+  std::string_view core = dash == std::string_view::npos ? s : s.substr(0, dash);
+  std::string_view pre = dash == std::string_view::npos ? std::string_view{} : s.substr(dash + 1);
+  if (!is_numeric_version_str(core)) return {};
+  if (dash != std::string_view::npos && pre.empty()) return {};
+  return ParsedSemver{core, pre, true};
 }
 
 std::optional<std::string> extract_sha256_hex(std::optional<std::string_view> raw, bool require_prefix) {
@@ -372,22 +457,23 @@ VersionChange compare_versions(std::string_view current, std::string_view availa
   auto a = normalize_version(current, prefix);
   auto b = normalize_version(available, prefix);
   if (a == b) return VersionChange::Same;
-  if (!is_numeric_version_str(a) || !is_numeric_version_str(b)) return VersionChange::Different;
+  auto sa = parse_semver(a);
+  auto sb = parse_semver(b);
+  if (!sa.valid || !sb.valid) return VersionChange::Different;
   auto part = [](std::string_view& s) {
     auto dot = s.find('.');
     auto val = s.substr(0, dot);
     s.remove_prefix(dot == s.npos ? s.size() : dot + 1);
-    while (val.starts_with('0')) val.remove_prefix(1);
     return val;
   };
-  std::string_view left = a, right = b;
+  std::string_view left = sa.core, right = sb.core;
   while (!left.empty() || !right.empty()) {
-    auto l = part(left), r = part(right);
-    if (l == r) continue;
-    bool newer = l.size() == r.size() ? l < r : l.size() < r.size();
-    return newer ? VersionChange::Newer : VersionChange::Older;
+    int cmp = compare_uint_decimal(part(left), part(right));
+    if (cmp != 0) return cmp < 0 ? VersionChange::Newer : VersionChange::Older;
   }
-  return VersionChange::Same;
+  int pcmp = compare_prerelease(sa.pre, sb.pre);
+  if (pcmp == 0) return VersionChange::Same;
+  return pcmp < 0 ? VersionChange::Newer : VersionChange::Older;
 }
 
 UpdateStatus evaluate_update_status(std::optional<std::string_view> current_version,

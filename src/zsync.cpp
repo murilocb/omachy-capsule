@@ -178,8 +178,10 @@ std::optional<ZsyncDownloadReport> try_delta_download(
   EVP_DigestInit_ex(sha1_ctx, EVP_sha1(), nullptr);
   EVP_DigestInit_ex(sha256_ctx, EVP_sha256(), nullptr);
 
-  std::vector<uint8_t> buf(bs);
+  const size_t seed_batch_max = std::max<size_t>(bs, 256 * 1024);
+  std::vector<uint8_t> buf(seed_batch_max);
   uint64_t written = 0;
+  uint64_t last_reported = 0;
   size_t blk = 0;
   bool ok = true;
   uint64_t seed_pos = UINT64_MAX;
@@ -187,7 +189,6 @@ std::optional<ZsyncDownloadReport> try_delta_download(
   while (blk < num_blocks) {
     if (is_net_cancelled()) { ok = false; break; }
     if (!matched_seed_off[blk]) {
-      // Consume one bounded range at a time, in file order, so the digest is incremental.
       size_t end = blk + 1;
       while (end < num_blocks && !matched_seed_off[end] && (end - blk + 1) * bs <= kMaxRangeBatch) ++end;
       uint64_t last = std::min<uint64_t>(end * bs, control.length) - 1;
@@ -205,26 +206,37 @@ std::optional<ZsyncDownloadReport> try_delta_download(
       written += chunk.size();
       blk = end;
     } else {
-      size_t blk_len = static_cast<size_t>(std::min<uint64_t>(bs, control.length - written));
       uint64_t target_off = *matched_seed_off[blk];
+      size_t run_end = blk + 1;
+      size_t run_bytes = static_cast<size_t>(std::min<uint64_t>(bs, control.length - written));
+      while (run_end < num_blocks && matched_seed_off[run_end] &&
+             *matched_seed_off[run_end] == target_off + run_bytes) {
+        size_t next_len = static_cast<size_t>(std::min<uint64_t>(bs, control.length - (written + run_bytes)));
+        if (run_bytes + next_len > seed_batch_max) break;
+        run_bytes += next_len;
+        ++run_end;
+      }
       if (seed_pos != target_off) {
         seed.seekg(static_cast<std::streamoff>(target_off));
         seed_pos = target_off;
       }
-      if (!seed.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(blk_len))) {
+      if (!seed.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(run_bytes))) {
         ok = false;
         break;
       }
-      seed_pos += blk_len;
-      dest.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(blk_len));
-      EVP_DigestUpdate(sha1_ctx, buf.data(), blk_len);
-      EVP_DigestUpdate(sha256_ctx, buf.data(), blk_len);
-      written += blk_len;
-      reused_bytes += blk_len;
-      ++blk;
+      seed_pos += run_bytes;
+      dest.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(run_bytes));
+      EVP_DigestUpdate(sha1_ctx, buf.data(), run_bytes);
+      EVP_DigestUpdate(sha256_ctx, buf.data(), run_bytes);
+      written += run_bytes;
+      reused_bytes += run_bytes;
+      blk = run_end;
     }
     if (!dest) { ok = false; break; }
-    if (on_progress) on_progress(written, control.length);
+    if (on_progress && (written == control.length || written - last_reported >= 256 * 1024)) {
+      last_reported = written;
+      on_progress(written, control.length);
+    }
   }
   dest.flush();
   dest.close();

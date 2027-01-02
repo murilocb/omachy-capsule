@@ -3,10 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <openssl/evp.h>
+#include <unistd.h>
 #include <vector>
 
 namespace capsule {
@@ -44,6 +47,9 @@ struct ElfHeader {
   bool is_64 = false;
   bool is_le = true;
   uint16_t e_machine = 0;
+  uint64_t e_phoff = 0;
+  uint16_t e_phentsize = 0;
+  uint16_t e_phnum = 0;
   uint64_t e_shoff = 0;
   uint16_t e_shentsize = 0;
   uint16_t e_shnum = 0;
@@ -65,17 +71,69 @@ std::optional<ElfHeader> parse_elf_header(const std::array<uint8_t, 64>& buf) {
   h.ai_magic = {buf[8], buf[9], buf[10]};
   h.e_machine = read_u16(buf.data() + 18, h.is_le);
   if (h.is_64) {
+    h.e_phoff = read_u64(buf.data() + 32, h.is_le);
     h.e_shoff = read_u64(buf.data() + 40, h.is_le);
+    h.e_phentsize = read_u16(buf.data() + 54, h.is_le);
+    h.e_phnum = read_u16(buf.data() + 56, h.is_le);
     h.e_shentsize = read_u16(buf.data() + 58, h.is_le);
     h.e_shnum = read_u16(buf.data() + 60, h.is_le);
     h.e_shstrndx = read_u16(buf.data() + 62, h.is_le);
   } else {
+    h.e_phoff = read_u32(buf.data() + 28, h.is_le);
     h.e_shoff = read_u32(buf.data() + 32, h.is_le);
+    h.e_phentsize = read_u16(buf.data() + 42, h.is_le);
+    h.e_phnum = read_u16(buf.data() + 44, h.is_le);
     h.e_shentsize = read_u16(buf.data() + 46, h.is_le);
     h.e_shnum = read_u16(buf.data() + 48, h.is_le);
     h.e_shstrndx = read_u16(buf.data() + 50, h.is_le);
   }
   return h;
+}
+
+std::optional<uint64_t> max_pt_load_end(std::ifstream& file, const ElfHeader& h, uint64_t file_size) {
+  const uint64_t min_sz = h.is_64 ? 56 : 32;
+  if (h.e_phoff == 0 || h.e_phnum == 0 || h.e_phentsize < min_sz || h.e_phnum > 512) return std::nullopt;
+  uint64_t tbl = static_cast<uint64_t>(h.e_phentsize) * h.e_phnum;
+  if (h.e_phoff > file_size || tbl > file_size - h.e_phoff) return std::nullopt;
+  uint64_t max_end = 0;
+  std::array<uint8_t, 56> buf{};
+  for (uint16_t i = 0; i < h.e_phnum; ++i) {
+    uint64_t off = h.e_phoff + static_cast<uint64_t>(i) * h.e_phentsize;
+    file.seekg(static_cast<std::streamoff>(off));
+    if (!file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(min_sz))) {
+      file.clear();
+      return std::nullopt;
+    }
+    uint32_t p_type = read_u32(buf.data(), h.is_le);
+    if (p_type != 1u) continue;
+    uint64_t p_off = h.is_64 ? read_u64(buf.data() + 8, h.is_le) : read_u32(buf.data() + 4, h.is_le);
+    uint64_t p_fsz = h.is_64 ? read_u64(buf.data() + 32, h.is_le) : read_u32(buf.data() + 16, h.is_le);
+    if (p_off <= file_size && p_fsz <= file_size - p_off) {
+      max_end = std::max(max_end, p_off + p_fsz);
+    }
+  }
+  file.clear();
+  if (max_end > 0 && max_end < file_size) return max_end;
+  return std::nullopt;
+}
+
+bool looks_like_squashfs_superblock(const uint8_t* p, size_t avail) {
+  if (avail < 32) return false;
+  bool le = (std::memcmp(p, "hsqs", 4) == 0);
+  bool be = (std::memcmp(p, "sqsh", 4) == 0);
+  if (!le && !be) return false;
+  uint32_t inodes = read_u32(p + 4, le);
+  uint32_t bsize = read_u32(p + 12, le);
+  uint16_t major = read_u16(p + 28, le);
+  uint16_t minor = read_u16(p + 30, le);
+  if (inodes == 0 || major != 4 || minor != 0) return false;
+  if (bsize < 4096 || bsize > 1048576 || (bsize & (bsize - 1)) != 0) return false;
+  return true;
+}
+
+bool looks_like_dwarfs_header(const uint8_t* p, size_t avail) {
+  if (avail < 8 || std::memcmp(p, "DWARFS", 6) != 0) return false;
+  return p[6] >= 1 && p[6] <= 4 && p[7] <= 10;
 }
 
 struct SectionHdr {
@@ -306,6 +364,22 @@ std::expected<ElfInspection, std::string> inspect_appimage(const fs::path& path)
     default: res.arch = AppImageArch::Unknown; break;
   }
 
+  auto probe_exact_magic = [&](uint64_t off, bool& sqfs, bool& dwfs) {
+    if (off >= fsize) return;
+    std::array<uint8_t, 8> magic{};
+    file.seekg(static_cast<std::streamoff>(off));
+    file.read(reinterpret_cast<char*>(magic.data()), 8);
+    std::streamsize n = file.gcount();
+    if (n >= 4 && (std::memcmp(magic.data(), "hsqs", 4) == 0 ||
+                   std::memcmp(magic.data(), "sqsh", 4) == 0)) {
+      sqfs = true;
+    }
+    if (n >= 6 && std::memcmp(magic.data(), "DWARFS", 6) == 0) {
+      dwfs = true;
+    }
+    file.clear();
+  };
+
   if (hdr->e_shoff > 0 && hdr->e_shentsize > 0 && hdr->e_shnum > 0) {
     uint64_t tbl = static_cast<uint64_t>(hdr->e_shentsize) * static_cast<uint64_t>(hdr->e_shnum);
     if (hdr->e_shoff <= std::numeric_limits<uint64_t>::max() - tbl) {
@@ -317,22 +391,53 @@ std::expected<ElfInspection, std::string> inspect_appimage(const fs::path& path)
   bool has_squashfs = false;
   bool has_dwarfs = false;
   if (res.payload_offset) {
-    std::array<uint8_t, 8> magic{};
-    file.seekg(static_cast<std::streamoff>(*res.payload_offset));
-    file.read(reinterpret_cast<char*>(magic.data()), 8);
-    std::streamsize n = file.gcount();
-    if (n >= 4 && (std::memcmp(magic.data(), "hsqs", 4) == 0 ||
-                   std::memcmp(magic.data(), "sqsh", 4) == 0)) {
-      has_squashfs = true;
-    }
-    if (n >= 6 && std::memcmp(magic.data(), "DWARFS", 6) == 0) {
-      has_dwarfs = true;
-    }
-    file.clear();
+    probe_exact_magic(*res.payload_offset, has_squashfs, has_dwarfs);
   }
 
   constexpr std::array<uint8_t, 3> kType1 = {0x41, 0x49, 0x01};
   constexpr std::array<uint8_t, 3> kType2 = {0x41, 0x49, 0x02};
+
+  if (!has_squashfs && !has_dwarfs && hdr->ai_magic != kType1) {
+    auto ph_end = max_pt_load_end(file, *hdr, fsize);
+    if (ph_end && (!res.payload_offset || *ph_end != *res.payload_offset)) {
+      probe_exact_magic(*ph_end, has_squashfs, has_dwarfs);
+      if (has_squashfs || has_dwarfs) res.payload_offset = *ph_end;
+    }
+    if (!has_squashfs && !has_dwarfs && (hdr->ai_magic == kType2 || !res.payload_offset)) {
+      uint64_t scan_start = res.payload_offset.value_or(ph_end.value_or(64ULL));
+      if (scan_start < 64ULL) scan_start = 64ULL;
+      uint64_t scan_limit = std::min<uint64_t>(fsize, 2ULL * 1024ULL * 1024ULL);
+      constexpr size_t kChunk = 64 * 1024;
+      constexpr size_t kOverlap = 32;
+      if (scan_start < scan_limit) {
+        std::vector<uint8_t> buf(kChunk + kOverlap);
+        uint64_t cur = scan_start;
+        while (cur < scan_limit && !has_squashfs && !has_dwarfs) {
+          size_t to_read = static_cast<size_t>(std::min<uint64_t>(buf.size(), scan_limit - cur));
+          file.seekg(static_cast<std::streamoff>(cur));
+          file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(to_read));
+          size_t got = static_cast<size_t>(file.gcount());
+          file.clear();
+          if (got < 8) break;
+          size_t stop = (got > kOverlap && cur + got < scan_limit) ? (got - kOverlap) : got;
+          for (size_t i = 0; i < stop; ++i) {
+            if ((buf[i] == 'h' || buf[i] == 's') && looks_like_squashfs_superblock(buf.data() + i, got - i)) {
+              has_squashfs = true;
+              res.payload_offset = cur + i;
+              break;
+            }
+            if (buf[i] == 'D' && looks_like_dwarfs_header(buf.data() + i, got - i)) {
+              has_dwarfs = true;
+              res.payload_offset = cur + i;
+              break;
+            }
+          }
+          if (got <= kOverlap) break;
+          cur += (got - kOverlap);
+        }
+      }
+    }
+  }
   if (hdr->ai_magic == kType1) {
     res.format = AppImageFormat::Type1Iso;
   } else if (hdr->ai_magic == kType2) {
@@ -379,8 +484,15 @@ std::expected<std::string, std::string> read_elf_section_trimmed(const fs::path&
 
 std::expected<std::string, std::string> sha256_appimage_payload_for_sig(const fs::path& path,
                                                                         const ElfInspection& insp) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return std::unexpected("failed to open " + path.string());
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return std::unexpected("failed to open " + path.string());
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } fdg{fd};
+  (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
   std::vector<ElfSectionSpan> zero_spans;
   if (insp.sig_section) zero_spans.push_back(*insp.sig_section);
@@ -388,17 +500,25 @@ std::expected<std::string, std::string> sha256_appimage_payload_for_sig(const fs
 
   EVP_MD_CTX* ctx = EVP_MD_CTX_new();
   if (!ctx) return std::unexpected("EVP_MD_CTX_new failed");
+  struct CtxGuard {
+    EVP_MD_CTX* ctx = nullptr;
+    ~CtxGuard() {
+      if (ctx) EVP_MD_CTX_free(ctx);
+    }
+  } cg{ctx};
   if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
-    EVP_MD_CTX_free(ctx);
     return std::unexpected("EVP_DigestInit_ex failed");
   }
 
-  std::vector<uint8_t> buf(64 * 1024);
+  std::vector<uint8_t> buf(256 * 1024);
   uint64_t file_off = 0;
-  while (in) {
-    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-    std::streamsize n = in.gcount();
-    if (n <= 0) break;
+  while (true) {
+    ssize_t n = ::read(fd, buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return std::unexpected("failed to read " + path.string());
+    }
+    if (n == 0) break;
     uint64_t chunk_len = static_cast<uint64_t>(n);
     uint64_t chunk_end = file_off + chunk_len;
     for (const auto& sp : zero_spans) {
@@ -410,18 +530,15 @@ std::expected<std::string, std::string> sha256_appimage_payload_for_sig(const fs
       }
     }
     if (EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(chunk_len)) != 1) {
-      EVP_MD_CTX_free(ctx);
       return std::unexpected("EVP_DigestUpdate failed");
     }
     file_off = chunk_end;
   }
   uint8_t digest[EVP_MAX_MD_SIZE];
   unsigned int dlen = 0;
-  if (in.bad() || EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) {
-    EVP_MD_CTX_free(ctx);
+  if (EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) {
     return std::unexpected("failed finalizing signature digest");
   }
-  EVP_MD_CTX_free(ctx);
   return hex_encode(std::span<const uint8_t>(digest, dlen));
 }
 

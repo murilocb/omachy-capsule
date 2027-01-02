@@ -37,7 +37,7 @@ var data = {
     keep_backup: true,
     watch_folder: true,
     notify_updates: true,
-    auto_update_verified: false
+    auto_update_verified: true
   },
   notice: "",
   error: "",
@@ -117,29 +117,88 @@ function resetTransientState() {
   if (changed) notify()
 }
 
+function normalizeVersionTag(v, tagPrefix) {
+  var s = String(v || "").trim()
+  var pfx = String(tagPrefix || "").trim()
+  if (pfx && s.toLowerCase().indexOf(pfx.toLowerCase()) === 0) {
+    s = s.slice(pfx.length)
+  }
+  s = s.replace(/^v/i, "")
+  var plusIdx = s.indexOf("+")
+  if (plusIdx !== -1) s = s.slice(0, plusIdx)
+  return s.toLowerCase()
+}
+
+function _cmpUint(a, b) {
+  var la = a.replace(/^0+/, "")
+  var lb = b.replace(/^0+/, "")
+  if (la.length !== lb.length) return la.length < lb.length ? -1 : 1
+  if (la === lb) return 0
+  return la < lb ? -1 : 1
+}
+
+function _cmpPreIdent(a, b) {
+  var numRe = /^\d+$/
+  var an = numRe.test(a)
+  var bn = numRe.test(b)
+  if (an && bn) return _cmpUint(a, b)
+  if (an !== bn) return an ? -1 : 1
+  var i = 0, j = 0
+  while (i < a.length && j < b.length) {
+    var ad = a[i] >= "0" && a[i] <= "9"
+    var bd = b[j] >= "0" && b[j] <= "9"
+    if (ad && bd) {
+      var is = i, js = j
+      while (i < a.length && a[i] >= "0" && a[i] <= "9") i += 1
+      while (j < b.length && b[j] >= "0" && b[j] <= "9") j += 1
+      var c = _cmpUint(a.slice(is, i), b.slice(js, j))
+      if (c !== 0) return c
+    } else {
+      if (a[i] !== b[j]) return a[i] < b[j] ? -1 : 1
+      i += 1
+      j += 1
+    }
+  }
+  if (i === a.length && j === b.length) return 0
+  return i === a.length ? -1 : 1
+}
+
 function compareVersions(a, b) {
-  var sa = String(a || "").trim().replace(/^v/i, "")
-  var sb = String(b || "").trim().replace(/^v/i, "")
+  var sa = normalizeVersionTag(a)
+  var sb = normalizeVersionTag(b)
   if (sa === sb) return 0
-  var splitA = sa.split("-", 2)
-  var splitB = sb.split("-", 2)
-  var partsA = splitA[0].split(".")
-  var partsB = splitB[0].split(".")
+  var dashA = sa.indexOf("-")
+  var dashB = sb.indexOf("-")
+  var coreA = dashA === -1 ? sa : sa.slice(0, dashA)
+  var coreB = dashB === -1 ? sb : sb.slice(0, dashB)
+  var preA = dashA === -1 ? "" : sa.slice(dashA + 1)
+  var preB = dashB === -1 ? "" : sb.slice(dashB + 1)
+  var partsA = coreA.split(".")
+  var partsB = coreB.split(".")
   var numericRe = /^\d+$/
   if (partsA.every(function(p) { return numericRe.test(p) }) &&
-      partsB.every(function(p) { return numericRe.test(p) })) {
+      partsB.every(function(p) { return numericRe.test(p) }) &&
+      (dashA === -1 || preA.length > 0) &&
+      (dashB === -1 || preB.length > 0)) {
     var len = Math.max(partsA.length, partsB.length)
     for (var i = 0; i < len; i++) {
-      var na = i < partsA.length ? parseInt(partsA[i], 10) : 0
-      var nb = i < partsB.length ? parseInt(partsB[i], 10) : 0
-      if (na !== nb) return na < nb ? -1 : 1
+      var pa = i < partsA.length ? partsA[i] : "0"
+      var pb = i < partsB.length ? partsB[i] : "0"
+      var cc = _cmpUint(pa, pb)
+      if (cc !== 0) return cc
     }
-    var preA = splitA.length > 1 ? splitA[1] : ""
-    var preB = splitB.length > 1 ? splitB[1] : ""
     if (preA === preB) return 0
     if (!preA) return 1
     if (!preB) return -1
-    return preA < preB ? -1 : 1
+    var idA = preA.split(".")
+    var idB = preB.split(".")
+    var plen = Math.min(idA.length, idB.length)
+    for (var k = 0; k < plen; k++) {
+      var pc = _cmpPreIdent(idA[k], idB[k])
+      if (pc !== 0) return pc
+    }
+    if (idA.length !== idB.length) return idA.length < idB.length ? -1 : 1
+    return 0
   }
   return sa < sb ? -1 : 1
 }

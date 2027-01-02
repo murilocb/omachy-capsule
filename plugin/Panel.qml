@@ -99,7 +99,7 @@ Panel {
   property bool setNotify: true
   property bool setKeepBackup: true
   property bool setWatchFolder: true
-  property bool setAutoUpdateVerified: false
+  property bool setAutoUpdateVerified: true
   property bool setHasGithubToken: false
   property string setGithubToken: ""
   property bool setClearGithubToken: false
@@ -295,7 +295,8 @@ Panel {
     return /^https:\/\/(?:(?:www\.)?github\.com|codeberg\.org)\/[\w.-]+\/[\w.-]+(?:\/releases(?:\/(?:latest|tag\/[^/?#]+))?)?\/?(?:[?#].*)?$/i.test(input)
   }
 
-  function syncFromStore() {
+  function syncFromStore(force) {
+    if (!force && !root.opened) return
     var rev = typeof Store.data.itemsRevision === "number" ? Store.data.itemsRevision : Store.data.revision
     if (itemsRevision !== rev) {
       itemsRevision = rev
@@ -338,7 +339,7 @@ Panel {
     setNotify = s.notify_updates !== false
     setKeepBackup = s.keep_backup !== false
     setWatchFolder = s.watch_folder !== false
-    setAutoUpdateVerified = !!s.auto_update_verified
+    setAutoUpdateVerified = s.auto_update_verified !== false
     setHasGithubToken = !!s.has_github_token
     setGithubToken = ""
     setClearGithubToken = false
@@ -614,7 +615,7 @@ Panel {
   onOpenedChanged: {
     if (opened) {
       pickingFile = false
-      syncFromStore()
+      syncFromStore(true)
       requestRefresh()
       confirmRemoveId = ""
       restoreViewFocus(activeView)
@@ -1255,8 +1256,8 @@ Panel {
 
   Component.onCompleted: {
     if (manifest && manifest.version) Store.setExpectedVersion(String(manifest.version))
-    syncFromStore()
-    unsubscribe = Store.subscribe(syncFromStore)
+    syncFromStore(true)
+    unsubscribe = Store.subscribe(function() { syncFromStore(false) })
   }
 
   Component.onDestruction: {

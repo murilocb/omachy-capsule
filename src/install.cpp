@@ -48,9 +48,15 @@ std::string percent_encode_trash_path(std::string_view path) {
   return out;
 }
 
+void spawn_detached_quiet(const std::vector<std::string>& argv) {
+  (void)run_cmd_checked(argv, 15);
+}
+
+} // namespace
+
 bool run_cmd_checked(const std::vector<std::string>& argv,
-                     int timeout_secs = 20,
-                     const std::optional<std::pair<std::string, std::string>>& extra_env = std::nullopt) {
+                     int timeout_secs,
+                     const std::optional<std::pair<std::string, std::string>>& extra_env) {
   if (argv.empty()) return false;
   std::vector<char*> cargv;
   cargv.reserve(argv.size() + 1);
@@ -117,12 +123,6 @@ bool run_cmd_checked(const std::vector<std::string>& argv,
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
 }
-
-void spawn_detached_quiet(const std::vector<std::string>& argv) {
-  (void)run_cmd_checked(argv, 15);
-}
-
-} // namespace
 
 AppLock::~AppLock() {
   if (gate_ >= 0) ::close(gate_);
@@ -248,6 +248,7 @@ std::expected<void, std::string> atomic_install_file(
     ::close(src_fd);
     return std::unexpected("source is not a regular file: " + src.string());
   }
+  (void)::posix_fadvise(src_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
   std::string tmpl = (dest.parent_path() / ".capsule-inst-XXXXXX").string();
   int dst_fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
@@ -272,7 +273,7 @@ std::expected<void, std::string> atomic_install_file(
     }
   }
 
-  std::vector<uint8_t> buf(64 * 1024);
+  std::vector<uint8_t> buf(256 * 1024);
   while (true) {
     ssize_t r = ::read(src_fd, buf.data(), buf.size());
     if (r < 0) {
@@ -340,14 +341,12 @@ std::expected<void, std::string> atomic_promote_file(
     const fs::path& dest,
     uint32_t mode,
     const std::function<std::expected<void, std::string>()>& before_replace,
-    bool replace) {
+    bool replace,
+    std::string* out_sha256) {
   if (!dest.has_parent_path()) return std::unexpected("destination has no parent directory");
   std::error_code ec;
   fs::create_directories(dest.parent_path(), ec);
   if (ec) return std::unexpected("failed to create parent dir: " + ec.message());
-  if (src.parent_path() != dest.parent_path()) {
-    return atomic_install_file(src, dest, mode, before_replace, replace);
-  }
 
   int fd = ::open(src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return std::unexpected("failed to open source " + src.string());
@@ -356,6 +355,48 @@ std::expected<void, std::string> atomic_promote_file(
     ::close(fd);
     return std::unexpected("source is not a regular file: " + src.string());
   }
+  struct stat dst_dir_st{};
+  if (::stat(dest.parent_path().c_str(), &dst_dir_st) != 0 || st.st_dev != dst_dir_st.st_dev) {
+    ::close(fd);
+    return atomic_install_file(src, dest, mode, before_replace, replace, out_sha256);
+  }
+
+  std::string computed_sha;
+  if (out_sha256) {
+    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+      if (ctx) EVP_MD_CTX_free(ctx);
+      ::close(fd);
+      return std::unexpected("failed to initialize SHA-256 context");
+    }
+    std::vector<uint8_t> buf(256 * 1024);
+    while (true) {
+      ssize_t r = ::read(fd, buf.data(), buf.size());
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        EVP_MD_CTX_free(ctx);
+        ::close(fd);
+        return std::unexpected("read error hashing " + src.string());
+      }
+      if (r == 0) break;
+      if (EVP_DigestUpdate(ctx, buf.data(), static_cast<size_t>(r)) != 1) {
+        EVP_MD_CTX_free(ctx);
+        ::close(fd);
+        return std::unexpected("failed to hash " + src.string());
+      }
+    }
+    uint8_t digest[EVP_MAX_MD_SIZE];
+    unsigned int dlen = 0;
+    if (EVP_DigestFinal_ex(ctx, digest, &dlen) != 1) {
+      EVP_MD_CTX_free(ctx);
+      ::close(fd);
+      return std::unexpected("failed to finalize SHA-256 for " + src.string());
+    }
+    EVP_MD_CTX_free(ctx);
+    computed_sha = hex_encode(std::span<const uint8_t>(digest, dlen));
+  }
+
   bool flushed = ::fchmod(fd, static_cast<mode_t>(mode)) == 0 && ::fsync(fd) == 0;
   if (::close(fd) != 0 || !flushed) {
     return std::unexpected("failed to persist " + src.string());
@@ -367,10 +408,11 @@ std::expected<void, std::string> atomic_promote_file(
 
   if (::renameat2(AT_FDCWD, src.c_str(), AT_FDCWD, dest.c_str(), replace ? 0 : RENAME_NOREPLACE) != 0) {
     if (errno == EXDEV) {
-      return atomic_install_file(src, dest, mode, nullptr, replace);
+      return atomic_install_file(src, dest, mode, nullptr, replace, out_sha256);
     }
     return std::unexpected("atomic rename into " + dest.string() + " failed");
   }
+  if (out_sha256) *out_sha256 = std::move(computed_sha);
   return {};
 }
 
@@ -570,26 +612,44 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
     sha_val = prepared->sha256;
   } else if (opts.precomputed_sha256 && !opts.precomputed_sha256->empty()) {
     sha_val = *opts.precomputed_sha256;
-  } else {
-    auto sha = sha256_file(canon_src);
-    if (!sha) return std::unexpected(sha.error());
-    sha_val = std::move(*sha);
   }
+  bool moved_by_promote = false;
   if (publish) {
-    if (opts.download_name) {
-      if (auto ok = atomic_promote_file(canon_src, dest_path, 0755, nullptr, false); !ok)
+    std::string* sha_out = sha_val.empty() ? &sha_val : nullptr;
+    if (opts.download_name || !opts.copy_instead_of_move) {
+      if (auto ok = atomic_promote_file(canon_src, dest_path, 0755, nullptr, false, sha_out); !ok)
         return std::unexpected(ok.error());
+      moved_by_promote = !fs::exists(fs::symlink_status(canon_src, ec));
     } else {
-      if (auto ok = atomic_install_file(canon_src, dest_path, 0755, nullptr, false); !ok)
+      if (auto ok = atomic_install_file(canon_src, dest_path, 0755, nullptr, false, sha_out); !ok)
         return std::unexpected(ok.error());
     }
-  } else if (auto ok = set_file_mode(dest_path, 0755); !ok) return std::unexpected(ok.error());
+  } else {
+    if (sha_val.empty()) {
+      auto sha = sha256_file(canon_src);
+      if (!sha) return std::unexpected(sha.error());
+      sha_val = std::move(*sha);
+    }
+    if (auto ok = set_file_mode(dest_path, 0755); !ok) return std::unexpected(ok.error());
+  }
+
+  auto restore_moved_src = [&]() {
+    if (moved_by_promote && !opts.download_name) {
+      (void)::renameat2(AT_FDCWD, dest_path.c_str(), AT_FDCWD, canon_src.c_str(), RENAME_NOREPLACE);
+    }
+  };
 
   std::optional<fs::path> icon_path;
   if (extracted->icon) {
     fs::path ic = paths.icons_dir() / (app_id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
     if (auto ok = atomic_write_bytes(ic, extracted->icon->bytes, 0644); !ok) {
+      restore_moved_src();
       return std::unexpected(ok.error());
+    }
+    if (existing && existing->icon_path && *existing->icon_path != ic.string()) {
+      if (auto old_c = ensure_contained(*existing->icon_path, paths.icons_dir()); old_c) {
+        fs::remove(*old_c, ec);
+      }
     }
     icon_path = ic;
   } else if (existing && existing->icon_path && fs::is_regular_file(*existing->icon_path, ec)) {
@@ -597,7 +657,10 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   }
 
   auto prof_res = db.get_launch_profile(app_id);
-  if (!prof_res) return std::unexpected(prof_res.error());
+  if (!prof_res) {
+    restore_moved_src();
+    return std::unexpected(prof_res.error());
+  }
 
   DesktopFile df = extracted->desktop;
   df.rewrite_for_capsule(resolve_capsule_bin(paths), app_id, dest_path, icon_path, display_name);
@@ -605,7 +668,10 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
     df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof_res->custom_wm_class)));
   }
   if (keep_hidden) df.set("NoDisplay", "true");
-  if (auto ok = write_desktop(*desktop_path, df, app_id); !ok) return std::unexpected(ok.error());
+  if (auto ok = write_desktop(*desktop_path, df, app_id); !ok) {
+    restore_moved_src();
+    return std::unexpected(ok.error());
+  }
 
   std::optional<std::string> symlink_path = existing ? existing->symlink_path : std::nullopt;
 
@@ -642,13 +708,16 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   }
   rec.updated_at = now;
 
-  if (auto ok = db.upsert_app(rec); !ok) return std::unexpected(ok.error());
+  if (auto ok = db.upsert_app(rec); !ok) {
+    restore_moved_src();
+    return std::unexpected(ok.error());
+  }
   if (existing && existing->sha256 != rec.sha256) {
     if (auto ok = db.clear_available_update(app_id); !ok) return std::unexpected(ok.error());
   }
   if (existing && existing->desktop_path != rec.desktop_path && owned_desktop(existing->desktop_path, app_id))
     fs::remove(existing->desktop_path, ec);
-  if (publish && !opts.copy_instead_of_move && !opts.download_name) fs::remove(canon_src, ec);
+  if (publish && !opts.copy_instead_of_move && !opts.download_name && !moved_by_promote) fs::remove(canon_src, ec);
   if (!existing) {
     LaunchProfile lp;
     lp.app_id = app_id;
@@ -727,11 +796,17 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
   app.updated_at = now_iso();
 
   std::string desktop_error;
+  auto prof_res = db.get_launch_profile(app.id);
   if (auto extracted = extract_metadata(dest_path); extracted) {
     std::optional<fs::path> ic;
     if (extracted->icon) {
       fs::path ip = paths.icons_dir() / (app.id + "." + std::string(icon_kind_ext(extracted->icon->kind)));
       if (atomic_write_bytes(ip, extracted->icon->bytes, 0644)) {
+        if (app.icon_path && *app.icon_path != ip.string()) {
+          if (auto old_c = ensure_contained(*app.icon_path, paths.icons_dir()); old_c) {
+            fs::remove(*old_c, ec);
+          }
+        }
         app.icon_path = ip.string();
         ic = ip;
       }
@@ -740,14 +815,17 @@ std::expected<AppRecord, std::string> rollback_app(const Paths& paths,
     }
     DesktopFile df = extracted->desktop;
     df.rewrite_for_capsule(resolve_capsule_bin(paths), app.id, dest_path, ic, app.name);
-    if (auto prof = db.get_launch_profile(app.id); prof && !trim_ascii(prof->custom_wm_class).empty()) {
-      df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof->custom_wm_class)));
+    if (prof_res && !trim_ascii(prof_res->custom_wm_class).empty()) {
+      df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof_res->custom_wm_class)));
     }
     if (app.hidden) df.set("NoDisplay", "true");
     if (auto ok = write_desktop(app.desktop_path, df, app.id); !ok) desktop_error = ok.error();
   }
 
   if (auto ok = db.upsert_app(app); !ok) return std::unexpected(ok.error());
+  if (prof_res && prof_res->autostart) {
+    (void)set_app_autostart(paths, app, true, prof_res->autostart_delay);
+  }
   if (auto ok = db.clear_available_update(app.id); !ok) return std::unexpected(ok.error());
   fs::remove(*backup_path, ec);
   if (!desktop_error.empty()) return std::unexpected("rolled back, but desktop update failed: " + desktop_error);
