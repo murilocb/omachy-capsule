@@ -211,7 +211,7 @@ BarWidget {
   Timer {
     id: fallbackTimer
     interval: 300
-    onTriggered: if (!Store.service()) probeExecutable.running = true
+    onTriggered: if (!Store.service() && !probeExecutable.running && !probeProc.running) probeExecutable.running = true
   }
 
   Process {
@@ -223,8 +223,9 @@ BarWidget {
         Store.setCliMissing(true)
         fallbackTimer.interval = 30000
         fallbackTimer.restart()
-      } else {
+      } else if (!probeProc.running) {
         root.probeStdout = ""
+        probeProc.inFlight = true
         probeProc.running = true
       }
     }
@@ -232,11 +233,24 @@ BarWidget {
 
   Process {
     id: probeProc
+    property bool inFlight: false
     command: [root.capsuleBin, "--json", "status", "--brief"]
     stdout: SplitParser {
       onRead: function(line) { root.probeStdout += line + "\n" }
     }
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        root.probeStdout = ""
+        if (!Store.service()) {
+          Store.setCliMissing(true)
+          fallbackTimer.interval = 30000
+          fallbackTimer.restart()
+        }
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       if (Store.service()) return
       var env = Store.parseEnvelope(root.probeStdout)
       if (code === 0 && env.ok && env.data && Number.isInteger(env.data.total)) {
@@ -253,6 +267,9 @@ BarWidget {
   }
 
   Component.onDestruction: {
+    probeProc.inFlight = false
+    probeProc.running = false
+    probeExecutable.running = false
     if (unsubscribe) unsubscribe()
   }
 }

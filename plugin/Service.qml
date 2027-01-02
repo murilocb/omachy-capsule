@@ -138,7 +138,7 @@ Item {
     cliCompatible = false
     Store.setCliMissing(true)
     Store.setError(errMsg || strings.t("service.requireCli"))
-    initialize()
+    if (!executableProbe.running && !statusProc.running) initialize()
   }
 
   function loadSettings() {
@@ -539,8 +539,10 @@ Item {
   }
 
   function startWatcher() {
+    if (watchProc.running) return
     restartWatcher = false
     watchedFolder = Store.data.settings.appimages_dir
+    watchProc.inFlight = true
     watchProc.running = true
   }
 
@@ -558,22 +560,27 @@ Item {
     checkTimer.stop()
     restartWatcher = false
     watcherRetry.stop()
+    watchProc.inFlight = false
     watchProc.running = false
-    executableProbe.running = true
+    if (!executableProbe.running && !statusProc.running) executableProbe.running = true
   }
 
   Process {
     id: executableProbe
     command: ["/usr/bin/test", "-x", root.capsuleBin]
     onExited: function(code) {
-      Store.setCliMissing(code !== 0)
       if (code === 0) {
-        root.statusStdout = ""
-        statusProc.inFlight = true
-        statusProc.running = true
-      } else if (!buildProc.running) {
-        retryTimer.interval = 15000
-        retryTimer.restart()
+        if (!statusProc.running) {
+          root.statusStdout = ""
+          statusProc.inFlight = true
+          statusProc.running = true
+        }
+      } else {
+        Store.setCliMissing(true)
+        if (!buildProc.running) {
+          retryTimer.interval = 15000
+          retryTimer.restart()
+        }
       }
     }
   }
@@ -674,7 +681,14 @@ Item {
       if (!running && inFlight) {
         inFlight = false
         root.statusStdout = ""
-        root.handleCliStartFailure()
+        root.ready = false
+        root.cliCompatible = false
+        Store.setCliMissing(true)
+        Store.setError(strings.t("service.requireCli"))
+        if (!buildProc.running) {
+          retryTimer.interval = 15000
+          retryTimer.restart()
+        }
       }
     }
     onExited: function(code) {
@@ -1054,8 +1068,18 @@ Item {
   // Native Linux inotify watcher (`capsule sync --watch`)
   Process {
     id: watchProc
+    property bool inFlight: false
     command: [root.capsuleBin, "--json", "sync", "--watch"]
+    onRunningChanged: {
+      if (!running && inFlight) {
+        inFlight = false
+        if (root.ready && root.cliCompatible && Store.data.settings.watch_folder) {
+          root.handleCliStartFailure(strings.t("service.watchFailed"))
+        }
+      }
+    }
     onExited: function(code) {
+      inFlight = false
       if (root.restartWatcher) root.startWatcher()
       else if (root.ready && root.cliCompatible && Store.data.settings.watch_folder) {
         Store.setError(strings.t("service.watchFailed"))
@@ -1108,6 +1132,7 @@ Item {
     ready = false
     cliCompatible = false
     restartWatcher = false
+    watchProc.inFlight = false
     watchProc.running = false
     buildProc.inFlight = false
     buildProc.running = false

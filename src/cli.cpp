@@ -1123,11 +1123,8 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       if (auto ok = db.set_favorite((*app)->id, *favorite_change); !ok) return std::unexpected(ok.error());
     }
     if (mutated) {
-      if (autostart_changed) {
-        if (auto ok = set_app_autostart(paths, **app, prof.autostart, prof.autostart_delay); !ok) {
-          return std::unexpected(ok.error());
-        }
-      }
+      if (auto ok = db.upsert_launch_profile(prof); !ok) return std::unexpected(ok.error());
+      std::optional<DesktopFile> orig_desktop_df;
       if (wm_class_changed) {
         std::error_code ec;
         if (fs::is_regular_file((*app)->desktop_path, ec)) {
@@ -1135,17 +1132,25 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
           if (din) {
             std::string txt((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
             if (auto df = DesktopFile::parse(txt); df) {
+              orig_desktop_df = *df;
               if (!prof.custom_wm_class.empty()) df->set("StartupWMClass", prof.custom_wm_class);
               else if ((*app)->wm_class && !(*app)->wm_class->empty()) df->set("StartupWMClass", *(*app)->wm_class);
               else df->remove_key("StartupWMClass");
               if (auto ok = write_desktop((*app)->desktop_path, *df, (*app)->id); !ok) {
+                (void)db.upsert_launch_profile(*prof_res);
                 return std::unexpected(ok.error());
               }
             }
           }
         }
       }
-      if (auto ok = db.upsert_launch_profile(prof); !ok) return std::unexpected(ok.error());
+      if (autostart_changed) {
+        if (auto ok = set_app_autostart(paths, **app, prof.autostart, prof.autostart_delay); !ok) {
+          (void)db.upsert_launch_profile(*prof_res);
+          if (orig_desktop_df) (void)write_desktop((*app)->desktop_path, *orig_desktop_df, (*app)->id);
+          return std::unexpected(ok.error());
+        }
+      }
     }
     if (json) {
       Json out = prof.to_json();

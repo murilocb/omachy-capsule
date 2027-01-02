@@ -2698,6 +2698,35 @@ TEST_CASE(audit_pass3_resume_etag_and_transient_206) {
   run_case(2);
 }
 
+TEST_CASE(audit_pass4_config_atomicity_and_deferred_cleanup) {
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  EXPECT(paths.ensure_dirs().has_value());
+  auto db = Database::open(paths.db_path()).value();
+
+  fs::path af = paths.default_appimages_dir / "AtomApp.AppImage";
+  fs::create_directories(paths.default_appimages_dir);
+  write_synthetic_elf64(af, {65, 73, 2}, "DWARFS01atom", std::nullopt);
+  IntegrateOptions iopts;
+  iopts.in_place = true;
+  auto rec = integrate_appimage(paths, db, af, iopts).value();
+
+  {
+    std::ofstream foreign(rec.desktop_path, std::ios::trunc);
+    foreign << "[Desktop Entry]\nType=Application\nName=Foreign\nExec=/bin/true\n";
+  }
+
+  bool jmode = false;
+  auto cfg_res = run_cli({"config", rec.id, "--autostart", "true", "--wm-class", "CustomWM"}, paths, jmode);
+  EXPECT(!cfg_res.has_value());
+
+  auto prof_after = db.get_launch_profile(rec.id).value();
+  EXPECT(!prof_after.autostart);
+  EXPECT(prof_after.custom_wm_class.empty());
+  auto as_path = paths.autostart_file_for(rec.id).value();
+  EXPECT(!fs::exists(as_path));
+}
+
 } // namespace
 
 int main() {
@@ -2736,6 +2765,7 @@ int main() {
   Reg_audit_pass1_security_svg_desktop_bwrap_gitlab_and_cli t31;
   Reg_audit_pass2_svg_resume_and_doctor t32;
   Reg_audit_pass3_resume_etag_and_transient_206 t33;
+  Reg_audit_pass4_config_atomicity_and_deferred_cleanup t34;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

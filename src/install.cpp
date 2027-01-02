@@ -725,11 +725,13 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
     df.set("StartupWMClass", sanitize_desktop_value(trim_ascii(prof_res->custom_wm_class)));
   }
   if (keep_hidden) df.set("NoDisplay", "true");
-  if (auto ok = write_desktop(*desktop_path, df, app_id); !ok) {
-    cleanup_on_failure();
-    return std::unexpected(ok.error());
+  if (!existing) {
+    if (auto ok = write_desktop(*desktop_path, df, app_id); !ok) {
+      cleanup_on_failure();
+      return std::unexpected(ok.error());
+    }
+    created_desktop = true;
   }
-  created_desktop = true;
 
   std::optional<std::string> symlink_path = existing ? existing->symlink_path : std::nullopt;
 
@@ -769,6 +771,9 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   if (auto ok = db.upsert_app(rec); !ok) {
     cleanup_on_failure();
     return std::unexpected(ok.error());
+  }
+  if (existing) {
+    if (auto ok = write_desktop(*desktop_path, df, app_id); !ok) return std::unexpected(ok.error());
   }
   if (icon_path && existing && existing->icon_path && *existing->icon_path != icon_path->string()) {
     if (auto old_c = ensure_contained(*existing->icon_path, paths.icons_dir()); old_c) {
@@ -1029,6 +1034,8 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
     }
   }
 
+  if (auto ok = db.delete_app(app.id); !ok) return std::unexpected(ok.error());
+
   if (fs::path(app.desktop_path).parent_path() == paths.applications_dir && owned_desktop(app.desktop_path, app.id))
     fs::remove(app.desktop_path, ec);
   if (app.icon_path) {
@@ -1046,7 +1053,6 @@ std::expected<AppRecord, std::string> remove_app(const Paths& paths,
     }
   }
 
-  if (auto ok = db.delete_app(app.id); !ok) return std::unexpected(ok.error());
   refresh_desktop_database(paths.applications_dir);
   return app;
 }

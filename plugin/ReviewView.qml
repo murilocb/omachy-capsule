@@ -175,8 +175,12 @@ ColumnLayout {
         page.pendingReq = null
         page.output = ""
         page.errTail = ""
-        Store.setCliMissing(true)
-        page.reportErr(page.catalog.t("service.requireCli"))
+        if (page.host && typeof page.host.handleCliStartFailure === "function") {
+          page.host.handleCliStartFailure(page.catalog.t("service.requireCli"))
+        } else {
+          Store.setCliMissing(true)
+          page.reportErr(page.catalog.t("service.requireCli"))
+        }
         page.host.openView(page.importing ? "settings" : "library")
       }
     }
