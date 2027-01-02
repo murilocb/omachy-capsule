@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <mutex>
+#include <openssl/evp.h>
 #include <set>
 #include <sys/file.h>
 #include <thread>
@@ -231,7 +232,9 @@ std::expected<void, std::string> atomic_install_file(
     const fs::path& src,
     const fs::path& dest,
     uint32_t mode,
-    const std::function<std::expected<void, std::string>()>& before_replace, bool replace) {
+    const std::function<std::expected<void, std::string>()>& before_replace,
+    bool replace,
+    std::string* out_sha256) {
   if (!dest.has_parent_path()) return std::unexpected("destination has no parent directory");
   std::error_code ec;
   fs::create_directories(dest.parent_path(), ec);
@@ -252,6 +255,22 @@ std::expected<void, std::string> atomic_install_file(
     return std::unexpected("mkostemp failed");
   }
 
+  struct ShaGuard {
+    EVP_MD_CTX* ctx = nullptr;
+    ~ShaGuard() {
+      if (ctx) EVP_MD_CTX_free(ctx);
+    }
+  } sha;
+  if (out_sha256) {
+    sha.ctx = EVP_MD_CTX_new();
+    if (!sha.ctx || EVP_DigestInit_ex(sha.ctx, EVP_sha256(), nullptr) != 1) {
+      ::close(src_fd);
+      ::close(dst_fd);
+      ::unlink(tmpl.c_str());
+      return std::unexpected("failed to initialize SHA-256 context");
+    }
+  }
+
   std::vector<uint8_t> buf(64 * 1024);
   while (true) {
     ssize_t r = ::read(src_fd, buf.data(), buf.size());
@@ -263,6 +282,12 @@ std::expected<void, std::string> atomic_install_file(
       return std::unexpected("read error copying " + src.string());
     }
     if (r == 0) break;
+    if (sha.ctx && EVP_DigestUpdate(sha.ctx, buf.data(), static_cast<size_t>(r)) != 1) {
+      ::close(src_fd);
+      ::close(dst_fd);
+      ::unlink(tmpl.c_str());
+      return std::unexpected("failed to hash " + src.string());
+    }
     size_t woff = 0;
     while (woff < static_cast<size_t>(r)) {
       ssize_t w = ::write(dst_fd, buf.data() + woff, static_cast<size_t>(r) - woff);
@@ -283,6 +308,17 @@ std::expected<void, std::string> atomic_install_file(
     return std::unexpected("failed to persist " + dest.string());
   }
 
+  std::string computed_sha;
+  if (sha.ctx) {
+    uint8_t digest[EVP_MAX_MD_SIZE];
+    unsigned int dlen = 0;
+    if (EVP_DigestFinal_ex(sha.ctx, digest, &dlen) != 1) {
+      ::unlink(tmpl.c_str());
+      return std::unexpected("failed to finalize SHA-256 for " + src.string());
+    }
+    computed_sha = hex_encode(std::span<const uint8_t>(digest, dlen));
+  }
+
   if (before_replace) {
     if (auto ok = before_replace(); !ok) {
       ::unlink(tmpl.c_str());
@@ -292,6 +328,46 @@ std::expected<void, std::string> atomic_install_file(
 
   if (::renameat2(AT_FDCWD, tmpl.c_str(), AT_FDCWD, dest.c_str(), replace ? 0 : RENAME_NOREPLACE) != 0) {
     ::unlink(tmpl.c_str());
+    return std::unexpected("atomic rename into " + dest.string() + " failed");
+  }
+  if (out_sha256) *out_sha256 = std::move(computed_sha);
+  return {};
+}
+
+std::expected<void, std::string> atomic_promote_file(
+    const fs::path& src,
+    const fs::path& dest,
+    uint32_t mode,
+    const std::function<std::expected<void, std::string>()>& before_replace,
+    bool replace) {
+  if (!dest.has_parent_path()) return std::unexpected("destination has no parent directory");
+  std::error_code ec;
+  fs::create_directories(dest.parent_path(), ec);
+  if (ec) return std::unexpected("failed to create parent dir: " + ec.message());
+  if (src.parent_path() != dest.parent_path()) {
+    return atomic_install_file(src, dest, mode, before_replace, replace);
+  }
+
+  int fd = ::open(src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return std::unexpected("failed to open source " + src.string());
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    ::close(fd);
+    return std::unexpected("source is not a regular file: " + src.string());
+  }
+  bool flushed = ::fchmod(fd, static_cast<mode_t>(mode)) == 0 && ::fsync(fd) == 0;
+  if (::close(fd) != 0 || !flushed) {
+    return std::unexpected("failed to persist " + src.string());
+  }
+
+  if (before_replace) {
+    if (auto ok = before_replace(); !ok) return std::unexpected(ok.error());
+  }
+
+  if (::renameat2(AT_FDCWD, src.c_str(), AT_FDCWD, dest.c_str(), replace ? 0 : RENAME_NOREPLACE) != 0) {
+    if (errno == EXDEV) {
+      return atomic_install_file(src, dest, mode, nullptr, replace);
+    }
     return std::unexpected("atomic rename into " + dest.string() + " failed");
   }
   return {};
@@ -480,7 +556,7 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   if (publish && fs::exists(fs::symlink_status(dest_path, ec)))
     return std::unexpected("destination already exists: " + dest_path.string());
   if (existing && (publish || fs::weakly_canonical(existing->file_path, ec) != dest_path))
-    return std::unexpected("ID already belongs to another AppImage: " + app_id + " (use --id)");
+    return std::unexpected("ID already belongs to another AppImage: " + app_id);
   auto desktop_path = paths.desktop_file_for(app_id);
   if (!desktop_path) return std::unexpected(desktop_path.error());
   AppRecord rec;
@@ -491,14 +567,21 @@ std::expected<AppRecord, std::string> integrate_appimage_impl(
   std::string sha_val;
   if (prepared && !prepared->sha256.empty()) {
     sha_val = prepared->sha256;
+  } else if (opts.precomputed_sha256 && !opts.precomputed_sha256->empty()) {
+    sha_val = *opts.precomputed_sha256;
   } else {
     auto sha = sha256_file(canon_src);
     if (!sha) return std::unexpected(sha.error());
     sha_val = std::move(*sha);
   }
   if (publish) {
-    if (auto ok = atomic_install_file(canon_src, dest_path, 0755, nullptr, false); !ok)
-      return std::unexpected(ok.error());
+    if (opts.download_name) {
+      if (auto ok = atomic_promote_file(canon_src, dest_path, 0755, nullptr, false); !ok)
+        return std::unexpected(ok.error());
+    } else {
+      if (auto ok = atomic_install_file(canon_src, dest_path, 0755, nullptr, false); !ok)
+        return std::unexpected(ok.error());
+    }
   } else if (auto ok = set_file_mode(dest_path, 0755); !ok) return std::unexpected(ok.error());
 
   std::optional<fs::path> icon_path;

@@ -68,6 +68,10 @@ Panel {
   property string selectedAppId: ""
   property string confirmRemoveId: ""
   property string versionsAppId: ""
+  property string versionsRequestAppId: ""
+  property string pendingVersionsAppId: ""
+  property int versionsRequestSeq: 0
+  property int activeVersionsSeq: 0
   property var versionsList: []
   property bool versionsLoading: false
   property string versionsStdout: ""
@@ -82,7 +86,9 @@ Panel {
   property string catalogQuery: ""
   property string catalogCategory: ""
   property string catalogLoadedQuery: ""
+  property string catalogLoadedCategory: ""
   property string activeCatalogQuery: ""
+  property string activeCatalogCategory: ""
   property int catalogSearchSeq: 0
   property int activeCatalogSeq: 0
   property string pendingCatalogQuery: ""
@@ -91,6 +97,10 @@ Panel {
   property bool pendingCatalogAppend: false
   property bool catalogLoaded: false
   property var catalogResults: []
+  property var catalogIconMap: ({})
+  property var catalogIconBatch: ({})
+  property bool catalogIconBatchDirty: false
+  property var pendingCatalogIcons: []
   property bool catalogHasMore: false
   property bool catalogAppendMode: false
   property bool catalogRefreshOnly: false
@@ -542,20 +552,80 @@ Panel {
     restoreViewFocus(viewName)
   }
 
-  function findInstalledCatalogApp(kind, repo) {
-    var targetRepo = String(repo || "").trim().toLowerCase()
-    var targetKind = String(kind || "github").trim().toLowerCase()
-    if (!targetRepo) return null
+  readonly property var installedCatalogMap: {
+    var m = {}
     var arr = items || []
     for (var i = 0; i < arr.length; i++) {
       var src = arr[i] && arr[i].update_source
       if (!src || !src.repo) continue
-      if (String(src.kind || "").toLowerCase() === targetKind &&
-          String(src.repo).trim().toLowerCase() === targetRepo) {
-        return arr[i]
-      }
+      m[String(src.kind || "").toLowerCase() + ":" + String(src.repo).trim().toLowerCase()] = arr[i]
     }
-    return null
+    return m
+  }
+
+  function findInstalledCatalogApp(kind, repo) {
+    var targetRepo = String(repo || "").trim().toLowerCase()
+    var targetKind = String(kind || "github").trim().toLowerCase()
+    if (!targetRepo) return null
+    return installedCatalogMap[targetKind + ":" + targetRepo] || null
+  }
+
+  function flushCatalogIconBatch() {
+    if (!catalogIconBatchDirty) return
+    catalogIconBatchDirty = false
+    var next = {}
+    for (var k in catalogIconMap) next[k] = catalogIconMap[k]
+    for (var bk in catalogIconBatch) next[bk] = catalogIconBatch[bk]
+    catalogIconBatch = {}
+    catalogIconMap = next
+  }
+
+  function queueCatalogIconFetch(entries, appendMode) {
+    if (cliMissing || cliOutdated || !Array.isArray(entries) || entries.length === 0) return
+    var missing = []
+    var seen = {}
+    var seeded = false
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i]
+      if (!e || !e.icon_rel) continue
+      var rel = String(e.icon_rel)
+      if (e.icon_path) {
+        if (!catalogIconMap[rel]) {
+          catalogIconBatch[rel] = String(e.icon_path)
+          catalogIconBatchDirty = true
+          seeded = true
+        }
+        continue
+      }
+      if (catalogIconMap[rel] || catalogIconBatch[rel] || seen[rel]) continue
+      seen[rel] = true
+      missing.push(rel)
+      if (missing.length >= 30) break
+    }
+    if (seeded) flushCatalogIconBatch()
+    if (missing.length === 0) return
+    if (catalogIconProc.running) {
+      if (appendMode) {
+        var combined = (pendingCatalogIcons || []).slice()
+        for (var j = 0; j < missing.length && combined.length < 40; j++) {
+          if (combined.indexOf(missing[j]) === -1) combined.push(missing[j])
+        }
+        pendingCatalogIcons = combined
+      } else {
+        pendingCatalogIcons = missing
+        catalogIconProc.running = false
+      }
+      return
+    }
+    startCatalogIconProc(missing)
+  }
+
+  function startCatalogIconProc(rels) {
+    if (!Array.isArray(rels) || rels.length === 0) return
+    var args = [capsuleBin, "--json", "catalog-icons"]
+    for (var i = 0; i < rels.length && i < 40; i++) args.push(String(rels[i]))
+    catalogIconProc.command = args
+    catalogIconProc.running = true
   }
 
   function showAppInLibrary(app) {
@@ -657,10 +727,13 @@ Panel {
       pendingCatalogRefresh = false
       pendingCatalogAppend = false
       catalogLoadedQuery = ""
+      catalogLoadedCategory = ""
       catalogResults = []
       catalogLoaded = false
       catalogHasMore = false
       catalogSelectedIndex = 0
+      pendingCatalogIcons = []
+      if (catalogIconProc.running) catalogIconProc.running = false
       return
     }
     if (catalogSearchProc.running) {
@@ -673,6 +746,7 @@ Panel {
     catalogSearchSeq += 1
     activeCatalogSeq = catalogSearchSeq
     activeCatalogQuery = trimmed
+    activeCatalogCategory = catalogCategory
     pendingCatalogPending = false
     pendingCatalogQuery = ""
     pendingCatalogRefresh = false
@@ -697,12 +771,22 @@ Panel {
   }
 
   function loadVersions(appId) {
-    if (cliMissing || cliOutdated || !appId || versionsProc.running) return
-    versionsAppId = String(appId)
+    if (cliMissing || cliOutdated || !appId) return
+    var idStr = String(appId)
+    versionsRequestSeq += 1
+    versionsAppId = idStr
     versionsList = []
     versionsStdout = ""
     versionsLoading = true
-    versionsProc.command = [capsuleBin, "--json", "versions", String(appId), "--limit", "15"]
+    if (versionsProc.running) {
+      pendingVersionsAppId = idStr
+      versionsProc.running = false
+      return
+    }
+    activeVersionsSeq = versionsRequestSeq
+    versionsRequestAppId = idStr
+    pendingVersionsAppId = ""
+    versionsProc.command = [capsuleBin, "--json", "versions", idStr, "--limit", "15"]
     versionsProc.running = true
   }
 
@@ -784,6 +868,7 @@ Panel {
       root.catalogLoading = false
       var stale = root.activeCatalogSeq !== root.catalogSearchSeq
       var finishedQuery = root.activeCatalogQuery
+      var finishedCategory = root.activeCatalogCategory
       var wasAppend = root.catalogAppendMode
       var wasRefreshOnly = root.catalogRefreshOnly
       root.catalogAppendMode = false
@@ -794,6 +879,7 @@ Panel {
         if (wasRefreshOnly) {
           if (code === 0 && env.ok) {
             root.catalogLoadedQuery = ""
+            root.catalogLoadedCategory = ""
             root.catalogResults = []
             root.catalogLoaded = false
             root.catalogHasMore = false
@@ -805,6 +891,7 @@ Panel {
         } else if (code === 0 && env.ok && Array.isArray(env.data)) {
           root.catalogLoaded = true
           root.catalogLoadedQuery = finishedQuery
+          root.catalogLoadedCategory = finishedCategory
           var page = env.data
           var hasMore = page.length > 30
           if (hasMore) page = page.slice(0, 30)
@@ -815,10 +902,12 @@ Panel {
             root.catalogResults = page
             root.catalogSelectedIndex = 0
           }
+          root.queueCatalogIconFetch(page, wasAppend)
         } else {
           if (!wasAppend) {
             root.catalogLoaded = true
             root.catalogLoadedQuery = finishedQuery
+            root.catalogLoadedCategory = finishedCategory
             root.catalogResults = []
             root.catalogHasMore = false
             root.catalogSelectedIndex = 0
@@ -839,15 +928,60 @@ Panel {
     }
   }
 
+  Timer {
+    id: catalogIconFlushTimer
+    interval: 80
+    repeat: false
+    onTriggered: root.flushCatalogIconBatch()
+  }
+
+  Process {
+    id: catalogIconProc
+    stdout: SplitParser {
+      onRead: function(line) {
+        var t = String(line || "").trim()
+        if (!t || t[0] !== "{") return
+        try {
+          var ev = JSON.parse(t)
+          if (ev.event === "icon" && ev.rel && ev.path) {
+            root.catalogIconBatch[String(ev.rel)] = String(ev.path)
+            root.catalogIconBatchDirty = true
+            if (!catalogIconFlushTimer.running) catalogIconFlushTimer.start()
+          }
+        } catch (e) {}
+      }
+    }
+    onExited: function(code) {
+      catalogIconFlushTimer.stop()
+      root.flushCatalogIconBatch()
+      if (root.pendingCatalogIcons && root.pendingCatalogIcons.length > 0) {
+        var nextIcons = root.pendingCatalogIcons
+        root.pendingCatalogIcons = []
+        root.startCatalogIconProc(nextIcons)
+      }
+    }
+  }
+
   Process {
     id: versionsProc
     stdout: SplitParser {
       onRead: function(line) { root.versionsStdout += line + "\n" }
     }
     onExited: function(code) {
-      root.versionsLoading = false
+      var pending = root.pendingVersionsAppId
+      var stale = root.activeVersionsSeq !== root.versionsRequestSeq || root.versionsAppId !== root.versionsRequestAppId
       var env = Store.parseEnvelope(root.versionsStdout)
       root.versionsStdout = ""
+      if (pending !== "") {
+        root.pendingVersionsAppId = ""
+        root.activeVersionsSeq = root.versionsRequestSeq
+        root.versionsRequestAppId = pending
+        versionsProc.command = [root.capsuleBin, "--json", "versions", pending, "--limit", "15"]
+        versionsProc.running = true
+        return
+      }
+      root.versionsLoading = false
+      if (stale) return
       if (code === 0 && env.ok && Array.isArray(env.data)) {
         root.versionsList = env.data
       } else {
@@ -972,10 +1106,11 @@ Panel {
       }
 
       Keys.onPressed: function(ev) {
+        if (root.cliMissing) return
         if (ev.modifiers & Qt.ControlModifier) {
           if (ev.key === Qt.Key_F) {
             root.openView("library")
-            libraryView.searchInput.selectAll()
+            if (root.items.length > 0 && libraryView.searchInput) libraryView.searchInput.selectAll()
             ev.accepted = true
             return
           }
@@ -1018,6 +1153,48 @@ Panel {
           if (ev.key === Qt.Key_2) { root.openView("catalog"); ev.accepted = true; return }
           if (ev.key === Qt.Key_3) { root.openView("add"); ev.accepted = true; return }
           if (ev.key === Qt.Key_4) { root.openView("settings"); ev.accepted = true; return }
+          return
+        }
+        if (root.activeView === "library" && root.inspectorTab === "overview" && root.filteredItems.length > 0) {
+          if (ev.key === Qt.Key_Down) {
+            root.selectedIndex = Math.min(root.filteredItems.length - 1, root.selectedIndex + 1)
+            libraryView.ensureSelectedVisible()
+            ev.accepted = true
+          } else if (ev.key === Qt.Key_Up) {
+            root.selectedIndex = Math.max(0, root.selectedIndex - 1)
+            libraryView.ensureSelectedVisible()
+            ev.accepted = true
+          } else if (ev.key === Qt.Key_PageDown || ev.key === Qt.Key_PageUp) {
+            var lDelta = ev.key === Qt.Key_PageDown ? libraryView.listPageSize : -libraryView.listPageSize
+            root.selectedIndex = Math.max(0, Math.min(root.filteredItems.length - 1, root.selectedIndex + lDelta))
+            libraryView.ensureSelectedVisible()
+            ev.accepted = true
+          } else if (ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter) {
+            if (root.selectedApp && root.selectedApp.file_exists !== false) {
+              var lsvc = Store.service()
+              if (lsvc) lsvc.launchApp(root.selectedApp.id, (ev.modifiers & Qt.ShiftModifier) !== 0)
+              root.dismissIfUnpinned()
+            }
+            ev.accepted = true
+          }
+        } else if (root.activeView === "catalog" && (root.catalogResults || []).length > 0) {
+          if (ev.key === Qt.Key_Down) {
+            root.catalogSelectedIndex = Math.min(root.catalogResults.length - 1, root.catalogSelectedIndex + 1)
+            catalogView.ensureSelectedVisible()
+            ev.accepted = true
+          } else if (ev.key === Qt.Key_Up) {
+            root.catalogSelectedIndex = Math.max(0, root.catalogSelectedIndex - 1)
+            catalogView.ensureSelectedVisible()
+            ev.accepted = true
+          } else if (ev.key === Qt.Key_PageDown || ev.key === Qt.Key_PageUp) {
+            var cDelta = ev.key === Qt.Key_PageDown ? catalogView.listPageSize : -catalogView.listPageSize
+            root.catalogSelectedIndex = Math.max(0, Math.min(root.catalogResults.length - 1, root.catalogSelectedIndex + cDelta))
+            catalogView.ensureSelectedVisible()
+            ev.accepted = true
+          } else if (ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter) {
+            if (!root.catalogLoading) catalogView.triggerSelectedEntry()
+            ev.accepted = true
+          }
         }
       }
 
@@ -1179,7 +1356,7 @@ Panel {
             enabled: !root.syncing && !root.cliMissing
             onClicked: {
               var svc = Store.service()
-              if (svc) svc.syncFolder(false)
+              if (svc) svc.syncFolder()
             }
           }
 
@@ -1405,6 +1582,8 @@ Panel {
   }
 
   Component.onDestruction: {
+    catalogIconFlushTimer.stop()
+    catalogIconProc.running = false
     if (unsubscribe) unsubscribe()
   }
 }

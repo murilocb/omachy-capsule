@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <sys/stat.h>
 #include <thread>
@@ -181,6 +182,7 @@ find_running_for_apps(const std::vector<AppRecord>& apps) {
 
   std::map<fs::path, std::string> by_canonical;
   std::map<std::string, std::string> by_basename;
+  std::set<std::string> ambiguous_basenames;
   std::error_code ec;
 
   for (const auto& app : apps) {
@@ -189,7 +191,15 @@ find_running_for_apps(const std::vector<AppRecord>& apps) {
     if (ec) canon = p;
     by_canonical[canon] = app.id;
     std::string base = canon.filename().string();
-    if (!base.empty()) by_basename[base] = app.id;
+    if (!base.empty()) {
+      if (!ambiguous_basenames.contains(base)) {
+        auto [it, inserted] = by_basename.emplace(base, app.id);
+        if (!inserted && it->second != app.id) {
+          by_basename.erase(it);
+          ambiguous_basenames.insert(std::move(base));
+        }
+      }
+    }
   }
 
   std::vector<std::pair<fs::path, std::string>> mount_to_app;

@@ -12,6 +12,7 @@ ColumnLayout {
   required property var host
   required property var catalog
   property alias searchInput: catalogSearchField
+  readonly property int listPageSize: catalogList.pageSize
   Layout.fillWidth: true
   Layout.fillHeight: true
   visible: !host.cliMissing && host.activeView === "catalog"
@@ -165,7 +166,8 @@ ColumnLayout {
       }
       onAccepted: {
         var trimmed = text.trim()
-        if (trimmed !== host.catalogLoadedQuery || !host.catalogLoaded || (host.catalogResults || []).length === 0) {
+        if (trimmed !== host.catalogLoadedQuery || host.catalogCategory !== host.catalogLoadedCategory ||
+            !host.catalogLoaded || (host.catalogResults || []).length === 0) {
           catalogPage.triggerSearch(text, false, false)
         } else if (!host.catalogLoading) {
           catalogPage.triggerSelectedEntry()
@@ -414,6 +416,8 @@ ColumnLayout {
       clip: true
       boundsBehavior: Flickable.StopAtBounds
       spacing: Style.space(6)
+      reuseItems: true
+      cacheBuffer: Style.space(120)
       model: host.catalogResults || []
       readonly property int pageSize: Math.max(1, Math.floor(height * count / Math.max(1, contentHeight)))
       readonly property real scrollOffset: contentY - originY
@@ -447,6 +451,14 @@ ColumnLayout {
         readonly property bool alreadyInstalled: installedApp !== null
         readonly property string installSpec: String(modelData.kind || "github") + ":" + String(modelData.repo || "")
         readonly property bool installingThis: !!host.catalogInstall && host.catalogInstall.spec === installSpec
+        readonly property string resolvedIconPath: {
+          if (installedApp && installedApp.icon_path) return String(installedApp.icon_path)
+          if (modelData && modelData.icon_path) return String(modelData.icon_path)
+          if (modelData && modelData.icon_rel && host.catalogIconMap && host.catalogIconMap[modelData.icon_rel]) {
+            return String(host.catalogIconMap[modelData.icon_rel])
+          }
+          return ""
+        }
         readonly property string projectUrl: {
           var hp = String(modelData.homepage || "").trim()
           if (/^https:\/\//i.test(hp)) return hp
@@ -473,7 +485,41 @@ ColumnLayout {
           id: catRow
           anchors.fill: parent
           anchors.margins: Style.space(8)
-          spacing: Style.space(8)
+          spacing: Style.space(9)
+
+          Rectangle {
+            Layout.preferredWidth: Style.space(34)
+            Layout.preferredHeight: Style.space(34)
+            Layout.alignment: Qt.AlignVCenter
+            radius: Style.cornerRadius
+            color: Util.alpha(host.fg, 0.08)
+            border.width: 1
+            border.color: Util.alpha(host.fg, 0.10)
+
+            Image {
+              id: catIcon
+              anchors.fill: parent
+              anchors.margins: Style.space(3)
+              visible: catCard.resolvedIconPath !== "" && status === Image.Ready
+              source: catCard.resolvedIconPath ? ("file://" + catCard.resolvedIconPath) : ""
+              fillMode: Image.PreserveAspectFit
+              asynchronous: true
+              smooth: true
+              cache: true
+              sourceSize.width: 64
+              sourceSize.height: 64
+            }
+
+            Text {
+              anchors.centerIn: parent
+              visible: !catIcon.visible
+              text: "\uf487"
+              textFormat: Text.PlainText
+              font.family: host.fontFam
+              font.pixelSize: Style.font.icon * 1.05
+              color: host.fgDim
+            }
+          }
 
           ColumnLayout {
             Layout.fillWidth: true

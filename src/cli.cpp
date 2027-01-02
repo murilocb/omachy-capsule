@@ -146,6 +146,30 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
   const bool json = out_json_mode;
 
   // `pick-file` and `preview` do not require opening the DB
+  if (cmd == "catalog-icons") {
+    std::vector<std::string> rels;
+    for (size_t i = 1; i < args.size(); ++i) rels.push_back(args[i]);
+    NetCancelSignalGuard sig_guard;
+    auto fetched = fetch_catalog_icons(paths, rels, [&](const std::string& rel, const std::string& path_str) {
+      if (json) {
+        Json ev = Json::object();
+        ev["event"] = "icon";
+        ev["rel"] = rel;
+        ev["path"] = path_str;
+        std::cout << ev.dump() << std::endl;
+      }
+    });
+    if (!fetched) return std::unexpected(fetched.error());
+    if (json) {
+      Json o = Json::object();
+      for (const auto& [k, v] : *fetched) o[k] = v;
+      print_json_ok(o);
+    } else {
+      for (const auto& [k, v] : *fetched) std::cout << k << " -> " << v << "\n";
+    }
+    return {};
+  }
+
   if (cmd == "pick-file") {
     std::string kind = "appimage";
     for (size_t i = 1; i < args.size(); ++i) {
@@ -491,7 +515,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
     std::optional<std::string> downloaded_etag;
     if (source.starts_with("https://") || source.starts_with("http://")) {
       if (!allow_unverified)
-        return std::unexpected("direct links lack a trusted digest (use --allow-unverified for a trusted download)");
+        return std::unexpected("direct links lack a trusted checksum (enable 'Allow unverified downloads' only if you trust the source)");
       if (auto ok = paths.ensure_dirs(); !ok) return std::unexpected(ok.error());
       auto settings = db.get_settings(paths);
       if (!settings) return std::unexpected(settings.error());
@@ -521,6 +545,7 @@ std::expected<void, std::string> run_cli(const std::vector<std::string>& raw_arg
       downloaded_url = *valid;
       downloaded_etag = dl->etag;
       opts.download_name = fname;
+      opts.precomputed_sha256 = dl->sha256;
       local_path = tmp_path;
     } else {
       local_path = expand_tilde(source, paths.home_dir);

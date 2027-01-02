@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <netinet/in.h>
+#include <sqlite3.h>
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -2061,6 +2062,179 @@ TEST_CASE(v093_catalog_dedup_ranking_pagination_like_escape_and_auto_update_veri
   EXPECT(::lstat(paths.state_dir.c_str(), &st_after_fix) == 0 && (st_after_fix.st_mode & 0077) == 0);
 }
 
+TEST_CASE(catalog_icons_fast_io_schema_v6_and_json_parser) {
+  EXPECT(validate_catalog_icon_rel("Obsidian/icons/128x128/obsidian.png") == "Obsidian/icons/128x128/obsidian.png");
+  EXPECT(validate_catalog_icon_rel("5DO/icons/scalable/5do.svg") == "5DO/icons/scalable/5do.svg");
+  EXPECT(validate_catalog_icon_rel("3dco-plus/icons/512x512/3dco+.png") == "3dco-plus/icons/512x512/3dco+.png");
+  EXPECT(!validate_catalog_icon_rel("").has_value());
+  EXPECT(!validate_catalog_icon_rel("../evil.png").has_value());
+  EXPECT(!validate_catalog_icon_rel("/abs/icon.png").has_value());
+  EXPECT(!validate_catalog_icon_rel("app/../icon.png").has_value());
+  EXPECT(!validate_catalog_icon_rel("app/icon.svgz").has_value());
+  EXPECT(!validate_catalog_icon_rel("app/.DirIcon").has_value());
+  EXPECT(!validate_catalog_icon_rel("app/a\nb.png").has_value());
+  EXPECT(!validate_catalog_icon_rel("single.png").has_value());
+  EXPECT(!validate_catalog_icon_rel("a\\b.png").has_value());
+  EXPECT(!validate_catalog_icon_rel("app/icons//icon.png").has_value());
+
+  Json icon_feed = Json::parse(R"JSON({
+    "items": [
+      {
+        "name": "Obsidian",
+        "description": "Knowledge base",
+        "categories": ["Office"],
+        "icons": ["../bad.png", "Obsidian/icons/128x128/obsidian.svgz", "Obsidian/icons/128x128/obsidian.png"],
+        "links": [
+          {"type": "GitHub", "url": "obsidianmd/obsidian-releases"},
+          {"type": "Homepage", "url": "https://obsidian.md"}
+        ]
+      }
+    ]
+  })JSON").value();
+  auto filtered = filter_catalog_json(icon_feed, "obsidian", 5);
+  EXPECT(filtered.size() == 1);
+  EXPECT(filtered[0].icon_rel == "Obsidian/icons/128x128/obsidian.png");
+  Json fj = filtered[0].to_json();
+  EXPECT(fj.get_string("icon_rel") == "Obsidian/icons/128x128/obsidian.png");
+
+  TempDir tmp;
+  Paths paths = Paths::in_dir(tmp.path);
+  EXPECT(paths.ensure_dirs().has_value());
+  EXPECT(paths.catalog_icons_dir() == paths.cache_dir / "catalog-icons");
+  EXPECT(catalog_icon_cache_path(paths, "Obsidian/icons/128x128/obsidian.png").extension() == ".png");
+  EXPECT(catalog_icon_cache_path(paths, "5DO/icons/scalable/5do.svg").extension() == ".svg");
+  EXPECT(catalog_icon_cache_path(paths, "Obsidian/icons/128x128/obsidian.png").parent_path() == paths.catalog_icons_dir());
+
+  {
+    fs::path v5_db_path = tmp.path / "legacy-v5.db";
+    sqlite3* raw = nullptr;
+    EXPECT(sqlite3_open(v5_db_path.c_str(), &raw) == SQLITE_OK);
+    const char* v5_sql = R"SQL(
+      CREATE TABLE apps (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, file_path TEXT NOT NULL, desktop_path TEXT NOT NULL,
+        icon_path TEXT, version TEXT, format TEXT NOT NULL, arch TEXT NOT NULL DEFAULT 'unknown',
+        wm_class TEXT, comment TEXT, categories TEXT, symlink_path TEXT, sha256 TEXT,
+        size_bytes INTEGER NOT NULL DEFAULT 0, backup_path TEXT, backup_version TEXT, backup_sha256 TEXT,
+        hidden INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0, custom_name TEXT,
+        file_mtime INTEGER NOT NULL DEFAULT 0, last_launched_at TEXT, launch_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE INDEX idx_apps_file_path ON apps(file_path);
+      CREATE UNIQUE INDEX unique_app_file ON apps(file_path);
+      CREATE TABLE update_history (id INTEGER PRIMARY KEY AUTOINCREMENT, app_id TEXT NOT NULL);
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO settings(key, value) VALUES ('catalog_synced_mtime', '99999');
+      CREATE TABLE catalog_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+        categories TEXT NOT NULL DEFAULT '', github TEXT, download_url TEXT, homepage TEXT,
+        install_target TEXT NOT NULL
+      );
+      CREATE VIRTUAL TABLE catalog_fts USING fts5(
+        name, description, categories, github, content='catalog_entries', content_rowid='id', tokenize='trigram'
+      );
+      PRAGMA user_version = 5;
+    )SQL";
+    EXPECT(sqlite3_exec(raw, v5_sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(raw);
+
+    auto migrated = Database::open(v5_db_path).value();
+    EXPECT(migrated.catalog_synced_mtime() == 0);
+
+    std::vector<CatalogRow> rows = {
+        {.name = "Obsidian", .description = "Markdown notes", .categories = "Office",
+         .github = "obsidianmd/obsidian-releases", .download_url = std::nullopt,
+         .homepage = "https://obsidian.md", .icon = "Obsidian/icons/128x128/obsidian.png",
+         .install_target = "github:obsidianmd/obsidian-releases"},
+    };
+    EXPECT(migrated.replace_catalog_entries(rows, 54321).has_value());
+    auto b = migrated.search_catalog_index("", 5).value();
+    auto f = migrated.search_catalog_index("obsid", 5).value();
+    auto l = migrated.search_catalog_index("ob", 5).value();
+    EXPECT(b.size() == 1 && b[0].icon == "Obsidian/icons/128x128/obsidian.png");
+    EXPECT(f.size() == 1 && f[0].icon == "Obsidian/icons/128x128/obsidian.png");
+    EXPECT(l.size() == 1 && l[0].icon == "Obsidian/icons/128x128/obsidian.png");
+
+    sqlite3* check = nullptr;
+    EXPECT(sqlite3_open(v5_db_path.c_str(), &check) == SQLITE_OK);
+    auto query_int = [&](const char* sql) -> int {
+      sqlite3_stmt* st = nullptr;
+      EXPECT(sqlite3_prepare_v2(check, sql, -1, &st, nullptr) == SQLITE_OK);
+      int val = (sqlite3_step(st) == SQLITE_ROW) ? sqlite3_column_int(st, 0) : -1;
+      sqlite3_finalize(st);
+      return val;
+    };
+    EXPECT(query_int("PRAGMA user_version") == 6);
+    EXPECT(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='update_history'") == 0);
+    EXPECT(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_apps_file_path'") == 0);
+    EXPECT(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='unique_app_file'") == 1);
+    sqlite3_close(check);
+  }
+
+  auto db = Database::open(paths.db_path()).value();
+  std::string rel = "Obsidian/icons/128x128/obsidian.png";
+  fs::path cached_icon = catalog_icon_cache_path(paths, rel);
+  auto png = make_minimal_png(64, 64, false);
+  {
+    std::ofstream pf(cached_icon, std::ios::binary);
+    pf.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+  }
+  std::vector<std::pair<std::string, std::string>> ready_events;
+  auto icon_map = fetch_catalog_icons(
+      paths, {rel, "../bad.png"},
+      [&](const std::string& r, const std::string& pth) { ready_events.emplace_back(r, pth); }).value();
+  EXPECT(icon_map.size() == 1 && icon_map[rel] == cached_icon.string());
+  EXPECT(ready_events.size() == 1 && ready_events[0].first == rel && ready_events[0].second == cached_icon.string());
+
+  {
+    std::ofstream ff(paths.state_dir / "appimagehub-feed.json");
+    ff << icon_feed.dump();
+  }
+  auto found = search_catalog(paths, "obsidian", 5, false, &db).value();
+  EXPECT(found.size() == 1);
+  EXPECT(found[0].icon_rel == rel);
+  EXPECT(found[0].icon_path == cached_icon.string());
+
+  fs::path io_src = tmp.path / "io_src.bin";
+  fs::path io_dst = tmp.path / "io_dst.bin";
+  {
+    std::ofstream f(io_src, std::ios::binary);
+    f << std::string(4096, 'A') << "payload-tail";
+  }
+  std::string streamed_sha;
+  EXPECT(atomic_install_file(io_src, io_dst, 0755, {}, true, &streamed_sha).has_value());
+  EXPECT(streamed_sha == sha256_file(io_dst).value());
+  struct stat st_dst{};
+  EXPECT(::stat(io_dst.c_str(), &st_dst) == 0 && (st_dst.st_mode & 0777) == 0755);
+
+  fs::path staged = tmp.path / "staged.tmp";
+  fs::path promoted = tmp.path / "promoted.AppImage";
+  {
+    std::ofstream f(staged, std::ios::binary);
+    f << "promoted-binary-body";
+  }
+  EXPECT(atomic_promote_file(staged, promoted, 0755, {}, true).has_value());
+  EXPECT(!fs::exists(staged) && fs::exists(promoted));
+  EXPECT(::stat(promoted.c_str(), &st_dst) == 0 && (st_dst.st_mode & 0777) == 0755);
+
+  fs::path staged2 = tmp.path / "staged2.tmp";
+  {
+    std::ofstream f(staged2, std::ios::binary);
+    f << "should-not-overwrite";
+  }
+  EXPECT(!atomic_promote_file(staged2, promoted, 0755, {}, false).has_value());
+  EXPECT(sha256_file(promoted).value() == sha256_bytes(std::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>("promoted-binary-body"), 20)));
+
+  std::string long_plain(2048, 'k');
+  EXPECT(Json::parse("\"" + long_plain + "\"").value().as_string() == long_plain);
+  EXPECT(Json::parse(R"JSON("hello\nworld\t\"quoted\"\\slash\/end")JSON").value().as_string() ==
+         "hello\nworld\t\"quoted\"\\slash/end");
+  EXPECT(Json::parse("\"café 🚀 ☃\"").value().as_string() == "café 🚀 ☃");
+  EXPECT(Json::parse(R"JSON("\u00e9 \uD83D\uDE80")JSON").value().as_string() == "é 🚀");
+  EXPECT(!Json::parse(std::string("\"bad\x01str\"")).has_value());
+  EXPECT(!Json::parse("\"unterminated").has_value());
+}
+
 } // namespace
 
 int main() {
@@ -2094,6 +2268,7 @@ int main() {
   Reg_v080_parser_hardening_verify_history_themes_and_completions t26;
   Reg_v090_sandbox_dns_proc_tracking_stdin_tokens_sig_and_hardening t27;
   Reg_v093_catalog_dedup_ranking_pagination_like_escape_and_auto_update_verified t28;
+  Reg_catalog_icons_fast_io_schema_v6_and_json_parser t29;
   std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
   return g_failed == 0 ? 0 : 1;
 }

@@ -33,6 +33,7 @@ std::expected<Paths, std::string> Paths::from_env() {
   fs::path xdg_data = env_abs_path("XDG_DATA_HOME").value_or(home_dir / ".local/share");
   fs::path xdg_state = env_abs_path("XDG_STATE_HOME").value_or(home_dir / ".local/state");
   fs::path xdg_config = env_abs_path("XDG_CONFIG_HOME").value_or(home_dir / ".config");
+  fs::path xdg_cache = env_abs_path("XDG_CACHE_HOME").value_or(home_dir / ".cache");
 
   Paths p;
   p.home_dir = home_dir;
@@ -42,6 +43,7 @@ std::expected<Paths, std::string> Paths::from_env() {
   p.data_dir = xdg_data / "capsule";
   p.state_dir = xdg_state / "capsule";
   p.config_dir = xdg_config / "capsule";
+  p.cache_dir = xdg_cache / "capsule";
   p.bin_dir = home_dir / ".local/bin";
   p.default_appimages_dir = home_dir / "AppImages";
   return p;
@@ -53,6 +55,7 @@ Paths Paths::in_dir(const fs::path& root) {
   p.data_dir = root / "share/capsule";
   p.state_dir = root / "state/capsule";
   p.config_dir = root / "config/capsule";
+  p.cache_dir = root / "cache/capsule";
   p.applications_dir = root / "share/applications";
   p.autostart_dir = root / "config/autostart";
   p.bin_dir = root / "bin";

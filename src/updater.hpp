@@ -52,6 +52,8 @@ struct CatalogEntry {
   std::string kind;
   std::string repo;
   std::optional<std::string> homepage;
+  std::optional<std::string> icon_rel;
+  std::optional<std::string> icon_path;
   std::vector<std::string> categories;
 
   Json to_json() const;
@@ -148,6 +150,13 @@ std::vector<CatalogEntry> filter_catalog_json(
     size_t limit,
     std::optional<std::string_view> category = std::nullopt,
     size_t offset = 0);
+
+std::optional<std::string> validate_catalog_icon_rel(std::string_view raw);
+fs::path catalog_icon_cache_path(const Paths& paths, std::string_view icon_rel);
+std::expected<std::map<std::string, std::string>, std::string> fetch_catalog_icons(
+    const Paths& paths,
+    const std::vector<std::string>& icon_rels,
+    const std::function<void(const std::string&, const std::string&)>& on_ready = nullptr);
 
 struct RepoSpec {
   std::string kind; // "github" | "gitlab" | "codeberg"

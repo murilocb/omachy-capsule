@@ -12,6 +12,7 @@ Item {
   required property var catalog
   id: libraryPage
   property alias searchInput: searchField
+  readonly property int listPageSize: listFlick.pageSize
   readonly property bool canLaunch: !!host.selectedApp && host.selectedApp.file_exists !== false
 
   function ensureSelectedVisible() {
@@ -84,7 +85,7 @@ Item {
         bordered: true
         onClicked: {
           var svc = host.service ? host.service() : Store.service()
-          if (svc) svc.syncFolder(false)
+          if (svc) svc.syncFolder()
         }
       }
     }
@@ -400,7 +401,7 @@ Item {
                   fillMode: Image.PreserveAspectFit
                   asynchronous: true
                   smooth: true
-                  cache: false
+                  cache: true
                   sourceSize.width: 64
                   sourceSize.height: 64
                 }
@@ -607,7 +608,7 @@ Item {
               fillMode: Image.PreserveAspectFit
               asynchronous: true
               smooth: true
-              cache: false
+              cache: true
               sourceSize.width: 128
               sourceSize.height: 128
             }

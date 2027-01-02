@@ -48,7 +48,7 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: Style.space(4)
     Repeater {
-      model: ["github", "gitlab", "codeberg", "zsync", "electron-yml", "static"]
+      model: ["github", "gitlab", "codeberg", "forgejo", "zsync", "electron-yml", "static"]
       delegate: Button {
         required property string modelData
         text: modelData

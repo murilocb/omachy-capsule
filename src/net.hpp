@@ -1,9 +1,11 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -87,10 +89,15 @@ public:
       uint32_t hash_flags = kHashAll) const;
 
 private:
+  struct DnsCacheEntry {
+    std::string resolve_entry;
+    std::chrono::steady_clock::time_point expires_at;
+  };
   void* acquire_easy_handle() const;
 
   bool allow_local_http_ = false;
   mutable void* curl_handle_ = nullptr;
+  mutable std::map<std::string, DnsCacheEntry> dns_cache_;
 };
 
 std::expected<std::string, std::string> validate_url_policy(std::string_view raw_url,

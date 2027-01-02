@@ -55,6 +55,7 @@ struct CatalogRow {
   std::optional<std::string> github;
   std::optional<std::string> download_url;
   std::optional<std::string> homepage;
+  std::optional<std::string> icon;
   std::string install_target;
 };
 

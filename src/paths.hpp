@@ -18,6 +18,7 @@ struct Paths {
   fs::path data_dir;
   fs::path state_dir;
   fs::path config_dir;
+  fs::path cache_dir;
   fs::path applications_dir;
   fs::path autostart_dir;
   fs::path bin_dir;
@@ -34,6 +35,7 @@ struct Paths {
   fs::path tokens_path() const { return config_dir / "tokens.json"; }
   fs::path catalog_cache_path() const { return state_dir / "appimagehub-feed.json"; }
   fs::path catalog_etag_path() const { return state_dir / "appimagehub-feed.etag"; }
+  fs::path catalog_icons_dir() const { return cache_dir / "catalog-icons"; }
 
   std::expected<void, std::string> ensure_dirs(bool tighten_modes = true) const;
   std::expected<fs::path, std::string> desktop_file_for(std::string_view app_id) const;

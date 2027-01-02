@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -219,6 +221,23 @@ std::optional<fs::path> start_dbus_proxy(const Paths& paths,
   fs::path dir = paths.state_dir / "sandboxes";
   fs::create_directories(dir, ec);
   (void)set_file_mode(dir, 0700);
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    std::string fname = entry.path().filename().string();
+    if (!fname.starts_with(".dbus-") || !fname.ends_with(".sock")) continue;
+    auto st = entry.symlink_status(ec);
+    if (ec || !fs::is_socket(st)) continue;
+    size_t dash = fname.rfind('-');
+    size_t dot = fname.rfind(".sock");
+    if (dash != std::string::npos && dot != std::string::npos && dot > dash + 1) {
+      int spid = 0;
+      auto r = std::from_chars(fname.data() + dash + 1, fname.data() + dot, spid);
+      if (r.ec == std::errc{} && r.ptr == fname.data() + dot && spid > 1) {
+        if (::kill(static_cast<pid_t>(spid), 0) != 0 && errno == ESRCH) {
+          fs::remove(entry.path(), ec);
+        }
+      }
+    }
+  }
   fs::path sock = dir / (".dbus-" + std::string(label) + "-" + std::to_string(::getpid()) + ".sock");
   fs::remove(sock, ec);
 

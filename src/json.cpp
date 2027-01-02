@@ -133,13 +133,17 @@ private:
     ++pos_;
     std::string out;
     while (pos_ < s_.size()) {
+      size_t run_start = pos_;
+      while (pos_ < s_.size()) {
+        unsigned char c = static_cast<unsigned char>(s_[pos_]);
+        if (c == '"' || c == '\\' || c < 0x20) break;
+        ++pos_;
+      }
+      if (pos_ > run_start) out.append(s_.data() + run_start, pos_ - run_start);
+      if (pos_ >= s_.size()) break;
       unsigned char c = static_cast<unsigned char>(s_[pos_++]);
       if (c == '"') return out;
       if (c < 0x20) return std::unexpected("unescaped control char in JSON string");
-      if (c != '\\') {
-        out.push_back(static_cast<char>(c));
-        continue;
-      }
       if (pos_ >= s_.size()) return std::unexpected("truncated escape sequence");
       char esc = s_[pos_++];
       switch (esc) {

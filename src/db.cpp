@@ -304,7 +304,7 @@ std::expected<void, std::string> Database::migrate() {
     if (sqlite3_prepare_v2(conn_, "PRAGMA user_version", -1, &g.stmt, nullptr) != SQLITE_OK ||
         sqlite3_step(g.stmt) != SQLITE_ROW) return std::unexpected(sqlite3_errmsg(conn_));
     user_ver = sqlite3_column_int(g.stmt, 0);
-    if (user_ver >= 5) return {};
+    if (user_ver >= 6) return {};
   }
   if (auto ok = exec_sql("BEGIN IMMEDIATE"); !ok) return ok;
   auto fail_rollback = [this](std::string err) -> std::expected<void, std::string> {
@@ -449,6 +449,7 @@ std::expected<void, std::string> Database::migrate() {
         github TEXT,
         download_url TEXT,
         homepage TEXT,
+        icon TEXT,
         install_target TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_catalog_name ON catalog_entries(LOWER(name));
@@ -459,30 +460,38 @@ std::expected<void, std::string> Database::migrate() {
         "CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5("
         "name, description, categories, github, content='catalog_entries', content_rowid='id', tokenize='trigram');");
   }
-  if (user_ver < 4) {
-    if (auto ok = exec_sql(R"SQL(
-      CREATE TABLE IF NOT EXISTS update_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        app_id TEXT NOT NULL,
-        from_version TEXT,
-        to_version TEXT,
-        verification TEXT NOT NULL DEFAULT 'none',
-        used_delta INTEGER NOT NULL DEFAULT 0,
-        bytes_downloaded INTEGER NOT NULL DEFAULT 0,
-        bytes_saved INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_update_history_app ON update_history(app_id, id DESC);
-    )SQL"); !ok) {
-      return fail_rollback(ok.error());
-    }
-  }
   if (user_ver < 5) {
     if (auto ok = exec_sql("DELETE FROM settings WHERE key = 'catalog_synced_mtime';"); !ok) {
       return fail_rollback(ok.error());
     }
   }
-  if (auto ok = exec_sql("PRAGMA user_version=5; COMMIT;"); !ok) {
+  if (user_ver < 6) {
+    if (sqlite3_table_column_metadata(conn_, nullptr, "catalog_entries", "icon",
+                                      nullptr, nullptr, nullptr, nullptr, nullptr) != SQLITE_OK) {
+      if (auto ok = exec_sql("ALTER TABLE catalog_entries ADD COLUMN icon TEXT;"); !ok) {
+        return fail_rollback(ok.error());
+      }
+    }
+    if (auto ok = exec_sql("DROP TABLE IF EXISTS update_history;"
+                           "DELETE FROM settings WHERE key = 'catalog_synced_mtime';"); !ok) {
+      return fail_rollback(ok.error());
+    }
+    bool has_unique = false;
+    {
+      StmtGuard uidx;
+      if (sqlite3_prepare_v2(conn_, "SELECT 1 FROM sqlite_master WHERE type='index' AND name='unique_app_file'",
+                             -1, &uidx.stmt, nullptr) == SQLITE_OK &&
+          sqlite3_step(uidx.stmt) == SQLITE_ROW) {
+        has_unique = true;
+      }
+    }
+    if (has_unique) {
+      if (auto ok = exec_sql("DROP INDEX IF EXISTS idx_apps_file_path;"); !ok) {
+        return fail_rollback(ok.error());
+      }
+    }
+  }
+  if (auto ok = exec_sql("PRAGMA user_version=6; COMMIT;"); !ok) {
     return fail_rollback(ok.error());
   }
   return {};
@@ -741,8 +750,8 @@ std::expected<void, std::string> Database::replace_catalog_entries(const std::ve
   StmtGuard ins;
   if (sqlite3_prepare_v2(
           conn_,
-          "INSERT INTO catalog_entries (name, description, categories, github, download_url, homepage, install_target)"
-          " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+          "INSERT INTO catalog_entries (name, description, categories, github, download_url, homepage, icon, install_target)"
+          " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
           -1, &ins.stmt, nullptr) != SQLITE_OK) {
     return fail(sqlite3_errmsg(conn_));
   }
@@ -755,7 +764,8 @@ std::expected<void, std::string> Database::replace_catalog_entries(const std::ve
     bind_opt_text(ins.stmt, 4, r.github);
     bind_opt_text(ins.stmt, 5, r.download_url);
     bind_opt_text(ins.stmt, 6, r.homepage);
-    bind_text(ins.stmt, 7, r.install_target);
+    bind_opt_text(ins.stmt, 7, r.icon);
+    bind_text(ins.stmt, 8, r.install_target);
     if (sqlite3_step(ins.stmt) != SQLITE_DONE) return fail(sqlite3_errmsg(conn_));
   }
   (void)exec_sql("INSERT INTO catalog_fts(catalog_fts) VALUES('rebuild');");
@@ -819,14 +829,15 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
     r.github = col_opt_text(st, 3);
     r.download_url = col_opt_text(st, 4);
     r.homepage = col_opt_text(st, 5);
-    r.install_target = col_text(st, 6);
+    r.icon = col_opt_text(st, 6);
+    r.install_target = col_text(st, 7);
     return r;
   };
 
   if (q.empty()) {
     StmtGuard g;
     const char* sql = cat.empty()
-                          ? "SELECT name, description, categories, github, download_url, homepage, install_target"
+                          ? "SELECT name, description, categories, github, download_url, homepage, icon, install_target"
                             " FROM catalog_entries"
                             " ORDER BY"
                             "   CASE WHEN github IS NOT NULL AND TRIM(description) != '' AND SUBSTR(LOWER(name),1,1) BETWEEN 'a' AND 'z' THEN 0"
@@ -834,7 +845,7 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
                             "        WHEN github IS NOT NULL THEN 2"
                             "        ELSE 3 END,"
                             "   LOWER(name) ASC LIMIT ?1 OFFSET ?2"
-                          : "SELECT name, description, categories, github, download_url, homepage, install_target"
+                          : "SELECT name, description, categories, github, download_url, homepage, icon, install_target"
                             " FROM catalog_entries"
                             " WHERE (',' || LOWER(categories) || ',') LIKE ?2 ESCAPE '\\'"
                             " ORDER BY"
@@ -881,7 +892,7 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
     StmtGuard g;
     const char* fts_sql =
         cat.empty()
-            ? "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.install_target"
+            ? "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.icon, c.install_target"
               " FROM catalog_fts f JOIN catalog_entries c ON c.id = f.rowid"
               " WHERE catalog_fts MATCH ?1"
               " ORDER BY"
@@ -892,7 +903,7 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
               "   CASE WHEN c.github IS NOT NULL THEN 0 ELSE 1 END,"
               "   bm25(catalog_fts), LOWER(c.name) ASC"
               " LIMIT ?5 OFFSET ?6"
-            : "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.install_target"
+            : "SELECT c.name, c.description, c.categories, c.github, c.download_url, c.homepage, c.icon, c.install_target"
               " FROM catalog_fts f JOIN catalog_entries c ON c.id = f.rowid"
               " WHERE catalog_fts MATCH ?1 AND (',' || LOWER(c.categories) || ',') LIKE ?6 ESCAPE '\\'"
               " ORDER BY"
@@ -927,7 +938,7 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
   StmtGuard fb;
   const char* like_sql =
       cat.empty()
-          ? "SELECT name, description, categories, github, download_url, homepage, install_target"
+          ? "SELECT name, description, categories, github, download_url, homepage, icon, install_target"
             " FROM catalog_entries"
             " WHERE LOWER(name) LIKE ?1 ESCAPE '\\' OR LOWER(description) LIKE ?1 ESCAPE '\\' OR LOWER(categories) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(github,'')) LIKE ?1 ESCAPE '\\' OR LOWER(install_target) LIKE ?1 ESCAPE '\\'"
             " ORDER BY"
@@ -938,7 +949,7 @@ std::expected<std::vector<CatalogRow>, std::string> Database::search_catalog_ind
             "   CASE WHEN github IS NOT NULL THEN 0 ELSE 1 END,"
             "   LOWER(name) ASC"
             " LIMIT ?4 OFFSET ?5"
-          : "SELECT name, description, categories, github, download_url, homepage, install_target"
+          : "SELECT name, description, categories, github, download_url, homepage, icon, install_target"
             " FROM catalog_entries"
             " WHERE (LOWER(name) LIKE ?1 ESCAPE '\\' OR LOWER(description) LIKE ?1 ESCAPE '\\' OR LOWER(categories) LIKE ?1 ESCAPE '\\' OR LOWER(COALESCE(github,'')) LIKE ?1 ESCAPE '\\' OR LOWER(install_target) LIKE ?1 ESCAPE '\\')"
             "   AND (',' || LOWER(categories) || ',') LIKE ?5 ESCAPE '\\'"

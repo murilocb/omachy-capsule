@@ -198,7 +198,11 @@ Flickable {
           color: host.accentCol
         }
         Text {
-          text: catalog.t("integrate.previewingDetail")
+          text: {
+            var s = host.addSourceInput.trim()
+            var isRepo = /^(?:https?:\/\/|(?:github|gitlab|codeberg):|[^/.~][^/]*\/[^/]+$)/i.test(s)
+            return catalog.t(isRepo ? "integrate.previewingDetail" : "integrate.previewingLocal")
+          }
           textFormat: Text.PlainText
           font.family: host.fontFam
           font.pixelSize: Style.font.bodySmall

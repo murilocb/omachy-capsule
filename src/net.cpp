@@ -278,8 +278,11 @@ struct ValidatedUrl {
   std::string resolve_entry;
 };
 
-std::expected<ValidatedUrl, std::string> validate_and_resolve_url(std::string_view raw_url,
-                                                                  bool allow_local_http) {
+std::expected<ValidatedUrl, std::string> validate_and_resolve_url(
+    std::string_view raw_url,
+    bool allow_local_http,
+    std::function<std::optional<std::string>(const std::string&)> lookup_cache = nullptr,
+    std::function<void(const std::string&, const std::string&)> store_cache = nullptr) {
   ensure_curl_global_init();
   CURLU* u = curl_url();
   if (!u) return std::unexpected("curl_url allocation failed");
@@ -343,10 +346,17 @@ std::expected<ValidatedUrl, std::string> validate_and_resolve_url(std::string_vi
     return ValidatedUrl{.normalized = normalized.value_or(copy), .resolve_entry = {}};
   }
 
+  std::string port_str = port.value_or(sch == "https" ? "443" : "80");
+  std::string cache_key = hlow + ":" + port_str;
+  if (lookup_cache) {
+    if (auto hit = lookup_cache(cache_key); hit) {
+      return ValidatedUrl{.normalized = normalized.value_or(copy), .resolve_entry = std::move(*hit)};
+    }
+  }
+
   addrinfo hints{};
   hints.ai_socktype = SOCK_STREAM;
   addrinfo* res = nullptr;
-  std::string port_str = port.value_or(sch == "https" ? "443" : "80");
   int gai = ::getaddrinfo(h.c_str(), port_str.c_str(), &hints, &res);
   if (gai != 0 || !res) {
     return std::unexpected("DNS resolution failed for " + h + ": " + gai_strerror(gai));
@@ -375,6 +385,7 @@ std::expected<ValidatedUrl, std::string> validate_and_resolve_url(std::string_vi
     if (i > 0) entry.push_back(',');
     entry += ips[i];
   }
+  if (store_cache) store_cache(cache_key, entry);
   return ValidatedUrl{.normalized = normalized.value_or(copy), .resolve_entry = std::move(entry)};
 }
 
@@ -451,13 +462,15 @@ HttpClient::~HttpClient() {
 
 HttpClient::HttpClient(HttpClient&& other) noexcept
     : allow_local_http_(other.allow_local_http_),
-      curl_handle_(std::exchange(other.curl_handle_, nullptr)) {}
+      curl_handle_(std::exchange(other.curl_handle_, nullptr)),
+      dns_cache_(std::move(other.dns_cache_)) {}
 
 HttpClient& HttpClient::operator=(HttpClient&& other) noexcept {
   if (this != &other) {
     if (curl_handle_) curl_easy_cleanup(static_cast<CURL*>(curl_handle_));
     allow_local_http_ = other.allow_local_http_;
     curl_handle_ = std::exchange(other.curl_handle_, nullptr);
+    dns_cache_ = std::move(other.dns_cache_);
   }
   return *this;
 }
@@ -511,7 +524,18 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
     size_t max_bytes,
     bool metadata_only,
     std::optional<std::string_view> gitlab_token) const {
-  auto valid = validate_and_resolve_url(raw_url, allow_local_http_);
+  auto lookup_dns = [&](const std::string& key) -> std::optional<std::string> {
+    auto it = dns_cache_.find(key);
+    if (it != dns_cache_.end() && std::chrono::steady_clock::now() < it->second.expires_at) {
+      return it->second.resolve_entry;
+    }
+    return std::nullopt;
+  };
+  auto store_dns = [&](const std::string& key, const std::string& val) {
+    if (dns_cache_.size() >= 64) dns_cache_.clear();
+    dns_cache_[key] = DnsCacheEntry{val, std::chrono::steady_clock::now() + std::chrono::seconds(60)};
+  };
+  auto valid = validate_and_resolve_url(raw_url, allow_local_http_, lookup_dns, store_dns);
   if (!valid) return std::unexpected(valid.error());
   ValidatedUrl current = std::move(*valid);
   std::string initial_host = to_lower_ascii(get_url_host(current.normalized));
@@ -589,7 +613,7 @@ std::expected<FetchResult, std::string> HttpClient::get_bytes(
       if (!headers.location) return std::unexpected("redirect missing Location header");
       auto next = resolve_relative_url(current.normalized, *headers.location);
       if (!next) return std::unexpected(next.error());
-      auto next_ok = validate_and_resolve_url(*next, allow_local_http_);
+      auto next_ok = validate_and_resolve_url(*next, allow_local_http_, lookup_dns, store_dns);
       if (!next_ok) return std::unexpected(next_ok.error());
       current = std::move(*next_ok);
       continue;
@@ -634,7 +658,18 @@ HttpClient::get_range(std::string_view raw_url,
   uint64_t expected_len = end_inclusive - start + 1;
   if (expected_len > 64ULL * 1024ULL * 1024ULL) return std::unexpected("range request too large");
 
-  auto valid = validate_and_resolve_url(raw_url, allow_local_http_);
+  auto lookup_dns = [&](const std::string& key) -> std::optional<std::string> {
+    auto it = dns_cache_.find(key);
+    if (it != dns_cache_.end() && std::chrono::steady_clock::now() < it->second.expires_at) {
+      return it->second.resolve_entry;
+    }
+    return std::nullopt;
+  };
+  auto store_dns = [&](const std::string& key, const std::string& val) {
+    if (dns_cache_.size() >= 64) dns_cache_.clear();
+    dns_cache_[key] = DnsCacheEntry{val, std::chrono::steady_clock::now() + std::chrono::seconds(60)};
+  };
+  auto valid = validate_and_resolve_url(raw_url, allow_local_http_, lookup_dns, store_dns);
   if (!valid) return std::unexpected(valid.error());
   ValidatedUrl current = std::move(*valid);
   std::string range_hdr = "Range: bytes=" + std::to_string(start) + "-" + std::to_string(end_inclusive);
@@ -685,7 +720,7 @@ HttpClient::get_range(std::string_view raw_url,
       if (!headers.location) return std::unexpected("redirect missing Location header");
       auto next = resolve_relative_url(current.normalized, *headers.location);
       if (!next) return std::unexpected(next.error());
-      auto next_ok = validate_and_resolve_url(*next, allow_local_http_);
+      auto next_ok = validate_and_resolve_url(*next, allow_local_http_, lookup_dns, store_dns);
       if (!next_ok) return std::unexpected(next_ok.error());
       current = std::move(*next_ok);
       continue;
@@ -708,7 +743,18 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
     uint64_t max_bytes,
     const ProgressCallback& on_progress,
     uint32_t hash_flags) const {
-  auto valid = validate_and_resolve_url(raw_url, allow_local_http_);
+  auto lookup_dns = [&](const std::string& key) -> std::optional<std::string> {
+    auto it = dns_cache_.find(key);
+    if (it != dns_cache_.end() && std::chrono::steady_clock::now() < it->second.expires_at) {
+      return it->second.resolve_entry;
+    }
+    return std::nullopt;
+  };
+  auto store_dns = [&](const std::string& key, const std::string& val) {
+    if (dns_cache_.size() >= 64) dns_cache_.clear();
+    dns_cache_[key] = DnsCacheEntry{val, std::chrono::steady_clock::now() + std::chrono::seconds(60)};
+  };
+  auto valid = validate_and_resolve_url(raw_url, allow_local_http_, lookup_dns, store_dns);
   if (!valid) return std::unexpected(valid.error());
   ValidatedUrl current = std::move(*valid);
 
@@ -913,7 +959,7 @@ std::expected<DownloadSummary, std::string> HttpClient::download_to_file(
       if (!redirect_loc) return std::unexpected("redirect missing Location header");
       auto next = resolve_relative_url(current.normalized, *redirect_loc);
       if (!next) return std::unexpected(next.error());
-      auto next_ok = validate_and_resolve_url(*next, allow_local_http_);
+      auto next_ok = validate_and_resolve_url(*next, allow_local_http_, lookup_dns, store_dns);
       if (!next_ok) return std::unexpected(next_ok.error());
       current = std::move(*next_ok);
       continue;

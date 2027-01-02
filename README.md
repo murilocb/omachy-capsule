@@ -7,35 +7,33 @@ Fast, hardened **AppImage manager plugin for Omarchy 4.x** (`io.github.murilocb.
 ## Quick Install (Omarchy)
 
 ```bash
-omarchy plugin add https://github.com/murilocb/omachy-capsule --enable && \
+omarchy plugin add https://github.com/murilocb/omachy-capsule.git --enable && \
 ~/.config/omarchy/plugins/io.github.murilocb.capsule/install.sh --binary-only && \
 omarchy bar put io.github.murilocb.capsule --section right
 ```
 
-> Prefer the UI? Run `omarchy plugin add https://github.com/murilocb/omachy-capsule --enable`, place Capsule on your bar, and click **Build & install helper** directly inside the panel.
+> Prefer the UI? Run `omarchy plugin add https://github.com/murilocb/omachy-capsule.git --enable`, place Capsule on your bar, and click **Build & install helper** directly inside the panel.
 
 ## Highlights
 
-- **Anchored Omarchy Bar Widget & 2-Pane Panel**:
-  - Uses Omarchy's native `KeyboardPanel` anchored directly to the Capsule bar icon with live count, urgent update indicator, smooth morphing across neighbouring bar panels, drag-and-drop `.AppImage` inspection, and `en` / `pt-BR` translations.
-  - Dedicated **Library** (2-pane Master-Detail with instant search, keyboard shortcuts `Ctrl+U` / `Ctrl+Shift+U` / `Ctrl+E` / `Ctrl+S`, sort modes for `Name`, `Recent`, `Most used`, `Size`, `Updated`, filter chips for `All`, `Favorites`, `Running`, `Updates`, `Errors`, and `Hidden`, persistent error diagnostics with 1-click retry/edit, and a collapsible **Advanced options** drawer in Configure), **Discover** (full-height AppImageHub browser across 5,000+ deduplicated apps with instant SQLite FTS5 search, quality-ranked category browsing with pagination, keyboard navigation, installed badges with jump-to-library, and 1-click verified install with live progress), **Add** (local file browser, drag-and-drop, ephemeral **Try in sandbox**, HTTPS URL, or GitHub/GitLab/Codeberg repository), and **Settings** (native folder picker, optional auto-update for idle verified apps, masked GitHub token sent over stdin, SHA-256 & signature verification, maintenance, and export/import).
-  - Visual release notes and **Versions & downgrade picker**, live download speed (MB/s), ETA, and **Cancel** button, persistent custom display names, hide/show (`NoDisplay=true`), custom & resettable icons, Desktop Actions, and 1-click helper setup.
-- **Zero-execution, hardened C++23 inspection**:
-  - Pure-C++ ELF32/ELF64 parser (`AI\x01`, `AI\x02`, SquashFS, DwarFS, magicless images, `.upd_info`, embedded `.sha256_sig`/`.sig_key` detection).
-  - Hardened in-process SquashFS v4.0 reader (`zlib`, `libzstd`, `liblzma`, `liblz4`) with overflow/cap guards and `bwrap`-sandboxed `unsquashfs`/`dwarfsextract` fallback.
-  - Highest-resolution PNG/SVG icon selection + strict sanitizer (validates IHDR bounds & CRCs, strips ancillary PNG chunks; blocks SVG `<script>`, `<foreignObject>`, `<animate>`, `<feImage>`, `on*=` handlers, XML entities, CSS escapes, XXE `<!ENTITY>`, and external `href`/`url(...)`).
-  - Smart update-source auto-detection from `.upd_info`, Electron `resources/app-update.yml` (with active `latest-linux.yml` probing), FreeDesktop AppStream metainfo XML, `.desktop` metadata, reverse-DNS IDs, and direct HTTPS download URLs.
+- **Native Omarchy Bar Widget & 2-Pane Panel**:
+  - Anchored directly to the Capsule bar icon via Omarchy's `KeyboardPanel` with live app count, urgent update indicator, middle-click update check, drag-and-drop `.AppImage` inspection, and `en` / `pt-BR` translations.
+  - **Library**: 2-pane master-detail view with instant search, double-click to open/focus, sort modes (`Name`, `Recent`, `Most used`, `Size`, `Updated`), filter chips (`All`, `Favorites`, `Running`, `Updates`, `Errors`, `Hidden`), release notes, versions & downgrade picker, custom display names, custom/resettable icons, Desktop Actions, and collapsible **Advanced options**.
+  - **Discover**: AppImageHub browser across 5,000+ deduplicated apps with instant SQLite FTS5 search, category browsing with pagination, sanitized locally cached app icons, installed badges with jump-to-library, and 1-click verified install with live progress and cancellation.
+  - **Add & Settings**: Local file picker, drag-and-drop, ephemeral **Try in sandbox**, HTTPS URL or GitHub/GitLab/Codeberg/Forgejo install, optional auto-update for idle verified apps, masked GitHub token (stored `0600`), SHA-256 & OpenPGP signature verification, library check & repair, and portable JSON backup export/import.
+- **Zero-Execution C++23 Inspection & Hardening**:
+  - Pure-C++ ELF32/ELF64 parser (`AI\x01`, `AI\x02`, SquashFS, DwarFS, magicless images, `.upd_info`, embedded `.sha256_sig`/`.sig_key`) and in-process SquashFS v4.0 reader (`zlib`, `zstd`, `xz`, `lz4`) with `bwrap`-sandboxed `unsquashfs`/`dwarfsextract` fallback.
+  - Highest-resolution PNG/SVG icon extraction + strict sanitizer (IHDR/CRC validation, ancillary PNG chunk stripping, SVG active content / XXE / external ref blocking).
+  - Smart update-source auto-detection from `.upd_info`, Electron `resources/app-update.yml` (with active `latest-linux.yml` probing), FreeDesktop AppStream metainfo XML, `.desktop` metadata, reverse-DNS IDs, and direct download URLs.
   - Release binaries compiled with PIE, Full RELRO (`-Wl,-z,relro,-z,now`), `-Wl,-z,noexecstack`, `-fstack-protector-strong`, `-fstack-clash-protection`, `-D_FORTIFY_SOURCE=3`, and `-D_GLIBCXX_ASSERTIONS`.
-- **Fast updates, rolling delta downloads & verification**:
-  - Parallel update checks with persistent `libcurl` HTTP/2 handles, TLS 1.2+ minimum, single-lookup DNS pinning (`CURLOPT_RESOLVE`) + `CURLOPT_OPENSOCKETFUNCTION` anti-SSRF, `ETag` / `If-None-Match` (`304 Not Modified`), exponential-backoff retries, `Range`/`If-Range` download resume, free disk-space preflight, and clean cancellation.
-  - Supports GitHub (monorepo pagination, tag prefix, prereleases, native `sha256` digests & `SHA256SUMS`), GitLab (including self-hosted), Codeberg/Forgejo, `electron-yml` (`latest-linux.yml` + SHA-512), `.zsync`, and static HTTPS — plus version pinning, release listing, and targeted version switch/downgrade.
-  - Pure-C++ `.zsync` byte-by-byte rolling checksum delta downloader (64 KiB bloom filter + zero-copy MD4 + dual `zsync+sha256` cross-check when upstream provides SHA-256).
-  - Local API token store (`~/.config/capsule/tokens.json`, mode `0600`, never exported or echoed) to raise GitHub API limits to 5,000 req/h.
-  - Atomic replace with per-app `flock`, PID-verified graceful quit, 1-click rollback, private `0700`/`0600` state & SQLite permissions, and on-disk integrity & signature verification (SHA-256 + cryptographic OpenPGP verification of embedded Type 2 `.sha256_sig`/`.sig_key` and companion `.asc`/`.sig` signatures).
+- **Fast Updates, Delta Downloads & Verification**:
+  - Parallel update checks with persistent `libcurl` HTTP/2 handles, TLS 1.2+ minimum, DNS pinning + `CURLOPT_OPENSOCKETFUNCTION` anti-SSRF, `ETag` / `304 Not Modified`, exponential-backoff retries, `Range`/`If-Range` download resume, and free disk-space preflight.
+  - Supports GitHub (monorepo pagination, tag prefix, prereleases, native `sha256` digests & `SHA256SUMS`), GitLab (including self-hosted), Codeberg/Forgejo, `electron-yml` (`latest-linux.yml` + SHA-512), `.zsync`, and static HTTPS — plus version pinning and targeted version switching.
+  - Pure-C++ `.zsync` rolling checksum delta downloader (64 KiB bloom filter + zero-copy MD4 + dual `zsync+sha256` verification) and zero-copy atomic promotion on replace with per-app `flock`, PID-verified graceful quit, 1-click rollback, and on-disk SHA-256 + OpenPGP verification.
 - **Native Hyprland & Hardened Bubblewrap Lifecycle**:
-  - Direct Hyprland UNIX socket IPC (<1 ms focus/monitor scale without spawning `hyprctl`), custom `StartupWMClass` overrides, launch usage tracking, and process tracking across sandboxed and nested launches.
-  - Hardened Bubblewrap (`bwrap`) sandbox: `--unshare-pid/ipc/uts/cgroup`, `--new-session`, `--cap-drop ALL`, `--clearenv` allowlist, symlink-aware `/etc/resolv.conf` DNS binding (`systemd-resolved` / NetworkManager), NVIDIA + `/dev/dri` GPU pass-through in strict device mode, isolated `--tmpfs $XDG_RUNTIME_DIR` (binding only Wayland, PipeWire, PulseAudio, and filtered `xdg-dbus-proxy` portal bus — never exposing Hyprland, raw D-Bus, SSH, or GPG sockets), prefix-guarded extra paths, read-only user fonts/icons/themes, in-sandbox GameMode & MangoHud support, and per-app network toggle.
-  - Portable home mode (isolating `HOME` and all `XDG_*_HOME` dirs inside `.home`/`.config`), autostart with delay, automatic FUSE2 fallback, HiDPI scaling, Wayland/Ozone hints, GameMode, MangoHud, custom wrappers, parallel `inotify` folder sync, library check & repair (including SQLite integrity & permission checks), FreeDesktop Trash cleanup, and portable JSON backup export/import.
+  - Direct Hyprland UNIX socket IPC (<1 ms focus and monitor scale detection), custom `StartupWMClass`, launch usage tracking, and process tracking across sandboxed and nested launches.
+  - Hardened Bubblewrap (`bwrap`) sandbox: namespace isolation, `--cap-drop ALL`, `--clearenv` allowlist, symlink-aware `/etc/resolv.conf` DNS binding, NVIDIA + `/dev/dri` GPU pass-through in strict device mode, isolated `$XDG_RUNTIME_DIR` with filtered `xdg-dbus-proxy` portal bus, prefix-guarded extra paths, read-only user fonts/icons/themes, in-sandbox GameMode & MangoHud, and per-app network toggle.
+  - Portable home mode (`.home`/`.config`), autostart with delay, automatic FUSE2 fallback, HiDPI scaling, Wayland/Ozone hints, GameMode, MangoHud, custom wrappers, parallel `inotify` folder sync, and FreeDesktop Trash cleanup.
 
 ## Dependencies
 
@@ -88,10 +86,10 @@ When you update Capsule through the Omarchy plugin manager, an already-installed
 
 ### Bar, Panel & Keyboard Shortcuts
 
-The bar displays the installed count (including hidden apps) and available updates for visible apps. Inside the panel:
+The bar displays the installed count (including hidden apps) and available updates for visible apps. **Middle-click** the bar icon to check for updates immediately. Inside the panel:
 - `Ctrl+F` focuses Library search, `Ctrl+N` opens Add, `Ctrl+,` opens Settings, `Ctrl+1/2/3/4` switches views (Library, Discover, Add, Settings)
 - `Ctrl+R` checks for updates, `Ctrl+U` updates the selected app, `Ctrl+Shift+U` updates all eligible apps, `Ctrl+E` toggles the Config editor (`Ctrl+S` saves while editing)
-- `Up/Down`, `PageUp/PageDown` navigate Library and Discover lists, `Enter` launches/focuses (`Shift+Enter` opens a new instance) or installs/opens in Discover, and `Esc` clears search/filters or returns to the library.
+- `Up/Down`, `PageUp/PageDown` navigate Library and Discover lists (even after clicking a row or filter), `Enter` (or **double-click**) launches/focuses (`Shift+Enter` opens a new instance) or installs/opens in Discover, and `Esc` clears search/filters or returns to the library.
 
 ## Build & Test
 
@@ -110,9 +108,9 @@ ctest --test-dir build-asan --output-on-failure
 ## Removal
 
 ```bash
-omarchy plugin remove io.github.murilocb.capsule
-rm -f ~/.local/bin/capsule
-rm -rf ~/.local/state/capsule ~/.config/capsule
+~/.config/omarchy/plugins/io.github.murilocb.capsule/install.sh --uninstall
+# or: omarchy plugin remove io.github.murilocb.capsule && rm -f ~/.local/bin/capsule
+rm -rf ~/.local/state/capsule ~/.config/capsule ~/.cache/capsule
 update-desktop-database ~/.local/share/applications 2>/dev/null || true
 ```
 

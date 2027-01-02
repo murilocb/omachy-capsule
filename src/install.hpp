@@ -43,6 +43,7 @@ struct IntegrateOptions {
   bool side_by_side = false;
   std::optional<std::string> version_override;
   std::optional<std::string> download_name;
+  std::optional<std::string> precomputed_sha256;
   std::optional<UpdateSource> source;
 };
 
@@ -59,6 +60,13 @@ std::expected<void, std::string> atomic_write_bytes(const fs::path& dest,
                                                     std::span<const uint8_t> data,
                                                     uint32_t mode, bool replace = true);
 std::expected<void, std::string> atomic_install_file(
+    const fs::path& src,
+    const fs::path& dest,
+    uint32_t mode,
+    const std::function<std::expected<void, std::string>()>& before_replace,
+    bool replace = true,
+    std::string* out_sha256 = nullptr);
+std::expected<void, std::string> atomic_promote_file(
     const fs::path& src,
     const fs::path& dest,
     uint32_t mode,

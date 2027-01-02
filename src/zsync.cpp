@@ -192,6 +192,10 @@ std::optional<ZsyncDownloadReport> try_delta_download(
       while (end < num_blocks && !matched_seed_off[end] && (end - blk + 1) * bs <= kMaxRangeBatch) ++end;
       uint64_t last = std::min<uint64_t>(end * bs, control.length) - 1;
       auto range = client.get_range(range_url, written, last, &range_url);
+      if ((!range || !*range) && range_url != control.target_url && !is_net_cancelled()) {
+        range_url = control.target_url;
+        range = client.get_range(range_url, written, last, &range_url);
+      }
       if (!range || !*range) { ok = false; break; }
       const auto& chunk = **range;
       dest.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));

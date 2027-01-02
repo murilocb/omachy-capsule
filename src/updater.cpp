@@ -1,5 +1,6 @@
 #include "updater.hpp"
 #include "extract.hpp"
+#include "icon.hpp"
 #include "install.hpp"
 #include "net.hpp"
 #include "procs.hpp"
@@ -932,6 +933,8 @@ Json CatalogEntry::to_json() const {
   j["kind"] = kind;
   j["repo"] = repo;
   j["homepage"] = Json::from_optional(homepage);
+  j["icon_rel"] = Json::from_optional(icon_rel);
+  j["icon_path"] = Json::from_optional(icon_path);
   Json cats = Json::array();
   for (const auto& c : categories) cats.push_back(c);
   j["categories"] = std::move(cats);
@@ -1096,11 +1099,24 @@ std::expected<std::vector<CheckItemResult>, std::string> check_updates(
   std::vector<std::pair<AppRecord, UpdateSource>> work;
   std::vector<CheckItemResult> results;
 
+  std::optional<std::map<std::string, UpdateSource>> all_sources;
+  if (!target_id) {
+    auto srcs = db.get_all_update_sources();
+    if (!srcs) return std::unexpected(srcs.error());
+    all_sources = std::move(*srcs);
+  }
+
   for (const auto& app : apps) {
-    auto src = db.get_update_source(app.id);
-    if (!src) return std::unexpected(src.error());
-    if (*src) {
-      if ((*src)->pinned) {
+    std::optional<UpdateSource> src;
+    if (all_sources) {
+      if (auto it = all_sources->find(app.id); it != all_sources->end()) src = it->second;
+    } else {
+      auto single = db.get_update_source(app.id);
+      if (!single) return std::unexpected(single.error());
+      src = std::move(*single);
+    }
+    if (src) {
+      if (src->pinned) {
         if (target_id) {
           CheckItemResult r;
           r.app_id = app.id;
@@ -1111,7 +1127,7 @@ std::expected<std::vector<CheckItemResult>, std::string> check_updates(
         }
         continue;
       }
-      work.emplace_back(app, **src);
+      work.emplace_back(app, std::move(*src));
     } else if (target_id) {
       CheckItemResult r;
       r.app_id = app.id;
@@ -1316,7 +1332,7 @@ std::expected<UpdateApplyResult, std::string> apply_update(
   } else if (!has_crypto && !(src.allow_unverified || allow_unverified_override)) {
     return std::unexpected(
         "refusing unverified update for '" + app.name +
-        "': upstream provides no SHA-256/zsync digest (pass --allow-unverified or enable allow_unverified for this app)");
+        "': upstream provides no SHA-256 or zsync checksum (enable 'Allow unverified updates' in Configure)");
   }
 
   fs::path app_path(app.file_path);
@@ -1468,14 +1484,13 @@ std::expected<UpdateApplyResult, std::string> apply_update(
     if (!bp) return std::unexpected(bp.error());
     // Keep the previous rollback file intact until the new record is committed.
     if (previous_backup && *bp == *previous_backup) *bp += ".next";
-    auto saved = atomic_install_file(app_path, *bp, 0755, nullptr);
+    std::string backup_sha;
+    auto saved = atomic_install_file(app_path, *bp, 0755, nullptr, true, &backup_sha);
     if (!saved) return std::unexpected("cannot save rollback backup: " + saved.error());
-    auto sha = sha256_file(*bp);
-    if (!sha) return std::unexpected(sha.error());
     new_backup_path = *bp;
     app.backup_path = bp->string();
     app.backup_version = app.version;
-    app.backup_sha256 = *sha;
+    app.backup_sha256 = std::move(backup_sha);
     backup_saved = true;
   } else {
     if (ec && ec != std::errc::no_such_file_or_directory) return std::unexpected(ec.message());
@@ -1493,7 +1508,7 @@ std::expected<UpdateApplyResult, std::string> apply_update(
                              .used_delta = used_delta, .reused_bytes = reused_bytes});
   }
 
-  if (auto ok = atomic_install_file(tmp_path, app_path, 0755, [&]() -> std::expected<void, std::string> {
+  if (auto ok = atomic_promote_file(tmp_path, app_path, 0755, [&]() -> std::expected<void, std::string> {
         if (skip_running) {
           auto running_map = find_running_for_apps({app});
           if (auto it = running_map.find(app.id); it != running_map.end() && !it->second.empty()) {
@@ -1849,7 +1864,7 @@ std::expected<AppRecord, std::string> install_from_repo(
   if (!has_crypto && !allow_unverified) {
     return std::unexpected(
         "refusing unverified install from '" + spec.repo +
-        "': release provides no SHA-256/zsync digest (pass --allow-unverified to override)");
+        "': release provides no SHA-256 or zsync checksum (enable 'Allow unverified downloads' to proceed)");
   }
 
   uint64_t need_bytes = resolved->size
@@ -1949,6 +1964,7 @@ std::expected<AppRecord, std::string> install_from_repo(
   }
   IntegrateOptions opts = integrate_opts;
   opts.download_name = safe_fname;
+  opts.precomputed_sha256 = summary.sha256;
   if (!opts.version_override) opts.version_override = resolved->version;
 
   // Automatically configure UpdateSource so updates work from day 1!
@@ -2252,6 +2268,145 @@ std::expected<std::vector<ReleaseSummary>, std::string> list_releases(
   return std::unexpected("version history is only available for GitHub, GitLab, and Codeberg sources");
 }
 
+std::optional<std::string> validate_catalog_icon_rel(std::string_view raw) {
+  std::string s = trim_ascii(raw);
+  if (s.empty() || s.size() > 256 || s.front() == '/' || s.back() == '/') return std::nullopt;
+  if (s.find('\\') != std::string::npos || s.find('\0') != std::string::npos) return std::nullopt;
+  for (char raw_c : s) {
+    unsigned char c = static_cast<unsigned char>(raw_c);
+    if (c < 0x20 || c == 0x7F) return std::nullopt;
+  }
+  std::string low = to_lower_ascii(s);
+  if (!low.ends_with(".png") && !low.ends_with(".svg")) return std::nullopt;
+  size_t pos = 0;
+  size_t segs = 0;
+  while (pos < s.size()) {
+    size_t slash = s.find('/', pos);
+    std::string_view seg = (slash == std::string::npos) ? std::string_view(s).substr(pos)
+                                                        : std::string_view(s).substr(pos, slash - pos);
+    if (seg.empty() || seg == "." || seg == "..") return std::nullopt;
+    ++segs;
+    if (slash == std::string::npos) break;
+    pos = slash + 1;
+  }
+  if (segs < 2 || segs > 8) return std::nullopt;
+  return s;
+}
+
+fs::path catalog_icon_cache_path(const Paths& paths, std::string_view icon_rel) {
+  std::string low = to_lower_ascii(icon_rel);
+  std::string_view ext = low.ends_with(".svg") ? ".svg" : ".png";
+  std::string hash = sha256_bytes(
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(icon_rel.data()), icon_rel.size()));
+  return paths.catalog_icons_dir() / (hash.substr(0, 24) + std::string(ext));
+}
+
+std::expected<std::map<std::string, std::string>, std::string> fetch_catalog_icons(
+    const Paths& paths,
+    const std::vector<std::string>& icon_rels,
+    const std::function<void(const std::string&, const std::string&)>& on_ready) {
+  fs::path icons_root = paths.catalog_icons_dir();
+  std::error_code ec;
+  fs::create_directories(icons_root, ec);
+  if (ec) return std::unexpected("failed to create catalog icons cache dir: " + ec.message());
+  (void)set_file_mode(icons_root, 0700);
+
+  std::map<std::string, std::string> result;
+  std::vector<std::string> missing;
+  std::unordered_map<std::string, bool> dedup;
+  for (const auto& raw : icon_rels) {
+    if (dedup.size() >= 40) break;
+    auto valid = validate_catalog_icon_rel(raw);
+    if (!valid || !dedup.emplace(*valid, true).second) continue;
+    fs::path cached = catalog_icon_cache_path(paths, *valid);
+    if (fs::is_regular_file(cached, ec)) {
+      std::string pstr = cached.string();
+      result[*valid] = pstr;
+      if (on_ready) on_ready(*valid, pstr);
+    } else {
+      missing.push_back(std::move(*valid));
+    }
+  }
+
+  if (missing.empty()) return result;
+
+  size_t next_idx = 0;
+  std::mutex q_mtx;
+  std::mutex r_mtx;
+  size_t workers = std::min<size_t>(kMaxConcurrency, missing.size());
+  bool wrote_any = false;
+  {
+    std::vector<std::jthread> pool;
+    pool.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) {
+      pool.emplace_back([&]() {
+        HttpClient client;
+        while (!is_net_cancelled()) {
+          size_t idx = 0;
+          {
+            std::lock_guard lk(q_mtx);
+            if (next_idx >= missing.size()) break;
+            idx = next_idx++;
+          }
+          const std::string& rel = missing[idx];
+          std::string encoded;
+          encoded.reserve(rel.size() + 16);
+          size_t pos = 0;
+          bool enc_ok = true;
+          while (pos < rel.size()) {
+            size_t slash = rel.find('/', pos);
+            std::string_view seg = (slash == std::string::npos) ? std::string_view(rel).substr(pos)
+                                                                : std::string_view(rel).substr(pos, slash - pos);
+            auto enc = encode_url_path_segment(seg);
+            if (!enc) { enc_ok = false; break; }
+            if (!encoded.empty()) encoded.push_back('/');
+            encoded += *enc;
+            if (slash == std::string::npos) break;
+            pos = slash + 1;
+          }
+          if (!enc_ok || encoded.empty()) continue;
+
+          std::string url = "https://appimage.github.io/database/" + encoded;
+          auto fetched = client.get_bytes(url, std::nullopt, std::nullopt, std::nullopt, 1024 * 1024);
+          if (!fetched || fetched->not_modified || fetched->body.empty()) continue;
+          auto san = sanitize_icon(fetched->body);
+          if (!san) continue;
+          std::string expected_ext = to_lower_ascii(rel).ends_with(".svg") ? "svg" : "png";
+          if (icon_kind_ext(san->kind) != expected_ext) continue;
+
+          fs::path dest = catalog_icon_cache_path(paths, rel);
+          if (!atomic_write_bytes(dest, san->bytes, 0644, true)) continue;
+          std::string pstr = dest.string();
+          std::lock_guard lk(r_mtx);
+          wrote_any = true;
+          result[rel] = pstr;
+          if (on_ready) on_ready(rel, pstr);
+        }
+      });
+    }
+  }
+
+  if (wrote_any) {
+    std::vector<std::pair<int64_t, fs::path>> files;
+    for (const auto& entry : fs::directory_iterator(icons_root, ec)) {
+      if (entry.is_regular_file(ec)) {
+        files.emplace_back(file_mtime_seconds(entry.path()), entry.path());
+      }
+    }
+    if (files.size() > 600) {
+      std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+      });
+      size_t to_remove = files.size() - 500;
+      for (size_t i = 0; i < to_remove; ++i) {
+        fs::remove(files[i].second, ec);
+      }
+    }
+  }
+
+  return result;
+}
+
 std::vector<CatalogEntry> filter_catalog_json(
     const Json& feed,
     std::string_view query,
@@ -2269,6 +2424,7 @@ std::vector<CatalogEntry> filter_catalog_json(
     if (e.kind == "github") r += 100;
     if (!e.description.empty()) r += 20;
     if (!e.name.empty() && std::isalpha(static_cast<unsigned char>(e.name[0]))) r += 10;
+    if (e.icon_rel && !e.icon_rel->empty()) r += 4;
     if (e.homepage && !e.homepage->empty()) r += 2;
     return r;
   };
@@ -2398,12 +2554,25 @@ std::vector<CatalogEntry> filter_catalog_json(
     }
     if (score == 0) continue;
 
+    std::optional<std::string> icon_rel;
+    if (const Json* icons = it.find("icons"); icons && icons->is_array()) {
+      for (const auto& ic : icons->as_array()) {
+        if (ic.is_string()) {
+          if (auto valid_ic = validate_catalog_icon_rel(ic.as_string()); valid_ic) {
+            icon_rel = std::move(*valid_ic);
+            break;
+          }
+        }
+      }
+    }
+
     CatalogEntry entry{
         .name = std::move(name),
         .description = std::move(desc),
         .kind = std::move(kind),
         .repo = std::move(repo),
         .homepage = std::move(homepage),
+        .icon_rel = std::move(icon_rel),
         .categories = std::move(cats),
     };
     int qrank = quality_rank(entry);
@@ -2540,10 +2709,19 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
               0644);
         }
       }
-    } else if (!has_cache) {
-      return std::unexpected("failed fetching AppImageHub catalog: " + fetched.error());
+    } else if (force_refresh || !has_cache) {
+      return std::unexpected(
+          std::string(force_refresh ? "failed refreshing AppImageHub catalog: "
+                                    : "failed fetching AppImageHub catalog: ") +
+          fetched.error());
     }
   }
+
+  auto populate_cached_icon = [&](CatalogEntry& e) {
+    if (!e.icon_rel) return;
+    fs::path cp = catalog_icon_cache_path(paths, *e.icon_rel);
+    if (fs::is_regular_file(cp, ec)) e.icon_path = cp.string();
+  };
 
   if (db) {
     int64_t cache_mtime = file_mtime_seconds(cache_file);
@@ -2572,6 +2750,7 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
             .github = (e.kind == "github") ? std::optional<std::string>(e.repo) : std::nullopt,
             .download_url = std::nullopt,
             .homepage = e.homepage,
+            .icon = e.icon_rel,
             .install_target = e.kind + ":" + e.repo,
         });
       }
@@ -2598,14 +2777,17 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
           if (comma == std::string::npos) break;
           pos = comma + 1;
         }
-        out.push_back(CatalogEntry{
+        CatalogEntry entry{
             .name = r.name,
             .description = r.description,
             .kind = std::move(kind),
             .repo = std::move(repo),
             .homepage = r.homepage,
+            .icon_rel = r.icon,
             .categories = std::move(cats),
-        });
+        };
+        populate_cached_icon(entry);
+        out.push_back(std::move(entry));
       }
       return out;
     }
@@ -2619,7 +2801,9 @@ std::expected<std::vector<CatalogEntry>, std::string> search_catalog(
 
   auto parsed = Json::parse(raw_json);
   if (!parsed) return std::unexpected("failed parsing AppImageHub catalog JSON: " + parsed.error());
-  return filter_catalog_json(*parsed, query, limit, category, offset);
+  auto entries = filter_catalog_json(*parsed, query, limit, category, offset);
+  for (auto& e : entries) populate_cached_icon(e);
+  return entries;
 }
 
 } // namespace capsule
